@@ -1,0 +1,31 @@
+[package]
+name = "vaegis-lite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+description = "VAegis Community air-gapped read-only security CLI and TUI"
+
+[[bin]]
+name = "vaegis"
+path = "src/main.rs"
+
+[features]
+default = ["onnx-runtime"]
+onnx-runtime = ["vaegis-core/onnx-runtime"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+clap_complete = "4"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vaegis-core = { version = "1.0.0", path = "../vaegis-core" }

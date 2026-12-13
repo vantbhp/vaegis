@@ -1,0 +1,82 @@
+VAegis Community Edition (vaegis-public: vaegis-core, vaegis-lite)
+Copyright 2026 VAegis Contributors (https://v-aegis.com)
+
+This product includes software developed by VAegis Contributors and is licensed
+under the Apache License, Version 2.0 (see LICENSE in this directory).
+
+================================================================================
+UPSTREAM OPEN-WEIGHT AI MODEL ATTRIBUTIONS (COMMUNITY EDITION)
+================================================================================
+
+VAegis Community Edition supports and distributes open-weight models derived
+from or paired with the following upstream open-weight projects:
+
+1. Qwen3.5 & Qwen3 Retrieval Family (Apache License 2.0)
+   - Qwen/Qwen3.5-4B (base model for VAegis-4B-Looped)
+   - Qwen/Qwen3-Embedding-0.6B
+   - Qwen/Qwen3-Reranker-0.6B
+   Copyright (c) Alibaba Cloud / Qwen Team.
+   Licensed under the Apache License, Version 2.0.
+   Upstream license archive: ./docs/licenses/upstream/Qwen3.5-APACHE-2.0.txt
+
+2. Microsoft mDeBERTa-v3-base (MIT License)
+   - microsoft/mdeberta-v3-base (base model for VAegis-Guard-mDeBERTa-v3)
+   Copyright (c) Microsoft Corporation.
+   Licensed under the MIT License.
+   Upstream license archive: ./docs/licenses/upstream/mDeBERTa-v3-MIT.txt
+
+================================================================================
+SECURITY INTELLIGENCE & COMPLIANCE CORPUS ATTRIBUTIONS
+================================================================================
+
+When paired with VAegis offline security knowledge snapshots, the following
+third-party public feeds and frameworks are referenced or incorporated:
+
+1. MITRE ATT&CK®
+   © 2026 The MITRE Corporation. This work is reproduced and distributed with
+   the permission of The MITRE Corporation.
+   See ./docs/licenses/upstream/MITRE-ATTACK-LICENSE.txt
+
+2. MITRE CWE™ (Common Weakness Enumeration)
+   CWE™ is a trademark of The MITRE Corporation. Data sourced from the MITRE
+   CWE XML Catalog (https://cwe.mitre.org/).
+
+3. OSV.dev Open Source Vulnerability Advisories
+   Advisory records are licensed under Creative Commons Attribution 4.0
+   International (CC-BY-4.0) by Google LLC and upstream OSV contributors
+   (https://osv.dev/). See ./docs/licenses/upstream/OSV-CC-BY-4.0.txt
+
+4. FIRST EPSS (Exploit Prediction Scoring System)
+   EPSS probability scores and percentiles are provided by the Forum of
+   Incident Response and Security Teams (FIRST.org, Inc.).
+   See https://www.first.org/epss/ and ./docs/licenses/upstream/FIRST-EPSS-NOTE.md
+
+5. NIST NVD & CISA KEV
+   This product uses data from the NIST National Vulnerability Database (NVD)
+   and the CISA Known Exploited Vulnerabilities (KEV) Catalog, but is not
+   endorsed or certified by NIST, NVD, or CISA.
+
+================================================================================
+THIRD-PARTY RUST DEPENDENCIES
+================================================================================
+
+`vaegis-public` links open-source Rust crates licensed primarily under MIT,
+Apache-2.0, BSD-2-Clause, BSD-3-Clause, Zlib, ISC, BSL-1.0, and Unicode-3.0
+(zero GPL, AGPL, or SSPL runtime dependencies). Where a crate is dual- or
+tri-licensed (e.g., `r-efi` under `MIT OR Apache-2.0 OR LGPL-2.1-or-later`,
+`htmlescape` under `Apache-2.0 / MIT / MPL-2.0`), VAegis elects the permissive
+MIT or Apache-2.0 license.
+
+For the complete inventory of third-party crates, versions, and SPDX licenses,
+see ./THIRD_PARTY_LICENSES.md.
+
+================================================================================
+AI ADVISORY & HUMAN-IN-THE-LOOP NOTICE
+================================================================================
+
+VAegis outputs—including security alerts, vulnerability classifications,
+remediation unified diffs, and Vietnamese regulatory mappings—are automated
+decision-support aids provided "AS IS" without warranty. They do not constitute
+legal advice, formal compliance certification, or autonomous remediation
+authority. Qualified human security and legal personnel must review and validate
+all findings before taking action.

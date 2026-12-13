@@ -1,0 +1,16 @@
+title = "VAegis Community Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore build outputs, installed dependency trees, and public SHA-256 digests of tokenizer.json"
+regexTarget = "line"
+paths = [
+  '''(^|/)target/''',
+  '''(^|/)node_modules/''',
+  '''(^|/)dist/''',
+]
+regexes = [
+  '''"tokenizer_sha256":\s*"[0-9a-f]{64}"''',
+]

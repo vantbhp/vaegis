@@ -1,0 +1,41 @@
+[package]
+name = "vaegis-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+description = "Core air-gapped security triage, deterministic guardrails, native CPU ONNX guard, offline RAG, hardware profiler, and TUI library for VAegis"
+
+[features]
+default = []
+onnx-runtime = ["dep:ort", "dep:tokenizers"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+crossterm.workspace = true
+globset.workspace = true
+hex.workspace = true
+ignore.workspace = true
+jiff.workspace = true
+ort = { workspace = true, optional = true }
+ratatui.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sysinfo.workspace = true
+tantivy.workspace = true
+thiserror.workspace = true
+tokenizers = { workspace = true, optional = true }
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

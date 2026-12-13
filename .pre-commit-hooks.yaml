@@ -1,0 +1,15 @@
+- id: vaegis-scan
+  name: VAegis Read-Only Security & Secret Scan
+  description: Run offline read-only SAST and Shannon-entropy secret detection via locally installed vaegis CLI.
+  entry: vaegis scan . --fail-on high
+  language: system
+  pass_filenames: false
+  stages: [pre-commit, pre-push]
+
+- id: vaegis-guard-prompts
+  name: VAegis CPU ONNX Prompt & Log Guard
+  description: Screen text files for prompt-injection patterns and leaked credentials using vaegis guard (0 GB VRAM).
+  entry: vaegis guard --file
+  language: system
+  types: [text]
+  stages: [pre-commit]

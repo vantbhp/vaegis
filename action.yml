@@ -1,0 +1,130 @@
+name: "VAegis Air-Gapped Security Scan"
+description: "Run read-only VAegis Community SAST & secret scan with SARIF 2.1.0 output and severity gating."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Directory or file path to scan (read-only)"
+    required: false
+    default: "."
+  fail-on:
+    description: "Fail CI when findings meet or exceed this severity (critical, high, medium, low, none)"
+    required: false
+    default: "high"
+  sarif-file:
+    description: "Output path for SARIF 2.1.0 report"
+    required: false
+    default: "vaegis-results.sarif"
+  version:
+    description: "Pinned VAegis Community CLI release version (without leading 'v')"
+    required: false
+    default: "1.0.0"
+  extra-args:
+    description: "Optional additional whitespace-separated flags passed to `vaegis scan`"
+    required: false
+    default: ""
+
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 report"
+    value: ${{ steps.scan.outputs.sarif-file }}
+  exit-code:
+    description: "Exit code returned by `vaegis scan`"
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download & SHA-256 verify pinned VAegis CLI
+      id: install
+      shell: bash
+      env:
+        VAEGIS_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        VERSION="${VAEGIS_VERSION#v}"
+        if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          echo "ERROR: Invalid VAegis version '${VERSION}'" >&2
+          exit 1
+        fi
+
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}" in
+          Linux)
+            case "${ARCH}" in
+              x86_64|amd64)  TARGET="x86_64-unknown-linux-gnu" ;;
+              aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+              *) echo "ERROR: Unsupported Linux arch '${ARCH}'" >&2; exit 1 ;;
+            esac
+            ;;
+          Darwin)
+            case "${ARCH}" in
+              arm64|aarch64) TARGET="aarch64-apple-darwin" ;;
+              x86_64|amd64)  TARGET="x86_64-apple-darwin" ;;
+              *) echo "ERROR: Unsupported macOS arch '${ARCH}'" >&2; exit 1 ;;
+            esac
+            ;;
+          *)
+            echo "ERROR: Unsupported runner OS '${OS}' for composite bash action" >&2
+            exit 1
+            ;;
+        esac
+
+        ARCHIVE="vaegis-v${VERSION}-${TARGET}.tar.gz"
+        BASE_URL="https://github.com/vantbhp/vaegis/releases/download/v${VERSION}"
+        WORK_DIR="${RUNNER_TEMP}/vaegis-action-v${VERSION}"
+        mkdir -p "${WORK_DIR}"
+
+        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+          -o "${WORK_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
+        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+          -o "${WORK_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+
+        EXPECTED="$(awk -v target="${ARCHIVE}" '{f=$2; sub(/^\*/,"",f); sub(/^.*\//,"",f); if (f==target) {print tolower($1); exit 0}}' "${WORK_DIR}/SHA256SUMS")"
+        if [[ -z "${EXPECTED}" ]]; then
+          echo "ERROR: '${ARCHIVE}' not found in SHA256SUMS" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL="$(sha256sum "${WORK_DIR}/${ARCHIVE}" | awk '{print tolower($1)}')"
+        else
+          ACTUAL="$(shasum -a 256 "${WORK_DIR}/${ARCHIVE}" | awk '{print tolower($1)}')"
+        fi
+        if [[ "${ACTUAL}" != "${EXPECTED}" ]]; then
+          echo "ERROR: SHA-256 mismatch for ${ARCHIVE} (expected ${EXPECTED}, got ${ACTUAL})" >&2
+          exit 1
+        fi
+
+        tar -xzf "${WORK_DIR}/${ARCHIVE}" -C "${WORK_DIR}"
+        chmod +x "${WORK_DIR}/vaegis"
+        echo "bin=${WORK_DIR}/vaegis" >> "${GITHUB_OUTPUT}"
+
+    - name: Run VAegis read-only security scan
+      id: scan
+      shell: bash
+      env:
+        VAEGIS_BIN: ${{ steps.install.outputs.bin }}
+        SCAN_PATH: ${{ inputs.path }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+        EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        set -euo pipefail
+        ARGS=(scan "${SCAN_PATH}" --sarif "${SARIF_FILE}" --fail-on "${FAIL_ON}")
+        if [[ -n "${EXTRA_ARGS}" ]]; then
+          # Split extra-args on whitespace without eval
+          read -r -a EXTRA_ARR <<< "${EXTRA_ARGS}"
+          ARGS+=("${EXTRA_ARR[@]}")
+        fi
+
+        set +e
+        "${VAEGIS_BIN}" "${ARGS[@]}"
+        EXIT_CODE=$?
+        set -e
+
+        echo "sarif-file=${SARIF_FILE}" >> "${GITHUB_OUTPUT}"
+        echo "exit-code=${EXIT_CODE}" >> "${GITHUB_OUTPUT}"
+        exit "${EXIT_CODE}"

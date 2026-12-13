@@ -1,0 +1,14 @@
+# Security-sensitive paths requiring explicit maintainer review
+/.github/ @vantbhp
+/deny.toml @vantbhp
+/apps/vaegis-desktop/src-tauri/deny.toml @vantbhp
+/scripts/ @vantbhp
+/SECURITY.md @vantbhp
+/action.yml @vantbhp
+/.pre-commit-hooks.yaml @vantbhp
+/crates/vaegis-core/src/runtime.rs @vantbhp
+/crates/vaegis-core/src/guard_onnx.rs @vantbhp
+/crates/vaegis-core/src/network_harness.rs @vantbhp
+/crates/vaegis-core/src/proxy.rs @vantbhp
+/crates/vaegis-core/src/audit_log.rs @vantbhp
+/apps/vaegis-desktop/src-tauri/capabilities/ @vantbhp

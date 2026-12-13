@@ -1,0 +1,77 @@
+/* VAegis Desktop Design Tokens — Sovereign Naval Midnight & Antique Aegis Gold
+ * Seamless macOS Appliance Architecture: recessed rail + unified canvas + quiet hairlines.
+ * Strict Anti-Slop Lock: zero neon cyan, zero purple-blue gradients, <= 22px max type scale.
+ */
+
+:root {
+  /* Seamless Surface Elevation Ramp (Recessed Rail -> Unified Canvas -> Quiet Ledger) */
+  --bg-rail: #09101a;
+  --bg-canvas: #0e1624;
+  --bg-elevated: #121c2c;
+  --bg-subtle: #172438;
+  --bg-hover: #1c2c44;
+  --bg-inset: #0a111c;
+
+  /* Quiet Architectural Hairlines */
+  --border-subtle: rgba(222, 230, 237, 0.05);
+  --border-hairline: rgba(222, 230, 237, 0.075);
+  --border-strong: rgba(222, 230, 237, 0.14);
+  --border-active: rgba(193, 156, 87, 0.42);
+
+  /* Ink Hierarchy (Steel Silver #EEF3F8 -> WCAG AA >= 4.5:1 Muted Slate #8498B0) */
+  --ink-primary: #eef3f8;
+  --ink-secondary: #9fb0c4;
+  --ink-muted: #8498b0;
+
+  /* Brand Accent — Antique Aegis Gold (#C19C57) */
+  --accent-copper: #c19c57;
+  --accent-copper-hover: #d4b06a;
+  --accent-copper-soft: rgba(193, 156, 87, 0.11);
+  --accent-copper-border: rgba(193, 156, 87, 0.36);
+
+  /* Semantic Status Palette */
+  --semantic-emerald: #10b981;
+  --semantic-emerald-soft: rgba(16, 185, 129, 0.1);
+  --semantic-emerald-border: rgba(16, 185, 129, 0.28);
+
+  --semantic-amber: #f59e0b;
+  --semantic-amber-soft: rgba(245, 158, 11, 0.1);
+  --semantic-amber-border: rgba(245, 158, 11, 0.28);
+
+  --semantic-crimson: #e11d48;
+  --semantic-crimson-soft: rgba(225, 29, 72, 0.11);
+  --semantic-crimson-border: rgba(225, 29, 72, 0.32);
+
+  --semantic-info: #60a5fa;
+  --semantic-info-soft: rgba(96, 165, 250, 0.1);
+  --semantic-info-border: rgba(96, 165, 250, 0.28);
+
+  /* Typography */
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont,
+    "SF Pro Text", "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, monospace;
+
+  /* Disciplined Scale (<= 20px max) */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-body: 13px;
+  --text-section: 14.5px;
+  --text-title: 15.5px;
+  --text-kpi: 18px;
+  --line-height-body: 1.5;
+
+  /* Radii & Spacing */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+
+  --sidebar-width: 220px;
+  --topbar-height: 52px;
+  --macos-drag-inset: 38px;
+
+  /* Motion & Surface Sheen */
+  --transition-fast: 140ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  --shadow-subtle: 0 1px 2px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.032);
+}

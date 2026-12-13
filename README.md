@@ -1,0 +1,183 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/v-aegis-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/v-aegis-light.webp" />
+    <img alt="V-Aegis AI Security" src="assets/brand/v-aegis-transparent.webp" width="220" />
+  </picture>
+</p>
+
+# VAegis Community (`vantbhp/vaegis`)
+
+**One air-gapped, read-only security appliance in Rust — replacing a fragile 4–5 container DIY stack.**
+
+Licensed under **Apache-2.0**. Built for zero-egress operation (`NET TX: 0 B`), native CPU ONNX Prompt Injection defense (`0 GB VRAM`), deterministic evidence verification (`[✓ VER]` / `[? UNV]`), strict supply-chain safety (`CVE-2026-15976` pickle ban), tamper-evident audit logging, and read-only local + Zero-Agent SSH host/network inspection.
+
+## Components
+
+| Component | Path | Role |
+| :--- | :--- | :--- |
+| **Core Engine** | `crates/vaegis-core` | Hardware profiler, SAST & Shannon-entropy secret redactor, native `ort` CPU ONNX Prompt Guard (`0 GB VRAM`), deterministic Evidence Verifier, tamper-evident hash-chained Audit Log, offline Tantivy BM25 + RRF RAG, read-only Host/SSH Network Harness, localhost Axum proxy, SARIF 2.1.0/HTML exporters, Ratatui TUI. |
+| **CLI, MCP & TUI (`vaegis`)** | `crates/vaegis-lite` | `demo`, `setup`, `config`, `doctor --plan`, `pull`, `scan`, `guard`, `mcp`, `audit`, `inspect` (local & `--ssh`), `watch` (`--emit-systemd`), `tui`, `up`, `version`, `completions`. |
+| **Desktop App (`VAegis.app`)** | `apps/vaegis-desktop` | Standalone Tauri v2 + React Community Desktop app (`Appliance`, `Scanner`, `Guard`, `Harness`, `Knowledge`, `Models & System`). |
+
+## Install
+
+### Homebrew (macOS)
+
+```bash
+brew tap vantbhp/vaegis
+brew install vaegis
+brew install --cask vaegis-app
+
+# Unsigned Community Preview — verify SHA256SUMS-desktop first, then clear quarantine:
+shasum -a 256 -c SHA256SUMS-desktop --ignore-missing
+xattr -dr com.apple.quarantine /Applications/VAegis.app
+```
+
+### Linux & macOS Installer (`scripts/install.sh`)
+
+```bash
+# Verified online install (Ed25519 SHA256SUMS.sig + SHA-256 check)
+./scripts/install.sh --version 1.0.0 --pubkey-pem ./vaegis-release-pub.pem
+
+# Fully air-gapped offline install (0 bytes network traffic)
+./scripts/install.sh --from-file ./vaegis-v1.0.0-x86_64-unknown-linux-gnu.tar.gz --sha256 <64-char-hex>
+```
+
+### Windows Installer (`scripts/install.ps1`, x64)
+
+```powershell
+# Verified online install (TLS 1.3/1.2 + Ed25519 SHA256SUMS.sig + Get-FileHash SHA-256)
+.\scripts\install.ps1 -Version 1.0.0 -PubKeyPem .\vaegis-release-pub.pem
+
+# Fully air-gapped offline install
+.\scripts\install.ps1 -FromFile .\vaegis-v1.0.0-x86_64-pc-windows-msvc.zip -Sha256 <64-char-hex>
+```
+
+> Windows ARM64 prebuilt binaries are not yet published; build from source using `cargo install --locked --features onnx-runtime --path crates/vaegis-lite`.
+
+### Build from Source (Strata-Style, Zero Prebuilt Binaries)
+
+```bash
+git clone https://github.com/vantbhp/vaegis.git
+cd vaegis
+
+# CLI & TUI (with native CPU ONNX Guard)
+cargo test --workspace --locked --features onnx-runtime
+cargo install --locked --features onnx-runtime --path crates/vaegis-lite
+
+# Desktop App (requires Rust + Node 22 + pnpm 10)
+cd apps/vaegis-desktop
+pnpm install --frozen-lockfile
+pnpm exec tauri build --bundles dmg
+```
+
+## 10-Second Demo (`vaegis demo`)
+
+Experience VAegis offline in seconds without downloading any model weights or touching external networks:
+
+```bash
+vaegis demo
+```
+
+`vaegis demo` executes a self-contained, read-only walkthrough of secret detection, SAST findings, prompt-guard screening, and evidence verification directly in your terminal.
+
+## Quick Start
+
+```bash
+# Hardware fit & static memory plan
+vaegis doctor --plan
+
+# Interactive first-run setup wizard (config.toml, 0o600) or offline model pull
+vaegis setup
+vaegis config show
+vaegis config set guard_threshold 0.85
+vaegis pull all --offline-dir /path/to/local/models
+
+# Read-only SAST + SARIF 2.1.0 + HTML report
+vaegis scan ./path/to/repo --sarif report.sarif.json --html report.html
+
+# CPU ONNX Prompt Injection & Shannon-entropy secret guard (0 GB VRAM)
+vaegis guard --file ./untrusted_alert.log --json
+
+# Read-only Host & Network Harness (Local + Zero-Agent SSH Pull)
+vaegis inspect --json
+vaegis inspect --emit-ro-setup > setup_vaegis_ro.sh
+vaegis inspect --ssh vaegis-ro@your-vps --json
+
+# Dedicated 24/7 Headless Watch Server (CPU-only, hardened systemd unit)
+vaegis watch --ssh vaegis-ro@your-vps --emit-systemd > vaegis-watch.service
+
+# Interactive TUI (press [s] inside TUI for live Settings panel) & localhost-only API proxy (127.0.0.1:8787)
+vaegis tui --scan ./path/to/repo
+vaegis up --bind 127.0.0.1:8787 --llm-upstream http://127.0.0.1:8080
+```
+
+## Air-Gapped MCP Server (`vaegis mcp`)
+
+Expose VAegis read-only scanning, prompt guarding, and offline knowledge retrieval over stdio to **Claude Code**, **Cursor**, or **Antigravity** with zero outbound network access (`NET TX: 0 B`):
+
+```json
+{
+  "mcpServers": {
+    "vaegis": { "command": "vaegis", "args": ["mcp"] }
+  }
+}
+```
+
+## CI Gating (`vaegis scan . --fail-on high`)
+
+Fail pull requests deterministically when findings reach a severity threshold (`critical`, `high`, `medium`, `low`):
+
+```bash
+vaegis scan . --fail-on high --sarif vaegis-results.sarif
+```
+
+## GitHub Action (`uses: vantbhp/vaegis@v1`) & Pre-Commit Hook
+
+### GitHub Actions
+
+```yaml
+- name: Run VAegis Security Scan
+  uses: vantbhp/vaegis@v1 # pin to a 40-char commit SHA in production workflows
+  with:
+    path: "."
+    fail-on: "high"
+    sarif-file: "vaegis-results.sarif"
+```
+
+### Pre-Commit (`.pre-commit-config.yaml`)
+
+```yaml
+repos:
+  - repo: https://github.com/vantbhp/vaegis
+    rev: v1.0.0
+    hooks:
+      - id: vaegis-scan
+      - id: vaegis-guard-prompts
+```
+
+## Tamper-Evident Audit Trail (`vaegis audit verify`)
+
+Verify the cryptographic hash chain of locally recorded VAegis scan, guard, and inspect audit logs offline:
+
+```bash
+vaegis audit verify
+```
+
+## Open-Weight Community Models (Models Only — Zero Datasets)
+
+- **VAegis-4B-Looped (`Apache-2.0`)**: [huggingface.co/vantbhp/VAegis-4B-Looped](https://huggingface.co/vantbhp/VAegis-4B-Looped)
+- **VAegis-Guard-Enterprise-NonCN-ONNX (`MIT`, `0 GB VRAM`)**: [huggingface.co/vantbhp/VAegis-Guard-Enterprise-NonCN-ONNX](https://huggingface.co/vantbhp/VAegis-Guard-Enterprise-NonCN-ONNX)
+
+## Security Guarantees & Governance
+
+- **Air-Gapped by Default (`NET TX: 0 B`):** Strictly loopback proxy (`127.0.0.1`), zero telemetry; remote SSH (`--ssh`) and webhook (`--webhook-url`, HTTPS/loopback only) activate only when explicitly passed.
+- **Read-Only Always:** Never modifies target repos or executes write/remediation commands on local or remote hosts (zero `bash -c` / `sh -c`; copyable Human-in-the-Loop commands only).
+- **Quarantined Untrusted Logs:** Remote and local logs pass through secret redaction and Prompt Injection quarantine (`<quarantined_payload>`) before triage.
+- **Supply-Chain Weight Integrity (`CVE-2026-15976`):** Accepts only SHA-256-verified `.safetensors`, `.gguf`, and `.onnx` files; unconditionally rejects `.bin`, `.pt`, `.pth`, `.ckpt`, `.pkl`.
+- **Governance & Attributions:** See [SECURITY.md](./SECURITY.md), [CONTRIBUTING.md](./CONTRIBUTING.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), [CHANGELOG.md](./CHANGELOG.md), [NOTICE](./NOTICE), and [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md).
+
+## License
+
+Apache License 2.0 — see [LICENSE](./LICENSE) and [NOTICE](./NOTICE).

@@ -1,0 +1,525 @@
+name: Release VAegis Community Desktop
+
+on:
+  push:
+    tags:
+      - "desktop-v*"
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  security-gates:
+    name: Desktop Supply-Chain & Community Isolation Gates
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verify pinned workflow SHAs, least-privilege permissions & zero commercial manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import pathlib, re, sys
+
+          # 1. Verify zero commercial identifiers in Community Desktop sources
+          commercial_pat = re.compile(
+              "|".join([
+                  "vaegis" + "-pro",
+                  "vaegis" + "_pro",
+                  "vaegis" + "pack",
+                  "DEFAULT_" + "PRO_KID",
+                  "f8b34291c6ed9d5a0c9b4e266337c220",
+              ])
+          )
+          scan_targets = [
+              pathlib.Path("apps/vaegis-desktop/src"),
+              pathlib.Path("apps/vaegis-desktop/src-tauri/src"),
+              pathlib.Path("apps/vaegis-desktop/src-tauri/Cargo.toml"),
+              pathlib.Path("apps/vaegis-desktop/src-tauri/tauri.conf.json"),
+          ]
+          errors = []
+          for target in scan_targets:
+              files = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file())
+              for f in files:
+                  try:
+                      txt = f.read_text(encoding="utf-8")
+                  except UnicodeDecodeError:
+                      continue
+                  for idx, line in enumerate(txt.splitlines(), 1):
+                      if commercial_pat.search(line):
+                          errors.append(f"{f}:{idx}: commercial reference detected in Community Desktop sources")
+
+          # 2. Verify SHA pinning, least-privilege permissions & input safety
+          wf_dir = pathlib.Path(".github/workflows")
+          wf_targets = sorted(wf_dir.glob("*.y*ml"))
+          if pathlib.Path("action.yml").exists():
+              wf_targets.append(pathlib.Path("action.yml"))
+          for wf in wf_targets:
+              lines = wf.read_text(encoding="utf-8").splitlines()
+              in_top_perm = False
+              for idx, line in enumerate(lines, 1):
+                  if wf.parent.name == "workflows":
+                      if re.match(r"^permissions:\s*$", line):
+                          in_top_perm = True
+                          continue
+                      if in_top_perm:
+                          if re.match(r"^\S", line) and not re.match(r"^\s*#", line):
+                              in_top_perm = False
+                          elif re.match(r"^\s+contents:\s*write\b", line):
+                              errors.append(f"{wf}:{idx}: top-level contents: write forbidden")
+                  m = re.match(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)", line)
+                  if m:
+                      ref = m.group(1).strip("'\"")
+                      if not ref.startswith("./") and not ref.startswith("docker://"):
+                          if not re.search(r"@[0-9a-f]{40}$", ref):
+                              errors.append(f"{wf}:{idx}: unpinned action {ref}")
+                  if re.search(r"\$\{\{\s*github\.event\.inputs\.[^}]+\}\}", line) and not re.match(r"^\s*[A-Z0-9_]+:\s*\$\{\{", line):
+                      errors.append(f"{wf}:{idx}: untrusted github.event.inputs interpolation outside env:")
+          if errors:
+              for e in errors:
+                  print(f"SECURITY GATE FAIL: {e}", file=sys.stderr)
+              sys.exit(1)
+          print("DESKTOP SECURITY GATES PASS: SHA pinning, permissions, and Community isolation verified.")
+          PYEOF
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: apps/vaegis-desktop/pnpm-lock.yaml
+
+      - name: Frontend audit, typecheck & strict-CSP build
+        working-directory: apps/vaegis-desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm audit --prod
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo registry and supply-chain tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: ${{ runner.os }}-desktop-supply-chain-0.22.3-cdx-0.5.10-${{ hashFiles('rust-toolchain.toml', 'apps/vaegis-desktop/src-tauri/Cargo.lock', 'apps/vaegis-desktop/src-tauri/deny.toml') }}
+
+      - name: Run cargo-deny and zero-commercial cargo tree gate
+        working-directory: apps/vaegis-desktop/src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-deny >/dev/null 2>&1; then
+            cargo install --locked cargo-deny@0.22.3
+          fi
+          cargo-deny check advisories
+          cargo-deny check licenses bans sources
+          FORBIDDEN_CRATE="vaegis""-pro"
+          if cargo tree -e no-dev | grep -qi "${FORBIDDEN_CRATE}"; then
+            echo "ERROR: commercial crate detected in Community desktop cargo tree" >&2
+            exit 1
+          fi
+          echo "[OK] Zero commercial crates in Community desktop dependency graph."
+
+  build-desktop:
+    name: Build Community Desktop (${{ matrix.target }})
+    needs:
+      - security-gates
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            bundle_args: "--bundles app,dmg"
+            platform: macos
+          - target: x86_64-apple-darwin
+            os: macos-14
+            bundle_args: "--bundles app,dmg"
+            platform: macos
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            bundle_args: "--bundles deb,appimage"
+            platform: linux
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            bundle_args: "--bundles nsis"
+            platform: windows
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Determine release version tag
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${RELEASE_TAG}"
+          fi
+          TAG="v${TAG#v}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Linux WebKitGTK / Tauri v2 dependencies
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: apps/vaegis-desktop/pnpm-lock.yaml
+
+      - name: Install Rust toolchain and target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            apps/vaegis-desktop/src-tauri/target/
+          key: ${{ runner.os }}-${{ matrix.target }}-desktop-${{ hashFiles('rust-toolchain.toml', 'apps/vaegis-desktop/src-tauri/Cargo.lock') }}
+
+      - name: Install frontend dependencies and run checks
+        working-directory: apps/vaegis-desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Run Rust desktop unit tests
+        if: matrix.target != 'x86_64-apple-darwin'
+        working-directory: apps/vaegis-desktop/src-tauri
+        shell: bash
+        run: cargo test --locked
+
+      - name: Build Tauri v2 Community Desktop (${{ matrix.target }})
+        working-directory: apps/vaegis-desktop
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          BUNDLE_ARGS: ${{ matrix.bundle_args }}
+        run: |
+          set -euo pipefail
+          # Lockfile-pinned @tauri-apps/cli via pnpm exec (zero runtime npx network download)
+          pnpm exec tauri build --target "${TARGET_TRIPLE}" ${BUNDLE_ARGS}
+
+      - name: Verify zero commercial symbols in built binary (strings gate)
+        working-directory: apps/vaegis-desktop/src-tauri
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET_TRIPLE}/release/vaegis-desktop"
+          if [[ "${PLATFORM}" == "windows" ]]; then
+            BIN="${BIN}.exe"
+          fi
+          test -f "${BIN}"
+          PAT="vaegis""_pro|vaegis""pack|DEFAULT_""PRO_KID|f8b34291c6ed9d5a0c9b4e266337c220"
+          MATCHES="$(strings "${BIN}" | grep -E "${PAT}" | wc -l | tr -d ' ')"
+          if [[ "${MATCHES}" != "0" ]]; then
+            echo "ERROR: Commercial symbol leak detected (${MATCHES} matches) in ${BIN}" >&2
+            exit 1
+          fi
+          echo "[OK] Zero commercial symbols in ${BIN} (0 matches)."
+
+      - name: Stage desktop release artifacts
+        working-directory: apps/vaegis-desktop
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-stage
+          BUNDLE_DIR="src-tauri/target/${TARGET_TRIPLE}/release/bundle"
+          if [[ "${PLATFORM}" == "macos" ]]; then
+            if [[ -d "${BUNDLE_DIR}/macos/VAegis.app" ]]; then
+              tar -C "${BUNDLE_DIR}/macos" -czf "release-stage/VAegis-${RELEASE_TAG}-${TARGET_TRIPLE}.app.tar.gz" "VAegis.app"
+            fi
+            for f in "${BUNDLE_DIR}"/dmg/*.dmg; do
+              [[ -f "$f" ]] && cp "$f" "release-stage/VAegis-${RELEASE_TAG}-${TARGET_TRIPLE}.dmg"
+            done
+          elif [[ "${PLATFORM}" == "linux" ]]; then
+            for f in "${BUNDLE_DIR}"/deb/*.deb; do
+              [[ -f "$f" ]] && cp "$f" "release-stage/VAegis-${RELEASE_TAG}-${TARGET_TRIPLE}.deb"
+            done
+            for f in "${BUNDLE_DIR}"/appimage/*.AppImage; do
+              [[ -f "$f" ]] && cp "$f" "release-stage/VAegis-${RELEASE_TAG}-${TARGET_TRIPLE}.AppImage"
+            done
+          elif [[ "${PLATFORM}" == "windows" ]]; then
+            for f in "${BUNDLE_DIR}"/nsis/*.exe; do
+              [[ -f "$f" ]] && cp "$f" "release-stage/VAegis-${RELEASE_TAG}-${TARGET_TRIPLE}-setup.exe"
+            done
+          fi
+          ls -la release-stage/
+
+      - name: Upload target desktop artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vaegis-desktop-${{ matrix.target }}
+          path: apps/vaegis-desktop/release-stage/*
+          if-no-files-found: error
+
+  sbom-sign-and-release:
+    name: Generate Rust + Frontend CycloneDX SBOMs, Sign SHA256SUMS-desktop (Ed25519 + Cosign + SLSA) & Publish
+    needs:
+      - build-desktop
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Determine release version tag
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${RELEASE_TAG}"
+          fi
+          TAG="v${TAG#v}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: apps/vaegis-desktop/pnpm-lock.yaml
+
+      - name: Install Rust toolchain for CycloneDX SBOM
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo-cyclonedx binary
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: ${{ runner.os }}-desktop-supply-chain-0.22.3-cdx-0.5.10-${{ hashFiles('rust-toolchain.toml', 'apps/vaegis-desktop/src-tauri/Cargo.lock', 'apps/vaegis-desktop/src-tauri/deny.toml') }}
+
+      - name: Install Sigstore Cosign v3.1.x
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
+
+      - name: Download all desktop target artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate Rust CycloneDX 1.6 SBOM (cargo-cyclonedx 0.5.10)
+        working-directory: apps/vaegis-desktop/src-tauri
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-cyclonedx >/dev/null 2>&1; then
+            cargo install --locked cargo-cyclonedx@0.5.10
+          fi
+          cargo cyclonedx --spec-version 1.6 --format json --describe crate --override-filename "vaegis-desktop-${RELEASE_TAG}-sbom"
+          SBOM_SRC="$(find . -maxdepth 3 -name "vaegis-desktop-${RELEASE_TAG}-sbom*.json" | head -n 1)"
+          if [[ -z "${SBOM_SRC}" || ! -f "${SBOM_SRC}" ]]; then
+            echo "ERROR: CycloneDX 1.6 SBOM JSON was not generated" >&2
+            exit 1
+          fi
+          cp "${SBOM_SRC}" "../../../release-assets/vaegis-desktop-${RELEASE_TAG}.cdx.json"
+
+      - name: Generate Frontend JS/pnpm CycloneDX 1.6 SBOM (deterministic offline pnpm licenses)
+        working-directory: apps/vaegis-desktop
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm licenses list --json > /tmp/vaegis-frontend-licenses.json
+          python3 - <<'PYEOF'
+          import datetime, json, os, pathlib, urllib.parse
+
+          release_tag = os.environ["RELEASE_TAG"]
+          raw = json.loads(pathlib.Path("/tmp/vaegis-frontend-licenses.json").read_text(encoding="utf-8"))
+          components = []
+          seen = set()
+          for lic_name, entries in sorted(raw.items()):
+              for item in entries:
+                  name = item.get("name", "")
+                  versions = item.get("versions") or ([item["version"]] if "version" in item else [])
+                  for ver in versions:
+                      key = (name, ver)
+                      if not name or not ver or key in seen:
+                          continue
+                      seen.add(key)
+                      purl_name = urllib.parse.quote(name, safe="/@")
+                      components.append({
+                          "type": "library",
+                          "name": name,
+                          "version": ver,
+                          "purl": f"pkg:npm/{purl_name}@{ver}",
+                          "licenses": [{"license": {"id": lic_name}}] if lic_name and lic_name != "Unknown" else [],
+                      })
+          components.sort(key=lambda c: (c["name"], c["version"]))
+          bom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.6",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "component": {
+                      "type": "application",
+                      "name": "vaegis-desktop-frontend",
+                      "version": release_tag.lstrip("v"),
+                  },
+              },
+              "components": components,
+          }
+          out_path = pathlib.Path(f"../../release-assets/vaegis-desktop-frontend-{release_tag}.cdx.json")
+          out_path.write_text(json.dumps(bom, indent=2) + "\n", encoding="utf-8")
+          print(f"[OK] Generated Frontend CycloneDX 1.6 SBOM ({len(components)} components): {out_path}")
+          PYEOF
+
+      - name: Generate and sign SHA256SUMS-desktop (Ed25519 + Cosign v3.1)
+        shell: bash
+        env:
+          VAEGIS_RELEASE_SIGNING_KEY_PEM: ${{ secrets.VAEGIS_RELEASE_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS-desktop SHA256SUMS-desktop.sig SHA256SUMS-desktop.sigstore.json
+          sha256sum VAegis-* vaegis-desktop-*.cdx.json | sort -k2 > SHA256SUMS-desktop
+          sha256sum -c SHA256SUMS-desktop
+          cat SHA256SUMS-desktop
+
+          if [[ -n "${VAEGIS_RELEASE_SIGNING_KEY_PEM:-}" ]]; then
+            SIGN_TMP="$(mktemp -d)"
+            trap 'rm -rf "${SIGN_TMP}"' EXIT
+            chmod 700 "${SIGN_TMP}"
+            KEY_FILE="${SIGN_TMP}/release_sign.pem"
+            PUB_FILE="${SIGN_TMP}/release_verify.pub.pem"
+            umask 077
+            printf '%s\n' "${VAEGIS_RELEASE_SIGNING_KEY_PEM}" > "${KEY_FILE}"
+            openssl pkey -in "${KEY_FILE}" -pubout -out "${PUB_FILE}"
+            openssl pkeyutl -sign -rawin -inkey "${KEY_FILE}" -in SHA256SUMS-desktop -out SHA256SUMS-desktop.sig
+            openssl pkeyutl -verify -rawin -pubin -inkey "${PUB_FILE}" -in SHA256SUMS-desktop -sigfile SHA256SUMS-desktop.sig
+            echo "[OK] Signed and verified SHA256SUMS-desktop.sig (Ed25519)"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "ERROR: Missing VAEGIS_RELEASE_SIGNING_KEY_PEM for tagged release" >&2
+            exit 1
+          else
+            echo "[WARN] VAEGIS_RELEASE_SIGNING_KEY_PEM unset for workflow_dispatch; skipping SHA256SUMS-desktop.sig"
+          fi
+
+          cosign version
+          cosign sign-blob --yes --bundle SHA256SUMS-desktop.sigstore.json SHA256SUMS-desktop
+          test -s SHA256SUMS-desktop.sigstore.json
+          echo "[OK] Signed SHA256SUMS-desktop.sigstore.json (Cosign v3.1)"
+
+      - name: Attest SLSA build provenance for Desktop bundles, SBOMs & SHA256SUMS-desktop
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/VAegis-*
+            release-assets/vaegis-desktop-*.cdx.json
+            release-assets/SHA256SUMS-desktop
+
+      - name: Upload unified desktop release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vaegis-desktop-release-${{ steps.version.outputs.tag }}
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --title "VAegis Community Desktop ${RELEASE_TAG}" \
+              --notes "Air-gapped VAegis Community Desktop (${RELEASE_TAG}, Apache-2.0) with macOS/Linux/Windows builds, Rust + Frontend CycloneDX 1.6 SBOMs, SLSA build provenance attestations, Ed25519 SHA256SUMS-desktop.sig, and Sigstore Cosign SHA256SUMS-desktop.sigstore.json."
+          fi

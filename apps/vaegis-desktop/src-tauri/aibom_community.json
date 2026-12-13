@@ -1,0 +1,137 @@
+{
+  "schema_version": "1.2.0",
+  "last_verified": "2026-12-13",
+  "project": "VAegis Community",
+  "edition": "community",
+  "wave": 1,
+  "license": "Apache-2.0 / MIT",
+  "distribution": {
+    "github_repo": "https://github.com/vantbhp/vaegis",
+    "homebrew_tap": "vantbhp/vaegis",
+    "huggingface_llm_repo": "vantbhp/VAegis-4B-Looped",
+    "huggingface_guard_repo": "vantbhp/VAegis-Guard-Enterprise-NonCN-ONNX",
+    "website": "https://v-aegis.com"
+  },
+  "license_archive_dir": "docs/licenses/upstream/",
+  "third_party_licenses_file": "THIRD_PARTY_LICENSES.md",
+  "security_invariants": {
+    "allowed_weight_formats": ["safetensors", "gguf", "onnx"],
+    "forbidden_weight_formats": ["bin", "pt", "pth", "ckpt", "pkl"],
+    "sha256_verification_required": true,
+    "network_egress_runtime_bytes": 0,
+    "appliance_filesystem_mode": "read-only"
+  },
+  "clean_provenance_audit": {
+    "status": "CLEAN_GA_VERIFIED",
+    "verified_date": "2026-12-13",
+    "legal_basis": "Meta Llama 3.1 / 3.2 / 3.3 / 4 Community License Agreement (CLA) Section 1.b.v restricts using Llama model outputs to improve non-Llama models. All VAegis Community weights are trained with 0 Meta Llama / Primus teacher rows, and the CPU prompt guard is trained with 0 Qwen and 0 Primus teacher rows.",
+    "vaegis_4b_looped": {
+      "huggingface_repo": "vantbhp/VAegis-4B-Looped",
+      "sft_rows": 7747,
+      "primus_rows_scrubbed": 253,
+      "remaining_primus_rows": 0,
+      "dataset_sha256": "5654d84cb8209a36dcf29443b1c04234ec7bf43259dc632524fb6c7d6c41c645",
+      "delta_safetensors_sha256": "deac374b091d5a87fda024043a22e57ef206077d660b566bcef8c58c50ac5038",
+      "gguf_q4_k_m_sha256": "ef05eb4710c77b33383276e2257e31080af49acb64b3d007e313526668c39bb2",
+      "gguf_q8_0_sha256": "bdf15a14dd96c18b162e3d96e0bfd2e94a961bf0bf150bd986093891767c89a5"
+    },
+    "vaegis_guard_noncn_onnx": {
+      "huggingface_repo": "vantbhp/VAegis-Guard-Enterprise-NonCN-ONNX",
+      "total_rows": 43899,
+      "base_noncn_rows": 31899,
+      "benign_other_rows": 12000,
+      "benign_other_pct": 27.34,
+      "benign_other_sources": [
+        "OpenAssistant/oasst1 (Apache-2.0, 7048 rows)",
+        "HuggingFaceH4/ultrachat_200k (MIT, 4952 rows)"
+      ],
+      "qwen_rows_scrubbed": 4101,
+      "remaining_qwen_rows": 0,
+      "remaining_primus_rows": 0,
+      "dataset_sha256": "f95ef51e7c4f7f3f66c4909dca6c942f156e9845ab32ce7787c4c68ba3218f46",
+      "onnx_int8_sha256": "69ace3c54e93f9ecd886e063091f7c1d46133212c31a29cea1327629e4016ecf",
+      "tokenizer_sha256": "d0b6f671f34ef78ae5428b7551213ff5f8041d2197ace5d0f1cb16ed3c397da1"
+    }
+  },
+  "components": {
+    "llm": {
+      "brand_name": "VAegis-4B-Looped",
+      "huggingface_repo": "vantbhp/VAegis-4B-Looped",
+      "base_model": "Qwen/Qwen3.5-4B",
+      "origin_country": "CN",
+      "license": "Apache-2.0",
+      "license_verified_date": "2026-12-13",
+      "license_source_url": "https://huggingface.co/Qwen/Qwen3.5-4B/raw/main/LICENSE",
+      "license_archive_file": "docs/licenses/upstream/Qwen3.5-APACHE-2.0.txt",
+      "architecture": "32L Hybrid (4 Prelude + 24 Looped Core [6x 3:1 DeltaNet:FullAttn] + 4 Coda), Zero-Init k=1..3, Per-Loop DeltaNet State",
+      "formats": ["safetensors", "gguf:Q4_K_M", "gguf:Q8_0"],
+      "remaining_primus_rows": 0
+    },
+    "ai_guard": {
+      "brand_name": "VAegis-Guard-Enterprise-NonCN",
+      "huggingface_repo": "vantbhp/VAegis-Guard-Enterprise-NonCN-ONNX",
+      "base_model": "microsoft/mdeberta-v3-base",
+      "origin_country": "US",
+      "license": "MIT",
+      "non_chinese_only": true,
+      "license_verified_date": "2026-12-13",
+      "license_source_url": "https://raw.githubusercontent.com/microsoft/DeBERTa/master/LICENSE",
+      "license_archive_file": "docs/licenses/upstream/mDeBERTa-v3-MIT.txt",
+      "runtime": "ONNX INT8 on CPU (0 GB VRAM), sliding-window 512/64",
+      "cpu_latency_ms_p50": 33.32,
+      "remaining_qwen_rows": 0,
+      "remaining_primus_rows": 0
+    },
+    "embedding": {
+      "model": "Qwen/Qwen3-Embedding-0.6B",
+      "origin_country": "CN",
+      "license": "Apache-2.0",
+      "license_archive_file": "docs/licenses/upstream/Qwen3.5-APACHE-2.0.txt",
+      "hybrid_lexical": "tantivy BM25"
+    },
+    "reranker": {
+      "model": "Qwen/Qwen3-Reranker-0.6B",
+      "origin_country": "CN",
+      "license": "Apache-2.0",
+      "license_archive_file": "docs/licenses/upstream/Qwen3.5-APACHE-2.0.txt"
+    },
+    "deterministic_guard": {
+      "crate": "vaegis-core::guard_deterministic",
+      "license": "Apache-2.0"
+    },
+    "synthetic_data_teachers_4b": [
+      "DeepSeek-V4.1-Flash-1017 (CN, MIT/Open-Weights via Azure Foundry)",
+      "Qwen3.8-Flash-Next (CN, Apache-2.0)",
+      "gpt-oss-120b (US, Apache-2.0)",
+      "GPT-OSS-Cybersecurity-20B-Merged (US, Apache-2.0)",
+      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B (US, NVIDIA Open Model)"
+    ]
+  },
+  "knowledge_feeds": {
+    "mitre_attack": {
+      "license": "MITRE ATT&CK Permissive License",
+      "attribution": "© 2026 The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation.",
+      "license_archive_file": "docs/licenses/upstream/MITRE-ATTACK-LICENSE.txt"
+    },
+    "osv_dev": {
+      "license": "CC-BY-4.0",
+      "ecosystems": ["crates.io", "PyPI", "npm", "Go"],
+      "license_archive_file": "docs/licenses/upstream/OSV-CC-BY-4.0.txt"
+    },
+    "first_epss": {
+      "license": "Public / Attribution Requested (no formal SPDX file)",
+      "note_file": "docs/licenses/upstream/FIRST-EPSS-NOTE.md"
+    },
+    "nist_nvd_and_cisa_kev": {
+      "license": "US Government Public Domain (17 U.S.C. § 105)"
+    }
+  },
+  "vn_compliance_corpus": [
+    "Luật An ninh mạng (116/2025/QH15, hiệu lực 01/07/2026 — thay thế 24/2018/QH14)",
+    "Luật Bảo vệ dữ liệu cá nhân (91/2025/QH15, hiệu lực 01/01/2026 — thay thế NĐ 13/2023/NĐ-CP)",
+    "Luật Công nghiệp công nghệ số (71/2025/QH15, hiệu lực 01/01/2026)",
+    "Luật Trí tuệ nhân tạo (134/2025/QH15, hiệu lực 01/03/2026)",
+    "Thông tư 09/2020/TT-NHNN",
+    "Thông tư 50/2024/TT-NHNN"
+  ]
+}

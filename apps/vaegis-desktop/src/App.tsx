@@ -1,0 +1,262 @@
+import { useCallback, useEffect, useState } from "react";
+import { CommandPalette } from "./components/CommandPalette";
+import { Sidebar } from "./components/Sidebar";
+import { TopBar } from "./components/TopBar";
+import { getSystemTelemetry, pickScanDirectory } from "./lib/ipc";
+import type { NavTab, SystemTelemetryResponse, ViewStatus } from "./lib/types";
+import { ApplianceView } from "./views/ApplianceView";
+import { GuardView } from "./views/GuardView";
+import { HarnessView } from "./views/HarnessView";
+import { KnowledgeView } from "./views/KnowledgeView";
+import { ModelsSystemView } from "./views/ModelsSystemView";
+import { ScannerView } from "./views/ScannerView";
+
+export type OsFamily = "macos" | "windows" | "linux";
+
+export function detectOsFamily(hardwareOs?: string | null): OsFamily {
+  const fromTelemetry = (hardwareOs ?? "").trim().toLowerCase();
+  if (fromTelemetry.includes("mac") || fromTelemetry.includes("darwin")) {
+    return "macos";
+  }
+  if (fromTelemetry.includes("win")) {
+    return "windows";
+  }
+  if (fromTelemetry.includes("linux")) {
+    return "linux";
+  }
+  if (typeof navigator !== "undefined") {
+    const hint = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`.toLowerCase();
+    if (hint.includes("mac") || hint.includes("darwin")) {
+      return "macos";
+    }
+    if (hint.includes("win")) {
+      return "windows";
+    }
+  }
+  return "linux";
+}
+
+const SHORTCUT_TAB_MAP: Record<string, NavTab> = {
+  "1": "appliance",
+  "2": "scanner",
+  "3": "guard",
+  "4": "harness",
+  "5": "knowledge",
+  "6": "system",
+};
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>("appliance");
+  const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
+  const [pendingScanPath, setPendingScanPath] = useState<string | null>(null);
+  const [demoScanTrigger, setDemoScanTrigger] = useState<number>(0);
+  const [inspectLocalTrigger, setInspectLocalTrigger] = useState<number>(0);
+  const [verifyVaultTrigger, setVerifyVaultTrigger] = useState<number>(0);
+  const [telemetry, setTelemetry] = useState<SystemTelemetryResponse | null>(
+    null
+  );
+  const [telemetryStatus, setTelemetryStatus] = useState<ViewStatus>("loading");
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
+
+  const refreshTelemetry = useCallback(async () => {
+    setTelemetryStatus("loading");
+    setTelemetryError(null);
+    try {
+      const data = await getSystemTelemetry();
+      setTelemetry(data);
+      setTelemetryStatus("populated");
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : String(err ?? "Unknown IPC error");
+      setTelemetry(null);
+      setTelemetryError(message);
+      setTelemetryStatus("error");
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshTelemetry();
+  }, [refreshTelemetry]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
+        return;
+      }
+      if (event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+      const nextTab = SHORTCUT_TAB_MAP[event.key];
+      if (nextTab) {
+        event.preventDefault();
+        setPaletteOpen(false);
+        setActiveTab(nextTab);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  const handleQuickScanFolder = useCallback((folderPath: string) => {
+    setPendingScanPath(folderPath);
+    setActiveTab("scanner");
+  }, []);
+
+  const handlePalettePickAndScan = useCallback(() => {
+    void (async () => {
+      try {
+        const chosen = await pickScanDirectory("scan");
+        if (chosen && chosen.trim().length > 0) {
+          setPendingScanPath(chosen);
+          setActiveTab("scanner");
+        }
+      } catch {
+        setActiveTab("scanner");
+      }
+    })();
+  }, []);
+
+  const handlePaletteRunDemoScan = useCallback(() => {
+    setActiveTab("scanner");
+    setDemoScanTrigger((n) => n + 1);
+  }, []);
+
+  const handlePaletteInspectLocalHost = useCallback(() => {
+    setActiveTab("harness");
+    setInspectLocalTrigger((n) => n + 1);
+  }, []);
+
+  const handlePaletteVerifyVaultSha = useCallback(() => {
+    setActiveTab("system");
+    setVerifyVaultTrigger((n) => n + 1);
+  }, []);
+
+  const handleConsumedInitialPath = useCallback(() => {
+    setPendingScanPath(null);
+  }, []);
+
+  const handleTelemetryUpdated = useCallback(
+    (next: SystemTelemetryResponse) => {
+      setTelemetry(next);
+      setTelemetryStatus("populated");
+      setTelemetryError(null);
+    },
+    []
+  );
+
+  const osFamily = detectOsFamily(telemetry?.hardware.os);
+
+  return (
+    <div className="app-shell" data-platform={osFamily}>
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        telemetry={telemetry}
+        telemetryStatus={telemetryStatus}
+        osFamily={osFamily}
+      />
+
+      <div className="main-column">
+        <TopBar
+          activeTab={activeTab}
+          telemetry={telemetry}
+          telemetryStatus={telemetryStatus}
+          osFamily={osFamily}
+          onRefresh={refreshTelemetry}
+          onOpenCommandPalette={() => setPaletteOpen(true)}
+        />
+
+        <main className="workspace-scroll">
+          <div className="workspace-inner">
+            <div
+              className={
+                activeTab === "appliance" ? "tab-panel" : "tab-panel-hidden"
+              }
+              hidden={activeTab !== "appliance"}
+            >
+              <ApplianceView
+                telemetry={telemetry}
+                status={telemetryStatus}
+                error={telemetryError}
+                onRefresh={refreshTelemetry}
+                onNavigate={setActiveTab}
+                onQuickScanFolder={handleQuickScanFolder}
+              />
+            </div>
+
+            <div
+              className={
+                activeTab === "scanner" ? "tab-panel" : "tab-panel-hidden"
+              }
+              hidden={activeTab !== "scanner"}
+            >
+              <ScannerView
+                osFamily={osFamily}
+                isActive={activeTab === "scanner" && !paletteOpen}
+                initialScanPath={pendingScanPath}
+                demoScanTrigger={demoScanTrigger}
+                onConsumedInitialPath={handleConsumedInitialPath}
+              />
+            </div>
+
+            <div
+              className={
+                activeTab === "guard" ? "tab-panel" : "tab-panel-hidden"
+              }
+              hidden={activeTab !== "guard"}
+            >
+              <GuardView />
+            </div>
+
+            <div
+              className={
+                activeTab === "harness" ? "tab-panel" : "tab-panel-hidden"
+              }
+              hidden={activeTab !== "harness"}
+            >
+              <HarnessView inspectLocalTrigger={inspectLocalTrigger} />
+            </div>
+
+            <div
+              className={
+                activeTab === "knowledge" ? "tab-panel" : "tab-panel-hidden"
+              }
+              hidden={activeTab !== "knowledge"}
+            >
+              <KnowledgeView />
+            </div>
+
+            <div
+              className={
+                activeTab === "system" ? "tab-panel" : "tab-panel-hidden"
+              }
+              hidden={activeTab !== "system"}
+            >
+              <ModelsSystemView
+                telemetry={telemetry}
+                verifyVaultTrigger={verifyVaultTrigger}
+                onTelemetryUpdated={handleTelemetryUpdated}
+              />
+            </div>
+          </div>
+        </main>
+      </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        osFamily={osFamily}
+        onClose={() => setPaletteOpen(false)}
+        onSelectTab={setActiveTab}
+        onPickAndScan={handlePalettePickAndScan}
+        onRunDemoScan={handlePaletteRunDemoScan}
+        onInspectLocalHost={handlePaletteInspectLocalHost}
+        onVerifyVaultSha={handlePaletteVerifyVaultSha}
+        onRefreshTelemetry={() => void refreshTelemetry()}
+      />
+    </div>
+  );
+}
+
+export default App;

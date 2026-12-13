@@ -1,0 +1,229 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hygiene-and-security-gates:
+    name: SHA-Pin, Secret & Hygiene Gates
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+      - name: Enforce 40-char Action SHA pinning, least privilege & personal-path hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import pathlib, re, subprocess, sys
+
+          root = pathlib.Path(".")
+          errors = []
+
+          # 1. Verify all external GitHub Actions in workflows & action.yml are 40-char SHA-pinned
+          yaml_targets = sorted(pathlib.Path(".github/workflows").glob("*.y*ml"))
+          if pathlib.Path("action.yml").exists():
+              yaml_targets.append(pathlib.Path("action.yml"))
+
+          for wf in yaml_targets:
+              lines = wf.read_text(encoding="utf-8").splitlines()
+              in_top_perm = False
+              for idx, line in enumerate(lines, 1):
+                  if wf.parent.name == "workflows":
+                      if re.match(r"^permissions:\s*$", line):
+                          in_top_perm = True
+                          continue
+                      if in_top_perm:
+                          if re.match(r"^\S", line) and not re.match(r"^\s*#", line):
+                              in_top_perm = False
+                          elif re.match(r"^\s+contents:\s*write\b", line):
+                              errors.append(f"{wf}:{idx}: top-level contents: write forbidden")
+                  m = re.match(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)", line)
+                  if m:
+                      ref = m.group(1).strip("'\"")
+                      if not ref.startswith("./") and not ref.startswith("docker://"):
+                          if not re.search(r"@[0-9a-f]{40}$", ref):
+                              errors.append(f"{wf}:{idx}: unpinned GitHub Action reference '{ref}'")
+                  if re.search(r"\$\{\{\s*github\.event\.inputs\.[^}]+\}\}", line) and not re.match(r"^\s*[A-Z0-9_]+:\s*\$\{\{", line):
+                      errors.append(f"{wf}:{idx}: untrusted github.event.inputs interpolation outside env:")
+
+          # 2. Verify zero personal machine paths or private/commercial identifiers across tracked files
+          forbidden_patterns = [
+              ("local-volume-path", re.compile(r"/Volumes/[A-Za-z0-9_.-]+")),
+              ("local-home-path", re.compile(r"/Users/[A-Za-z0-9_.-]+")),
+              ("private-workspace-id", re.compile("AISolo" + "Founder", re.IGNORECASE)),
+              ("commercial-pro-crate", re.compile("vaegis" + "[-_]pro", re.IGNORECASE)),
+              ("commercial-keygen", re.compile("vaegis" + "[-_]keygen", re.IGNORECASE)),
+              ("private-cf-zone", re.compile("cloudflare_" + "zone_id", re.IGNORECASE)),
+          ]
+
+          skip_self = {
+              ".github/workflows/ci.yml",
+              ".github/workflows/release-desktop-community.yml",
+          }
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          for rel in tracked:
+              if rel in skip_self:
+                  continue
+              p = root / rel
+              if not p.is_file():
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              in_cfg_test = False
+              for idx, line in enumerate(text.splitlines(), 1):
+                  if "#[cfg(test)]" in line:
+                      in_cfg_test = True
+                  is_test_context = in_cfg_test or rel.startswith("tests/") or "/tests/" in rel
+                  is_negative_test_assert = is_test_context and ("assert!(!" in line or "assert_ne!" in line)
+                  for label, pat in forbidden_patterns:
+                      if pat.search(line):
+                          if is_negative_test_assert or (is_test_context and label in ("local-volume-path", "local-home-path")):
+                              continue
+                          errors.append(f"{rel}:{idx}: forbidden pattern ({label})")
+
+          # 3. Verify NOTICE references exist locally
+          notice = pathlib.Path("NOTICE")
+          if notice.exists():
+              for match in re.findall(r"(?:\.\./|\./)(?:docs/licenses/upstream/[^\s),;]+|THIRD_PARTY_LICENSES\.md)", notice.read_text(encoding="utf-8")):
+                  if match.startswith("../"):
+                      errors.append(f"NOTICE: broken parent-relative path '{match}'")
+                  elif not (root / match).is_file():
+                      errors.append(f"NOTICE: missing referenced file '{match}'")
+
+          if errors:
+              for err in errors:
+                  print(f"HYGIENE GATE FAIL: {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print("HYGIENE GATE PASS: SHA pinning, permissions, personal-path hygiene, and NOTICE parity verified.")
+          PYEOF
+
+  rust-checks:
+    name: Rust Test, Clippy & cargo-deny
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo registry and workspace build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            target/
+          key: ${{ runner.os }}-ci-rust-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'deny.toml') }}
+
+      - name: Run Rust workspace tests (with CPU ONNX runtime)
+        shell: bash
+        run: cargo test --workspace --locked --features onnx-runtime
+
+      - name: Run Clippy lints
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run cargo-deny supply-chain check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-deny >/dev/null 2>&1; then
+            cargo install --locked cargo-deny@0.22.3
+          fi
+          cargo-deny check advisories
+          cargo-deny check licenses bans sources
+
+  desktop-checks:
+    name: Community Desktop Frontend & Tauri Checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Linux WebKitGTK / Tauri v2 dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: apps/vaegis-desktop/pnpm-lock.yaml
+
+      - name: Frontend audit, typecheck & production build
+        working-directory: apps/vaegis-desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm audit --prod
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Desktop Cargo registry and artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            apps/vaegis-desktop/src-tauri/target/
+          key: ${{ runner.os }}-ci-desktop-rust-${{ hashFiles('rust-toolchain.toml', 'apps/vaegis-desktop/src-tauri/Cargo.lock', 'apps/vaegis-desktop/src-tauri/deny.toml') }}
+
+      - name: Run Desktop Tauri Rust tests & cargo-deny
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path apps/vaegis-desktop/src-tauri/Cargo.toml --locked
+          if ! command -v cargo-deny >/dev/null 2>&1; then
+            cargo install --locked cargo-deny@0.22.3
+          fi
+          cargo-deny check --manifest-path apps/vaegis-desktop/src-tauri/Cargo.toml advisories
+          cargo-deny check --manifest-path apps/vaegis-desktop/src-tauri/Cargo.toml licenses bans sources

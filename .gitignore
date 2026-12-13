@@ -1,0 +1,16 @@
+/target/
+**/*.rs.bk
+.DS_Store
+*.env
+.env.*
+*.lic
+*.vaegispack
+*.gguf
+*.safetensors
+*.onnx
+*.tar.zst
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.pkl

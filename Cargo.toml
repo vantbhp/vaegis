@@ -31,7 +31,7 @@ tempfile = "3"
 thiserror = "2"
 tokenizers = { version = "1.0.0-rc.6", default-features = false, features = ["convert", "regex", "serialize", "normalizers", "unigram", "bpe", "wordpiece", "wordlevel", "unicode-scripts"] }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
-toml = "0.8"
+toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 walkdir = "2"

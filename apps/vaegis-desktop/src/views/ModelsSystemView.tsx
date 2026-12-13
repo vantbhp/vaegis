@@ -4,10 +4,12 @@ import {
   Award,
   Check,
   Copy,
+  Cpu,
   FileCheck2,
   FolderOpen,
   Globe,
   HardDrive,
+  History,
   Link2,
   Lock,
   RefreshCw,
@@ -16,13 +18,18 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Upload,
 } from "lucide-react";
 import { StateShell } from "../components/StateShell";
 import { SUPPORTED_LOCALES, useI18n, type Locale } from "../i18n";
 import {
   getAibomAndLicenses,
+  getSystemTelemetry,
+  importLocalModel,
   loadArenaBenchmarks,
+  pickModelFile,
   pickScanDirectory,
+  readAuditTrail,
   setVaultRootOverride,
   verifyLocalAuditLog,
   verifyVaultArtifacts,
@@ -30,11 +37,24 @@ import {
 import type {
   AibomAndLicensesResponse,
   ArenaBenchmarksResponse,
+  AuditLogEntryDto,
   AuditLogStatusResponse,
+  ImportModelResponse,
   SystemTelemetryResponse,
   VaultVerificationResponse,
   ViewStatus,
 } from "../lib/types";
+
+const AUDIT_ACTOR_FILTERS = [
+  "all",
+  "cli",
+  "tui",
+  "desktop",
+  "mcp",
+  "proxy",
+  "watch",
+] as const;
+type AuditActorFilter = (typeof AUDIT_ACTOR_FILTERS)[number];
 
 export interface ModelsSystemViewProps {
   telemetry: SystemTelemetryResponse | null;
@@ -87,8 +107,28 @@ export function ModelsSystemView({
     null
   );
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditEntries, setAuditEntries] = useState<AuditLogEntryDto[]>([]);
+  const [auditActorFilter, setAuditActorFilter] =
+    useState<AuditActorFilter>("all");
+
+  // Local model importer state
+  const [importPath, setImportPath] = useState<string>("");
+  const [importingModel, setImportingModel] = useState<boolean>(false);
+  const [importResult, setImportResult] = useState<ImportModelResponse | null>(
+    null
+  );
+  const [importError, setImportError] = useState<string | null>(null);
 
   const lastVerifyTriggerRef = useRef<number>(verifyVaultTrigger);
+
+  const loadAuditEntries = useCallback(async (actor: AuditActorFilter) => {
+    try {
+      const list = await readAuditTrail(60, actor === "all" ? null : actor);
+      setAuditEntries(list);
+    } catch {
+      // Non-fatal in non-Tauri preview
+    }
+  }, []);
 
   const checkAuditLog = useCallback(async () => {
     setVerifyingAudit(true);
@@ -96,12 +136,13 @@ export function ModelsSystemView({
     try {
       const res = await verifyLocalAuditLog();
       setAuditStatus(res);
+      await loadAuditEntries(auditActorFilter);
     } catch (err) {
       setAuditError(err instanceof Error ? err.message : String(err));
     } finally {
       setVerifyingAudit(false);
     }
-  }, []);
+  }, [auditActorFilter, loadAuditEntries]);
 
   const loadData = useCallback(async () => {
     setStatus("loading");
@@ -189,6 +230,49 @@ export function ModelsSystemView({
       setPickingFolder(false);
     }
   }, [loadData, onTelemetryUpdated]);
+
+  const runImportOnPath = useCallback(
+    async (sourcePath: string) => {
+      const trimmed = sourcePath.trim();
+      if (!trimmed) return;
+      setImportingModel(true);
+      setImportError(null);
+      setImportResult(null);
+      try {
+        const res = await importLocalModel(trimmed);
+        setImportResult(res);
+        setImportPath("");
+        const refreshed = await getSystemTelemetry();
+        onTelemetryUpdated(refreshed);
+        await checkAuditLog();
+      } catch (err) {
+        setImportError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setImportingModel(false);
+      }
+    },
+    [checkAuditLog, onTelemetryUpdated]
+  );
+
+  const handlePickAndImportModel = useCallback(async () => {
+    setImportError(null);
+    try {
+      const chosen = await pickModelFile();
+      if (chosen && chosen.trim().length > 0) {
+        await runImportOnPath(chosen);
+      }
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
+    }
+  }, [runImportOnPath]);
+
+  const handleSelectAuditActor = useCallback(
+    (actor: AuditActorFilter) => {
+      setAuditActorFilter(actor);
+      void loadAuditEntries(actor);
+    },
+    [loadAuditEntries]
+  );
 
   const hasBenchmarks =
     benchmarks !== null &&
@@ -347,6 +431,170 @@ export function ModelsSystemView({
               </span>
             </div>
           )}
+
+          {/* Visual RAM / VRAM Fit Gauge */}
+          {telemetry && (
+            <div className="ram-gauge-shell">
+              <div className="row-between-wrap">
+                <span className="field-label panel-heading-inline">
+                  <Cpu size={13} className="icon-accent" />
+                  <span>{t("system.ramGaugeTitle")}</span>
+                </span>
+                <span className="mono-tech mono-xs text-secondary">
+                  {(
+                    telemetry.fitPlan.guardCpuRamGb +
+                    telemetry.fitPlan.llmEstimatedMemGb
+                  ).toFixed(2)}{" "}
+                  GB / {telemetry.fitPlan.effectivePoolGb.toFixed(1)} GB
+                </span>
+              </div>
+              {(() => {
+                const pool = Math.max(telemetry.fitPlan.effectivePoolGb, 0.1);
+                const guardPct = Math.min(
+                  100,
+                  (telemetry.fitPlan.guardCpuRamGb / pool) * 100
+                );
+                const llmPct = Math.min(
+                  Math.max(0, 100 - guardPct),
+                  (telemetry.fitPlan.llmEstimatedMemGb / pool) * 100
+                );
+                const llmClass =
+                  telemetry.fitPlan.fitPill === "wont_fit"
+                    ? "ram-gauge-seg-over"
+                    : telemetry.fitPlan.fitPill === "tight"
+                      ? "ram-gauge-seg-tight"
+                      : "ram-gauge-seg-llm";
+                return (
+                  <div
+                    className="ram-gauge-bar"
+                    role="img"
+                    aria-label={telemetry.fitPlan.summary}
+                  >
+                    <div
+                      className="ram-gauge-seg-guard"
+                      style={{ width: `${guardPct.toFixed(1)}%` }}
+                    />
+                    <div
+                      className={llmClass}
+                      style={{ width: `${llmPct.toFixed(1)}%` }}
+                    />
+                  </div>
+                );
+              })()}
+              <div className="ram-gauge-legend">
+                <span>
+                  <span
+                    className="legend-dot"
+                    style={{ background: "var(--semantic-emerald)" }}
+                  />
+                  {t("system.ramGuardCpu")}:{" "}
+                  <strong className="mono-tech">
+                    {telemetry.fitPlan.guardCpuRamGb.toFixed(2)} GB
+                  </strong>
+                </span>
+                <span>
+                  <span
+                    className="legend-dot"
+                    style={{ background: "var(--accent-copper)" }}
+                  />
+                  {t("system.ramLlm4b", {
+                    quant: telemetry.fitPlan.recommendedQuant.toUpperCase(),
+                  })}
+                  :{" "}
+                  <strong className="mono-tech">
+                    {telemetry.fitPlan.llmEstimatedMemGb.toFixed(2)} GB
+                  </strong>
+                </span>
+                <span>
+                  {t("system.ramHeadroom")}:{" "}
+                  <strong className="mono-tech">
+                    {telemetry.fitPlan.effectivePoolGb.toFixed(1)} GB
+                  </strong>
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Import Local Model Weight (.gguf / .onnx / .safetensors) */}
+          <div className="stack-sm border-top-divider">
+            <div className="field-label panel-heading-inline">
+              <Upload size={13} className="icon-accent" />
+              <span>{t("system.importTitle")}</span>
+            </div>
+            <p className="text-secondary" style={{ margin: 0, fontSize: "12px" }}>
+              {t("system.importHint")}
+            </p>
+            <form
+              className="toolbar"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runImportOnPath(importPath);
+              }}
+            >
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => void handlePickAndImportModel()}
+                disabled={importingModel}
+              >
+                <Upload size={13} />
+                <span>
+                  {importingModel
+                    ? t("system.importing")
+                    : t("system.importPickBtn")}
+                </span>
+              </button>
+              <input
+                type="text"
+                className="input-field mono-tech flex-grow-input"
+                value={importPath}
+                onChange={(e) => setImportPath(e.target.value)}
+                placeholder={t("system.importPathPlaceholder")}
+                aria-label={t("system.importPathPlaceholder")}
+              />
+              <button
+                type="submit"
+                className="btn btn-ghost btn-sm"
+                disabled={importingModel || !importPath.trim()}
+              >
+                <span>{t("system.importBtn")}</span>
+              </button>
+            </form>
+            {importError && (
+              <div role="alert" className="export-banner export-banner-err">
+                <span className="text-crimson">{importError}</span>
+              </div>
+            )}
+            {importResult && (
+              <div
+                role="status"
+                className={`export-banner ${
+                  importResult.status === "mismatch"
+                    ? "export-banner-err"
+                    : "export-banner-ok"
+                }`}
+              >
+                <span
+                  className={
+                    importResult.status === "mismatch"
+                      ? "text-crimson"
+                      : "text-emerald"
+                  }
+                >
+                  {t("system.importOk", {
+                    name: importResult.name,
+                    status: importResult.status,
+                    sha: shortHash(importResult.sha256),
+                  })}
+                </span>
+                {importResult.detail && (
+                  <span className="mono-xs text-secondary">
+                    {importResult.detail}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* Local Detected Models Table */}
           <div className="stack-sm border-top-divider">
@@ -526,6 +774,74 @@ export function ModelsSystemView({
                 </span>
               </div>
             ) : null}
+
+            {/* Unified Audit Trail Timeline */}
+            <div className="stack-sm">
+              <div className="row-between-wrap">
+                <span className="field-label panel-heading-inline">
+                  <History size={13} className="icon-accent" />
+                  <span>{t("system.auditTimelineTitle")}</span>
+                </span>
+                <div className="pill-row">
+                  {AUDIT_ACTOR_FILTERS.map((actor) => (
+                    <button
+                      key={actor}
+                      type="button"
+                      className={`btn btn-xs ${
+                        auditActorFilter === actor ? "btn-primary" : "btn-ghost"
+                      }`}
+                      onClick={() => handleSelectAuditActor(actor)}
+                    >
+                      {actor === "all"
+                        ? t("system.auditFilterAll")
+                        : actor.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {auditEntries.length === 0 ? (
+                <p className="text-secondary" style={{ margin: 0 }}>
+                  {t("system.auditEmpty")}
+                </p>
+              ) : (
+                <div className="table-wrap table-scroll-bounded">
+                  <table className="data-table data-table-compact">
+                    <thead>
+                      <tr>
+                        <th>{t("system.auditColSeq")}</th>
+                        <th>{t("system.auditColTime")}</th>
+                        <th>{t("system.auditColActor")}</th>
+                        <th>{t("system.auditColAction")}</th>
+                        <th>{t("system.auditColSummary")}</th>
+                        <th>{t("system.auditColNet")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {auditEntries.map((entry) => (
+                        <tr key={`${entry.seq}-${entry.entry_hash}`}>
+                          <td className="mono-tech">#{entry.seq}</td>
+                          <td className="mono-xs text-muted">
+                            {entry.timestamp_utc.replace("T", " ").slice(0, 19)}
+                          </td>
+                          <td>
+                            <span className="badge badge-neutral mono-tech">
+                              {entry.actor_mode}
+                            </span>
+                          </td>
+                          <td className="mono-xs">{entry.action}</td>
+                          <td className="text-secondary">
+                            {entry.verdict_summary}
+                          </td>
+                          <td className="mono-xs text-emerald">
+                            {entry.net_tx_bytes} B
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </section>

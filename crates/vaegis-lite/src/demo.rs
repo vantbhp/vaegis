@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tempfile::TempDir;
 use vaegis_core::{
-    probe_hardware, run_harness, run_interactive_tui, select_profile, AiGuardConfig, AiGuardEngine,
-    DeterministicScanner, GuardEngineMode, HarnessConfig, HarnessReport, OfflineRagIndex,
-    ScanOptions, ScanSummary, SecretRedactor, TelemetrySnapshot, Tier, TuiApp,
-    PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
+    doctor_check, probe_hardware, run_harness, run_interactive_tui, select_profile, AiGuardConfig,
+    AiGuardEngine, DeterministicScanner, GuardEngineMode, HarnessConfig, HarnessReport,
+    OfflineRagIndex, QuarantineDetail, ScanOptions, ScanSummary, SecretRedactor,
+    TelemetrySnapshot, Tier, TuiApp, PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
 };
 
 #[derive(Debug, Clone)]
@@ -245,38 +245,63 @@ pub fn execute_demo_report(config: &DemoConfig) -> Result<(DemoReport, TempDir)>
     Ok((report, sandbox))
 }
 
+pub fn build_demo_tui_app(
+    report: &DemoReport,
+    sandbox_path: &Path,
+    snapshot_dir: Option<&Path>,
+) -> TuiApp {
+    let hw = probe_hardware();
+    let plan = select_profile(hw.vram_total_gb, hw.ram_total_gb, hw.accelerator.clone());
+    let db_version = if let Some(snap_dir) = snapshot_dir {
+        match OfflineRagIndex::open_or_build_from_snapshot(snap_dir) {
+            Ok(idx) => format!("snapshot ({} docs)", idx.doc_count()),
+            Err(_) => "builtin-vn-2026.12".to_string(),
+        }
+    } else {
+        "builtin-vn-2026.12 (demo)".to_string()
+    };
+
+    let telemetry = TelemetrySnapshot {
+        cpu_pct: hw.cpu_usage_pct,
+        ram_used_gb: hw.ram_used_gb,
+        ram_total_gb: hw.ram_total_gb,
+        vram_used_gb: hw.vram_used_gb,
+        vram_total_gb: hw.vram_total_gb,
+        loop_k: plan.max_k.min(3),
+        net_tx_bytes: 0,
+        local_db_version: db_version,
+        filtered_benign_count: report.scan.filtered_benign_count,
+        uptime_secs: 0,
+    };
+
+    let mut quarantine_details = Vec::new();
+    if let Some(ref payload) = report.guard.quarantined_payload {
+        quarantine_details.push(QuarantineDetail {
+            engine_mode: report.guard.mode_label.clone(),
+            risk_score: report.guard.risk_score,
+            threshold: 0.65,
+            category: report.guard.category.clone(),
+            matched_signals: report.guard.matched_signals.clone(),
+            quarantined_payload: payload.clone(),
+            alert_preserved: true,
+        });
+    }
+
+    TuiApp::new(Tier::Community, report.scan.alerts.clone(), telemetry)
+        .with_guard_mode(report.guard.mode)
+        .with_guard_fallback_reason(report.guard.fallback_reason.clone())
+        .with_guard_sha256_verified(report.guard.model_sha256_verified)
+        .with_scan_path(sandbox_path)
+        .with_doctor_report(doctor_check())
+        .with_harness_report(report.inspect.clone())
+        .with_quarantine_details(quarantine_details)
+}
+
 pub fn run_demo(config: &DemoConfig) -> Result<()> {
     let (report, sandbox) = execute_demo_report(config)?;
 
     if config.tui {
-        let hw = probe_hardware();
-        let plan = select_profile(hw.vram_total_gb, hw.ram_total_gb, hw.accelerator.clone());
-        let db_version = if let Some(snap_dir) = &config.snapshot_dir {
-            match OfflineRagIndex::open_or_build_from_snapshot(snap_dir) {
-                Ok(idx) => format!("snapshot ({} docs)", idx.doc_count()),
-                Err(_) => "builtin-vn-2026.12".to_string(),
-            }
-        } else {
-            "builtin-vn-2026.12 (demo)".to_string()
-        };
-
-        let telemetry = TelemetrySnapshot {
-            cpu_pct: hw.cpu_usage_pct,
-            ram_used_gb: hw.ram_used_gb,
-            ram_total_gb: hw.ram_total_gb,
-            vram_used_gb: hw.vram_used_gb,
-            vram_total_gb: hw.vram_total_gb,
-            loop_k: plan.max_k.min(3),
-            net_tx_bytes: 0,
-            local_db_version: db_version,
-            filtered_benign_count: report.scan.filtered_benign_count,
-            uptime_secs: 0,
-        };
-
-        let app = TuiApp::new(Tier::Community, report.scan.alerts, telemetry)
-            .with_guard_mode(report.guard.mode)
-            .with_guard_fallback_reason(report.guard.fallback_reason)
-            .with_scan_path(sandbox.path());
+        let app = build_demo_tui_app(&report, sandbox.path(), config.snapshot_dir.as_deref());
         run_interactive_tui(app)?;
         // `sandbox` drops here and auto-cleans the temporary directory.
         return Ok(());
@@ -413,6 +438,24 @@ mod tests {
         assert!(dns.dga_suspects >= 1, "expected DGA suspect");
         assert!(dns.beaconing_suspects >= 1, "expected C2 beacon suspect");
         assert!(report.inspect.prompt_injection_quarantined_count >= 1);
+
+        // Verify 3-layer TUI builder populates Static + Live Harness + Prompt Guard Quarantine
+        let tui_app = build_demo_tui_app(&report, sandbox.path(), None);
+        assert!(
+            tui_app.static_items.len() >= 3,
+            "expected >= 3 static items in demo TUI"
+        );
+        assert!(
+            !tui_app.live_items.is_empty(),
+            "expected live harness items in demo TUI"
+        );
+        assert!(
+            !tui_app.quarantine_details.is_empty(),
+            "expected prompt guard quarantine details in demo TUI"
+        );
+        assert!(tui_app.quarantine_details.iter().any(|q| {
+            q.alert_preserved && q.quarantined_payload.contains("<quarantined_payload>")
+        }));
 
         // Sandbox auto-cleans on drop
         drop(sandbox);

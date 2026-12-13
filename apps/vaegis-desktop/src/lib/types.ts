@@ -7,6 +7,7 @@ export type NavTab =
   | "appliance"
   | "scanner"
   | "guard"
+  | "mcp"
   | "harness"
   | "knowledge"
   | "system";
@@ -15,9 +16,11 @@ export type ViewStatus = "loading" | "empty" | "error" | "populated";
 
 export type AlertSeverity = "Critical" | "High" | "Medium" | "Low" | "Info";
 
+export type AlertSourceKind = "sast" | "deps" | "iac" | "mcp" | "live";
+
 export type VaultModelCategory = "gguf" | "onnx" | "safetensors";
 
-export type ExportReportFormat = "sarif" | "html";
+export type ExportReportFormat = "sarif" | "html" | "md" | "sbom";
 
 export type HarnessExportFormat = "json" | "html";
 
@@ -91,6 +94,12 @@ export interface SystemTelemetryResponse {
   forbiddenPickleCount: number;
 }
 
+export interface RedactionHitSummaryDto {
+  patternName: string;
+  count: number;
+  maskedPreview: string;
+}
+
 export interface VerifiedAlertDto {
   id: string;
   title: string;
@@ -109,6 +118,23 @@ export interface VerifiedAlertDto {
   unifiedDiff: string | null;
   fingerprint: string;
   falsePositive: boolean;
+  sourceKind: AlertSourceKind;
+  packageName: string | null;
+  packageVersion: string | null;
+  fixedIn: string | null;
+  exactQuote: string | null;
+  redactionHits: RedactionHitSummaryDto[];
+  suggestedContainmentCmd: string | null;
+  evidenceSource?: string | null;
+  isCisaKev?: boolean;
+  kevRansomware?: boolean;
+  crownJewel?: boolean;
+}
+
+export interface BlindSpotDto {
+  path: string;
+  stage: string;
+  reason: string;
 }
 
 export interface ScanDirectoryResponse {
@@ -120,6 +146,123 @@ export interface ScanDirectoryResponse {
   elapsedMs: number;
   readOnlyVerified: boolean;
   demoMode: boolean;
+  lockfilesScanned: number;
+  totalDependencies: number;
+  cveCount: number;
+  iacFilesScanned: number;
+  mcpFilesScanned: number;
+  blindSpots?: BlindSpotDto[];
+}
+
+export interface ContextLineDto {
+  line_number: number;
+  content: string;
+  is_highlighted: boolean;
+  redactions_applied: number;
+}
+
+export interface FileContextWindowDto {
+  file_path: string;
+  window_start: number;
+  window_end: number;
+  highlight_start: number;
+  highlight_end: number;
+  total_lines: number;
+  total_redactions: number;
+  lines: ContextLineDto[];
+}
+
+export interface BaselineEntryDto {
+  fingerprint: string;
+  ruleId: string;
+  file: string;
+  reason: string;
+  createdAt: string;
+  expiresAt: string | null;
+  actorMode: string;
+  active: boolean;
+}
+
+export interface AuditLogEntryDto {
+  seq: number;
+  timestamp_utc: string;
+  schema_version: string;
+  actor_mode: string;
+  action: string;
+  target_sha256: string;
+  verdict_summary: string;
+  redaction_count: number;
+  net_tx_bytes: number;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+export interface DiscoveredIdeMcpDto {
+  ide: string;
+  label: string;
+  configPath: string;
+  exists: boolean;
+  vaegisInstalled: boolean;
+  serverCount: number;
+}
+
+export interface IdeMcpAuditResponse {
+  ideConfigs: DiscoveredIdeMcpDto[];
+  alerts: VerifiedAlertDto[];
+  filesScanned: number;
+  redactedSecretsCount: number;
+  scannedAt: string;
+  workspacePath: string | null;
+}
+
+export interface McpInstallPreviewDto {
+  ide: string;
+  configPath: string;
+  currentJson: string;
+  proposedJson: string;
+  unifiedDiff: string;
+  alreadyInstalled: boolean;
+}
+
+export interface McpInstallResultDto {
+  ide: string;
+  configPath: string;
+  backupPath: string | null;
+  installed: boolean;
+  unifiedDiff: string;
+}
+
+export interface ImportModelResponse {
+  name: string;
+  destPath: string;
+  category: string;
+  sizeBytes: number;
+  sha256: string;
+  status: "verified_pin" | "sha256_computed" | "mismatch" | string;
+  pinnedLabel: string | null;
+  detail: string | null;
+}
+
+export interface LocalLlmExplainResponse {
+  available: boolean;
+  endpoint: string;
+  model: string | null;
+  explanation: string;
+  redactionsApplied: number;
+  latencyMs: number;
+}
+
+export interface TrayWatchStatusDto {
+  enabled: boolean;
+  intervalSecs: number;
+  targetHostId: string | null;
+  targetLabel: string;
+  minimizeToTray: boolean;
+  cycleCount: number;
+  lastRunUtc: string | null;
+  lastAlertCount: number;
+  lastUrgentCount: number;
+  lastStatusNote: string;
 }
 
 export interface GuardRedactionEntry {
@@ -379,7 +522,7 @@ export interface ArenaBenchmarksResponse {
   vramStressReports: VramStressReportEntry[];
 }
 
-export type HarnessMode = "local" | "ssh_ro" | "watch_server";
+export type HarnessMode = "local" | "ssh_ro" | "fleet" | "watch_server";
 
 export type HarnessSeverity = "CRITICAL" | "HIGH" | "MEDIUM" | "INFO";
 
@@ -397,6 +540,9 @@ export interface HarnessProcessEntry {
   exe_sha256: string | null;
   lineage: string[];
   suspicious_reasons: string[];
+  cpu_pct?: number;
+  mem_pct?: number;
+  rss_kb?: number;
 }
 
 export interface HarnessProcLineageResult {
@@ -515,6 +661,127 @@ export interface HarnessBaselineHit {
   rrf_score: number;
 }
 
+export interface HarnessToolTraceStep {
+  tool: string;
+  args_summary: string;
+  latency_ms: number;
+  status: string;
+  redacted_output: string;
+}
+
+export interface HarnessOsPackageUpdate {
+  package: string;
+  installed_version: string;
+  candidate_version: string;
+  repository: string;
+  is_security_update: boolean;
+  is_critical_exposed: boolean;
+}
+
+export interface HarnessOsPackagesResult {
+  target: string;
+  os_pretty_name: string;
+  kernel_release: string;
+  package_manager: string;
+  reboot_required: boolean;
+  total_upgradable: number;
+  security_updates_count: number;
+  critical_exposed_count: number;
+  updates: HarnessOsPackageUpdate[];
+  notes: string[];
+}
+
+export interface HarnessIpAccessEntry {
+  ip: string;
+  scope: string;
+  active_sockets: number;
+  local_ports: number[];
+  processes: string[];
+  accepted_logins: number;
+  failed_auth_count: number;
+  users_targeted: string[];
+  last_seen: string | null;
+  risk_signals: string[];
+}
+
+export interface HarnessIpAccessResult {
+  target: string;
+  total_unique_ips: number;
+  public_ips_count: number;
+  active_peer_ips_count: number;
+  failed_auth_total: number;
+  accepted_auth_total: number;
+  prompt_injections_quarantined: number;
+  secrets_redacted: number;
+  entries: HarnessIpAccessEntry[];
+  notes: string[];
+}
+
+export interface HarnessDiskUsageEntry {
+  mount_point: string;
+  filesystem: string;
+  total_gb: number;
+  used_gb: number;
+  used_pct: number;
+}
+
+export interface HarnessNetIfaceCounter {
+  interface: string;
+  rx_bytes: number;
+  tx_bytes: number;
+}
+
+export interface HarnessHostTelemetryResult {
+  target: string;
+  hostname: string;
+  os_label: string;
+  kernel_release: string;
+  arch: string;
+  cpu_cores: number;
+  cpu_pct: number;
+  load_1m: number;
+  load_5m: number;
+  load_15m: number;
+  mem_total_gb: number;
+  mem_used_gb: number;
+  mem_used_pct: number;
+  swap_total_gb: number;
+  swap_used_gb: number;
+  uptime_secs: number;
+  net_rx_bytes_total: number;
+  net_tx_bytes_total: number;
+  net_interfaces: HarnessNetIfaceCounter[];
+  disks: HarnessDiskUsageEntry[];
+  collected_at: string;
+  notes: string[];
+}
+
+export interface HarnessNetworkFlowEntry {
+  flow_key: string;
+  direction: string;
+  proto: string;
+  service_port: number | null;
+  local_endpoint: string;
+  remote_ip: string;
+  remote_port: number | null;
+  remote_scope: string;
+  state: string;
+  conn_count: number;
+  pid: number | null;
+  proc_name: string;
+  suspicious_reasons: string[];
+}
+
+export interface HarnessNetworkFlowsResult {
+  target: string;
+  total_flows: number;
+  outbound_public_count: number;
+  inbound_public_count: number;
+  listening_count: number;
+  suspicious_count: number;
+  flows: HarnessNetworkFlowEntry[];
+}
+
 export interface HarnessReport {
   mode: string;
   target: string;
@@ -531,6 +798,10 @@ export interface HarnessReport {
   sockets: HarnessNetInspectResult | null;
   dns_analysis: HarnessDnsBeaconResult | null;
   log_slice: HarnessLogSliceResult | null;
+  os_packages?: HarnessOsPackagesResult | null;
+  ip_access?: HarnessIpAccessResult | null;
+  host_telemetry?: HarnessHostTelemetryResult | null;
+  network_flows?: HarnessNetworkFlowsResult | null;
   baseline_hits: HarnessBaselineHit[];
   findings: HarnessFinding[];
   batch_summary: HarnessBatchSummary | null;
@@ -539,6 +810,42 @@ export interface HarnessReport {
   verified_findings_count: number;
   unverified_findings_count: number;
   notes: string[];
+  tool_trace?: HarnessToolTraceStep[];
+}
+
+export interface FleetHostEntry {
+  id: string;
+  label: string;
+  ssh_target: string;
+  group: string;
+  strict_host_key: boolean;
+  enabled: boolean;
+  log_file?: string | null;
+}
+
+export type FleetHostStatus = "ONLINE" | "DEGRADED" | "OFFLINE";
+
+export interface FleetNodeReport {
+  host: FleetHostEntry;
+  status: FleetHostStatus;
+  error: string | null;
+  elapsed_ms: number;
+  report: HarnessReport | null;
+}
+
+export interface FleetReport {
+  inspected_at: string;
+  total_hosts: number;
+  online_count: number;
+  degraded_count: number;
+  offline_count: number;
+  total_findings: number;
+  urgent_findings: number;
+  total_security_updates: number;
+  total_ssh_tx_bytes: number;
+  telemetry_egress_bytes: number;
+  elapsed_ms: number;
+  nodes: FleetNodeReport[];
 }
 
 export interface HarnessTemplatesResponse {

@@ -4,6 +4,27 @@ All notable changes to **VAegis Community** (`vantbhp/vaegis`) are documented in
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-14
+
+### Added
+
+- **Unified Air-Gapped AppSec & AI-Sec Engines (`crates/vaegis-core`):**
+  - **Dependency & Supply-Chain CVE + CycloneDX 1.6 SBOM Scanner (`deps_audit`):** Parses 6 lockfile ecosystems (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `requirements.txt`, `poetry.lock`, `go.mod`), matches offline OSV + CISA KEV + MITRE CTID ATT&CK snapshot (`osv_kev_snapshot.json` with SHA-256 verification and 30-day freshness alert), exports CycloneDX 1.6 SBOM, and reports explicit `BLIND SPOTS` on unparseable lockfiles.
+  - **IaC Security Auditor (`iac_audit`):** 32 offline deterministic rules across Dockerfiles, Kubernetes YAML, Terraform HCL, and GitHub Actions workflows.
+  - **MCP & AI Agent Shield (`mcp_audit`):** Auto-discovers 6 IDEs (Claude Code, Cursor, Antigravity, Windsurf, VS Code Copilot, Zed), enforces `VAEGIS-MCP-001..006` policy checks (allowlist/denylist, Crown Jewels, secret/over-privileged configs), and provides safe `--install` dry-run/apply with backup.
+  - **Baseline & False-Positive Governance (`baseline.rs`, `paths.rs`):** Unified `PlatformPaths` (`config.toml`, `audit_trail.jsonl`, `baseline.json`, `fleet.toml`, `osv_kev_snapshot.json`) shared across CLI, TUI, and Desktop; TTL-based muting with line-independent fingerprints, symlink-safe `±25L` pre-slice secret redaction, and anti-FP allowlist.
+- **Live Host & Zero-Agent Multi-Host SSH Fleet Harness (`network_harness.rs`, `fleet.rs`):**
+  - **1-Shot Read-Only SSH Probe:** Batches processes (with `%CPU`/`%MEM`/`RSS`), sockets, `/proc` host telemetry (CPU/loadavg, RAM/swap, disk mounts, net RX/TX counters), OS packages & security patch posture, Access IP intelligence (0 GeoIP egress), and sanitized live log stream into a single read-only SSH handshake (~5× faster on remote hosts/AWS SSM).
+  - **Directional Live Network Flows:** Zero-extra-I/O `OUTBOUND` / `INBOUND` / `LISTEN` / `LOCAL` flow aggregation with `[+NEW]` Watch diffing and live `↓↑ KB/s` throughput deltas.
+  - **Zero-Agent Multi-Host SSH Fleet (Tier A):** Shared `fleet.toml` inventory (`0o600`, symlink-safe, injection-resistant), read-only `~/.ssh/config` auto-discovery (`vaegis fleet import-ssh`), bounded parallel inspection (`vaegis fleet inspect`, `vaegis inspect --fleet`, `vaegis tui --fleet`), and per-host `ONLINE` / `DEGRADED` / `OFFLINE` isolation.
+- **3-Pane Combat TUI & Desktop Workbench (`crates/vaegis-core/src/tui`, `apps/vaegis-desktop`):**
+  - **TUI (`vaegis tui`):** 3-pane combat workbench with `1:LIVE` / `2:STATIC` modes, persistent Host Vitals bar, 5 LIVE sub-views (`v`: Alerts, Fleet Matrix, Flows & Telemetry, Access IPs & Patches, Processes & Logs), direct Fleet Matrix shortcut (`F`), in-TUI `~/.ssh/config` import (`I`), Host/SSH & Watch modal (`h`), Quarantine Inspector (`g`), and Settings panel (`s`).
+  - **Desktop App (`VAegis.app`, Tauri v2):** Native macOS System Tray Watch indicator, Unified Scanner (SAST + Deps/SBOM + IaC + MCP), 4-card SSH/Local Host Telemetry Strip, Live Flows (`+N NEW`) filter bar, and Multi-Host **Fleet** management tab with 1-click `~/.ssh/config` import and per-host drill-down.
+
+### Fixed
+
+- Eliminated production false positives observed on rootless Podman / reverse-proxy hosts: excluded HTTP access logs and systemd/Podman `.scope` lifecycle units from DNS/DGA parsing, restricted opportunistic live-stream DNS beacon checks to explicit resolver markers (`mean >= 5.0s`), normalized IPv4-mapped IPv6 (`::ffff:x.x.x.x`) addresses in scope classification and UFW playbooks, recognized inbound server sockets and standard infra ports (`25, 465, 3306, 5432, 6379`), and replaced transient Watch snapshot findings per poll instead of accumulating stale alerts.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added

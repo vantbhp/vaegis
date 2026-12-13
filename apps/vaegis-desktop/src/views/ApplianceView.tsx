@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -7,16 +7,33 @@ import {
   Copy,
   Cpu,
   FolderOpen,
+  History,
   Lock,
   Network,
+  Play,
+  Plug,
+  Radio,
   ShieldAlert,
   ShieldCheck,
+  Square,
   XCircle,
 } from "lucide-react";
 import { StateShell } from "../components/StateShell";
 import { useI18n } from "../i18n";
-import { pickScanDirectory } from "../lib/ipc";
-import type { NavTab, SystemTelemetryResponse, ViewStatus } from "../lib/types";
+import {
+  discoverAndAuditIdeMcp,
+  getTrayWatchStatus,
+  pickScanDirectory,
+  readAuditTrail,
+  setBackgroundWatch,
+} from "../lib/ipc";
+import type {
+  AuditLogEntryDto,
+  NavTab,
+  SystemTelemetryResponse,
+  TrayWatchStatusDto,
+  ViewStatus,
+} from "../lib/types";
 
 export interface ApplianceViewProps {
   telemetry: SystemTelemetryResponse | null;
@@ -54,6 +71,72 @@ export function ApplianceView({
   const [copiedRepo, setCopiedRepo] = useState<boolean>(false);
   const [pickingFolder, setPickingFolder] = useState<boolean>(false);
   const [pickHint, setPickHint] = useState<string | null>(null);
+
+  // Wave 1.1 Live Security Posture state
+  const [trayStatus, setTrayStatus] = useState<TrayWatchStatusDto | null>(null);
+  const [togglingWatch, setTogglingWatch] = useState<boolean>(false);
+  const [mcpCounts, setMcpCounts] = useState<{
+    installed: number;
+    total: number;
+  } | null>(null);
+  const [recentEvents, setRecentEvents] = useState<AuditLogEntryDto[]>([]);
+
+  const loadPosture = useCallback(async () => {
+    try {
+      const [tray, audit, mcp] = await Promise.all([
+        getTrayWatchStatus().catch(() => null),
+        readAuditTrail(5, null).catch(() => []),
+        discoverAndAuditIdeMcp(null).catch(() => null),
+      ]);
+      if (tray) setTrayStatus(tray);
+      setRecentEvents(audit);
+      if (mcp) {
+        const installed = mcp.ideConfigs.filter((c) => c.vaegisInstalled).length;
+        setMcpCounts({ installed, total: mcp.ideConfigs.length });
+      }
+    } catch {
+      // Non-fatal in preview
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPosture();
+  }, [loadPosture, telemetry]);
+
+  const handleToggleTrayWatch = useCallback(async () => {
+    if (!trayStatus) return;
+    setTogglingWatch(true);
+    try {
+      const next = await setBackgroundWatch({
+        enabled: !trayStatus.enabled,
+        intervalSecs: trayStatus.intervalSecs,
+        targetHostId: trayStatus.targetHostId,
+      });
+      setTrayStatus(next);
+    } catch (err) {
+      setPickHint(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingWatch(false);
+    }
+  }, [trayStatus]);
+
+  const handleToggleMinimizeToTray = useCallback(
+    async (checked: boolean) => {
+      if (!trayStatus) return;
+      try {
+        const next = await setBackgroundWatch({
+          enabled: trayStatus.enabled,
+          intervalSecs: trayStatus.intervalSecs,
+          targetHostId: trayStatus.targetHostId,
+          minimizeToTray: checked,
+        });
+        setTrayStatus(next);
+      } catch (err) {
+        setPickHint(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [trayStatus]
+  );
 
   const effectiveStatus: ViewStatus =
     status === "populated" && !telemetry ? "empty" : status;
@@ -348,6 +431,160 @@ export function ApplianceView({
                       ? t("appliance.kpiAirGapOk")
                       : t("appliance.kpiAirGapWarn")}
                   </div>
+                </div>
+              </div>
+            </section>
+
+            {/* Wave 1.1: Live Security Posture (Background Tray Watch + Protected IDE MCP + Latest 5 Audit Events) */}
+            <section className="panel">
+              <div className="panel-header">
+                <h3 className="panel-title panel-heading-inline">
+                  <ShieldCheck size={15} className="icon-accent" />
+                  <span>{t("appliance.postureTitle")}</span>
+                </h3>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => onNavigate("system")}
+                >
+                  <History size={12} />
+                  <span>{t("appliance.recentAuditViewAll")}</span>
+                </button>
+              </div>
+              <div className="panel-body">
+                <div className="posture-strip">
+                  <div className="rag-card">
+                    <div className="row-between-wrap">
+                      <span className="field-label panel-heading-inline">
+                        <Radio size={13} className="icon-accent" />
+                        <span>{t("appliance.trayWatchLabel")}</span>
+                      </span>
+                      <span
+                        className={`badge ${
+                          trayStatus?.enabled ? "badge-safe" : "badge-neutral"
+                        }`}
+                      >
+                        {trayStatus?.enabled
+                          ? t("appliance.trayWatchOn", {
+                              secs: trayStatus.intervalSecs,
+                            })
+                          : t("appliance.trayWatchOff")}
+                      </span>
+                    </div>
+                    <div className="text-secondary" style={{ fontSize: "12.5px" }}>
+                      {trayStatus?.lastStatusNote ?? "Idle · Read-Only"}
+                    </div>
+                    <div className="row-between-wrap">
+                      <button
+                        type="button"
+                        className={`btn btn-xs ${
+                          trayStatus?.enabled ? "btn-ghost" : "btn-primary"
+                        }`}
+                        disabled={!trayStatus || togglingWatch}
+                        onClick={() => void handleToggleTrayWatch()}
+                      >
+                        {trayStatus?.enabled ? (
+                          <Square size={11} />
+                        ) : (
+                          <Play size={11} />
+                        )}
+                        <span>
+                          {trayStatus?.enabled
+                            ? t("appliance.trayWatchToggleOff")
+                            : t("appliance.trayWatchToggleOn")}
+                        </span>
+                      </button>
+                      {trayStatus && (
+                        <label className="inline-check-label">
+                          <input
+                            type="checkbox"
+                            className="inline-check-input"
+                            checked={trayStatus.minimizeToTray}
+                            onChange={(e) =>
+                              void handleToggleMinimizeToTray(e.target.checked)
+                            }
+                          />
+                          <span>{t("appliance.trayMinimizeLabel")}</span>
+                        </label>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="rag-card">
+                    <div className="row-between-wrap">
+                      <span className="field-label panel-heading-inline">
+                        <Plug size={13} className="icon-accent" />
+                        <span>{t("appliance.mcpProtectedLabel")}</span>
+                      </span>
+                      <span
+                        className={`badge ${
+                          mcpCounts && mcpCounts.installed > 0
+                            ? "badge-safe"
+                            : "badge-warn"
+                        }`}
+                      >
+                        {mcpCounts
+                          ? `${mcpCounts.installed} / ${mcpCounts.total}`
+                          : "—"}
+                      </span>
+                    </div>
+                    <div className="text-secondary" style={{ fontSize: "12.5px" }}>
+                      {mcpCounts
+                        ? t("appliance.mcpProtectedMeta", {
+                            installed: mcpCounts.installed,
+                            total: mcpCounts.total,
+                          })
+                        : t("shell.probing")}
+                    </div>
+                    <div className="row-wrap">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => onNavigate("mcp")}
+                      >
+                        <Plug size={11} />
+                        <span>{t("appliance.mcpOpenAction")}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="stack-sm border-top-divider">
+                  <div className="field-label panel-heading-inline">
+                    <History size={12} className="icon-accent" />
+                    <span>{t("appliance.recentAuditTitle")}</span>
+                  </div>
+                  {recentEvents.length === 0 ? (
+                    <p className="text-secondary" style={{ margin: 0 }}>
+                      {t("appliance.recentAuditEmpty")}
+                    </p>
+                  ) : (
+                    <div className="table-wrap">
+                      <table className="data-table data-table-compact">
+                        <tbody>
+                          {recentEvents.map((ev) => (
+                            <tr key={`${ev.seq}-${ev.entry_hash}`}>
+                              <td className="mono-xs text-muted">#{ev.seq}</td>
+                              <td>
+                                <span className="badge badge-neutral mono-tech">
+                                  {ev.actor_mode}
+                                </span>
+                              </td>
+                              <td className="mono-xs">{ev.action}</td>
+                              <td className="text-secondary">
+                                {ev.verdict_summary}
+                              </td>
+                              <td className="cell-right mono-xs text-muted">
+                                {ev.timestamp_utc
+                                  .replace("T", " ")
+                                  .slice(0, 19)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               </div>
             </section>

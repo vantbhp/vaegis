@@ -1,6 +1,7 @@
+use crate::config::PolicyConfig;
 use crate::models::{
-    ComplianceTag, EvidenceSnippet, RemediationDiff, ScanSummary, Severity, Tier,
-    VerificationStatus, VerifiedAlert,
+    AlertSourceKind, BlindSpot, ComplianceTag, EvidenceSnippet, RedactionHitSummary,
+    RemediationDiff, ScanSummary, Severity, Tier, VerificationStatus, VerifiedAlert,
 };
 use globset::{Glob, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -71,6 +72,8 @@ pub struct SecretRedactor {
     entropy_token_regex: Regex,
     uuid_regex: Regex,
     hash_context_regex: Regex,
+    non_secret_context_regex: Regex,
+    public_key_context_regex: Regex,
 }
 
 impl Default for SecretRedactor {
@@ -128,6 +131,14 @@ impl SecretRedactor {
                 replacement: "[REDACTED:DB_CREDENTIAL_URI]",
             },
             SecretRule {
+                name: "http_basic_auth_uri",
+                regex: Regex::new(
+                    r#"(?i)https?://[^:\s"'`/@]+:[^@\s"'`/]+@[^\s"'`,;)]+"#,
+                )
+                .expect("valid http basic auth uri regex"),
+                replacement: "[REDACTED:HTTP_BASIC_AUTH_URI]",
+            },
+            SecretRule {
                 name: "stripe_live_key",
                 regex: Regex::new(r"sk_live_[A-Za-z0-9]{16,}").expect("valid stripe live regex"),
                 replacement: "[REDACTED:STRIPE_LIVE_KEY]",
@@ -165,6 +176,16 @@ impl SecretRedactor {
         let hash_context_regex =
             Regex::new(r"(?i)(?:sha-?256\s*[:=]?|\b(?:checksum|hash|digest)\b)")
                 .expect("valid hash context regex");
+        // Anti-FP allowlist for non-secret pagination/idempotency/accounting tokens (Vigil-inspired)
+        let non_secret_context_regex = Regex::new(
+            r"(?i)\b(?:next_?token|page_?token|continuation_?token|client_?token|idempotency_?token|token_?count|max_?tokens|token_?type|csrf_?cookie_?name)\b",
+        )
+        .expect("valid non-secret context regex");
+        // Public verification keys (SPKI PEM / SSH public keys) are intentionally public, not secrets
+        let public_key_context_regex = Regex::new(
+            r"(?i)(?:-----BEGIN [A-Z0-9 ]*PUBLIC KEY-----|\b[a-z0-9_-]*(?:pub_?key|public_?key)[a-z0-9_-]*\b|\bssh-(?:ed25519|rsa|ecdsa)\b)",
+        )
+        .expect("valid public key context regex");
 
         Self {
             rules,
@@ -172,6 +193,8 @@ impl SecretRedactor {
             entropy_token_regex,
             uuid_regex,
             hash_context_regex,
+            non_secret_context_regex,
+            public_key_context_regex,
         }
     }
 
@@ -237,6 +260,18 @@ impl SecretRedactor {
                     continue;
                 }
 
+                // Allowlist 3: Public keys (Ed25519/RSA/SPKI PUBLIC KEY) are not private secrets
+                if self.public_key_context_regex.is_match(prefix_window)
+                    || self.public_key_context_regex.is_match(line)
+                {
+                    continue;
+                }
+
+                // Allowlist 4: Pagination, idempotency, and token-budget metadata keys
+                if self.non_secret_context_regex.is_match(prefix_window) {
+                    continue;
+                }
+
                 let entropy = shannon_entropy(tok);
                 let is_high_entropy = if pure_hex {
                     tok.len() >= 32 && entropy >= 3.5
@@ -295,6 +330,52 @@ impl SecretRedactor {
 
         current = self.redact_high_entropy(&current, &mut hits);
 
+        (current, hits)
+    }
+
+    /// Masks all secrets across multi-line text while preserving exact line counts so
+    /// downstream line-indexed context slicers (`±25L`) never shift line numbers or leak
+    /// boundary-straddling credentials (such as multi-line PEM private keys).
+    pub fn redact_preserving_lines(&self, input: &str) -> (String, Vec<RedactionHit>) {
+        let mut current = input.to_string();
+        let mut hits = Vec::new();
+
+        for rule in &self.rules {
+            let matches: Vec<(usize, usize)> = rule
+                .regex
+                .find_iter(&current)
+                .map(|m| (m.start(), m.end()))
+                .collect();
+
+            if !matches.is_empty() {
+                for (start, end) in &matches {
+                    hits.push(RedactionHit {
+                        pattern_name: rule.name.to_string(),
+                        start: *start,
+                        end: *end,
+                        masked_preview: rule.replacement.to_string(),
+                    });
+                }
+                current = rule
+                    .regex
+                    .replace_all(&current, |caps: &regex::Captures<'_>| {
+                        let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                        let newline_count = matched.bytes().filter(|&b| b == b'\n').count();
+                        if newline_count == 0 {
+                            rule.replacement.to_string()
+                        } else {
+                            let mut preserved = Vec::with_capacity(newline_count + 1);
+                            for _ in 0..=newline_count {
+                                preserved.push(rule.replacement);
+                            }
+                            preserved.join("\n")
+                        }
+                    })
+                    .into_owned();
+            }
+        }
+
+        current = self.redact_high_entropy(&current, &mut hits);
         (current, hits)
     }
 }
@@ -895,7 +976,7 @@ impl DeterministicScanner {
                     file_path: file_label.to_string(),
                     line_start,
                     line_end,
-                    code_lines: vec![masked],
+                    code_lines: vec![masked.clone()],
                     verified: true,
                     verification_note: Some(
                         "Verified & redacted multi-line PEM block by Layer-1 Guard".to_string(),
@@ -905,6 +986,21 @@ impl DeterministicScanner {
                 remediation: diff,
                 verification_status: VerificationStatus::Verified,
                 false_positive: false,
+                source_kind: AlertSourceKind::StaticSast,
+                exact_quote: Some(masked.clone()),
+                redaction_hits: vec![RedactionHitSummary {
+                    pattern_name: "pem_private_key".to_string(),
+                    count: 1,
+                    masked_preview: masked,
+                }],
+                suggested_containment_cmd: None,
+                package_name: None,
+                package_version: None,
+                fixed_in: None,
+                evidence_source: Some("sast:pem_block".to_string()),
+                is_cisa_kev: false,
+                kev_ransomware: false,
+                crown_jewel: false,
             });
         }
 
@@ -955,6 +1051,24 @@ impl DeterministicScanner {
                         remediation: diff,
                         verification_status: VerificationStatus::Verified,
                         false_positive: false,
+                        source_kind: AlertSourceKind::StaticSast,
+                        exact_quote: Some(redacted_line.clone()),
+                        redaction_hits: hits
+                            .iter()
+                            .map(|h| RedactionHitSummary {
+                                pattern_name: h.pattern_name.clone(),
+                                count: 1,
+                                masked_preview: h.masked_preview.clone(),
+                            })
+                            .collect(),
+                        suggested_containment_cmd: None,
+                        package_name: None,
+                        package_version: None,
+                        fixed_in: None,
+                        evidence_source: Some("sast:secret_redactor".to_string()),
+                        is_cisa_kev: false,
+                        kev_ransomware: false,
+                        crown_jewel: false,
                     });
                 }
             }
@@ -996,7 +1110,7 @@ impl DeterministicScanner {
                             file_path: file_label.to_string(),
                             line_start: line_no,
                             line_end: line_no,
-                            code_lines: vec![safe_line],
+                            code_lines: vec![safe_line.clone()],
                             verified: true,
                             verification_note: Some("Verified against source line".to_string()),
                         },
@@ -1004,6 +1118,17 @@ impl DeterministicScanner {
                         remediation: diff,
                         verification_status: VerificationStatus::Verified,
                         false_positive: false,
+                        source_kind: AlertSourceKind::StaticSast,
+                        exact_quote: Some(safe_line),
+                        redaction_hits: Vec::new(),
+                        suggested_containment_cmd: None,
+                        package_name: None,
+                        package_version: None,
+                        fixed_in: None,
+                        evidence_source: Some(format!("sast:{}", det.rule_id)),
+                        is_cisa_kev: false,
+                        kev_ransomware: false,
+                        crown_jewel: false,
                     });
                 }
             }
@@ -1032,6 +1157,7 @@ impl DeterministicScanner {
         let mut hallucination_rejected_count = 0usize;
         let mut redacted_secrets_count = 0usize;
         let mut all_alerts = Vec::new();
+        let mut blind_spots = Vec::new();
 
         let mut glob_builder = GlobSetBuilder::new();
         for pat in &options.exclude_globs {
@@ -1075,13 +1201,38 @@ impl DeterministicScanner {
         });
 
         for entry_res in walk_builder.build() {
-            let Ok(entry) = entry_res else {
-                continue;
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    skipped_files += 1;
+                    blind_spots.push(BlindSpot {
+                        path: canonical_root.display().to_string(),
+                        stage: "sast".to_string(),
+                        reason: format!("directory_walk_error: {err}"),
+                    });
+                    continue;
+                }
             };
+            let path = entry.path();
+            if entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false) {
+                if Self::is_scannable_extension(path) {
+                    let rel_str = path
+                        .strip_prefix(&canonical_root)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    skipped_files += 1;
+                    blind_spots.push(BlindSpot {
+                        path: rel_str,
+                        stage: "sast".to_string(),
+                        reason: "symlink_rejected".to_string(),
+                    });
+                }
+                continue;
+            }
             if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
                 continue;
             }
-            let path = entry.path();
             let rel_str = if canonical_root.is_file() {
                 path.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1108,20 +1259,35 @@ impl DeterministicScanner {
 
             let meta = match entry.metadata() {
                 Ok(m) => m,
-                Err(_) => {
+                Err(err) => {
                     skipped_files += 1;
+                    blind_spots.push(BlindSpot {
+                        path: rel_str,
+                        stage: "sast".to_string(),
+                        reason: format!("metadata_unreadable: {err}"),
+                    });
                     continue;
                 }
             };
             if meta.len() > 2 * 1024 * 1024 {
                 skipped_files += 1;
+                blind_spots.push(BlindSpot {
+                    path: rel_str,
+                    stage: "sast".to_string(),
+                    reason: format!("file_too_large ({} bytes > 2 MiB)", meta.len()),
+                });
                 continue;
             }
 
             let content = match fs::read_to_string(path) {
                 Ok(c) => c,
-                Err(_) => {
+                Err(err) => {
                     skipped_files += 1;
+                    blind_spots.push(BlindSpot {
+                        path: rel_str,
+                        stage: "sast".to_string(),
+                        reason: format!("unreadable_or_non_utf8: {err}"),
+                    });
                     continue;
                 }
             };
@@ -1214,8 +1380,41 @@ impl DeterministicScanner {
             tier,
             air_gapped: true,
             read_only: true,
+            blind_spots,
         })
     }
+}
+
+/// Applies `[policy].crown_jewel_paths` tagging to alerts and returns the number tagged.
+pub fn apply_crown_jewel_policy(alerts: &mut [VerifiedAlert], policy: &PolicyConfig) -> usize {
+    if policy.crown_jewel_paths.is_empty() {
+        return 0;
+    }
+    let mut tagged = 0usize;
+    for alert in alerts.iter_mut() {
+        if policy.is_crown_jewel(&alert.evidence.file_path) {
+            alert.crown_jewel = true;
+            if !alert.title.starts_with("[CROWN JEWEL]") {
+                alert.title = format!("[CROWN JEWEL] {}", alert.title);
+            }
+            tagged += 1;
+        }
+    }
+    tagged
+}
+
+/// Deterministic alert priority ordering: KEV-Ransomware -> KEV -> Crown Jewel -> Severity -> Path -> Line.
+pub fn sort_alerts_by_priority(alerts: &mut [VerifiedAlert]) {
+    alerts.sort_by(|a, b| {
+        b.kev_ransomware
+            .cmp(&a.kev_ransomware)
+            .then_with(|| b.is_cisa_kev.cmp(&a.is_cisa_kev))
+            .then_with(|| b.crown_jewel.cmp(&a.crown_jewel))
+            .then_with(|| b.severity.cmp(&a.severity))
+            .then_with(|| a.evidence.file_path.cmp(&b.evidence.file_path))
+            .then_with(|| a.evidence.line_start.cmp(&b.evidence.line_start))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 #[cfg(test)]
@@ -1668,5 +1867,34 @@ mod tests {
             .alerts
             .iter()
             .any(|a| a.evidence.file_path == "Dockerfile"));
+        assert!(
+            summary
+                .blind_spots
+                .iter()
+                .any(|bs| bs.path == "bad_utf8.py" && bs.stage == "sast"),
+            "expected explicit blind spot for unreadable non-UTF8 file, got {:?}",
+            summary.blind_spots
+        );
+    }
+
+    #[test]
+    fn anti_fp_allowlist_ignores_pagination_tokens_and_public_keys_while_masking_http_basic_auth() {
+        let redactor = SecretRedactor::new();
+        let safe_input = concat!(
+            "next_token = \"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\"\n",
+            "page_token = \"PqRsTuVwXyZ0123456789AbCdEfGhIjKlMnOp\"\n",
+            "continuation_token = \"ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210\"\n",
+            "idempotency_token = \"QwErTyUiOpAsDfGhJkLzXcVbNm1234567890\"\n",
+            "DEFAULT_RELEASE_PUBKEY_PEM=\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAQqweXXN0KAA9QCT9uf8HnCM5t8UY9ccySdzDTTwT8Sg=\\n-----END PUBLIC KEY-----\"\n"
+        );
+        let (out, hits) = redactor.redact(safe_input);
+        assert!(hits.is_empty(), "expected 0 false positive secret hits, got {:?}", hits);
+        assert_eq!(out, safe_input);
+
+        let uri_input = "UPSTREAM=https://deploy_user:SuperSecretPass99!@internal.example.local/api";
+        let (redacted_uri, uri_hits) = redactor.redact(uri_input);
+        assert!(!uri_hits.is_empty());
+        assert!(!redacted_uri.contains("SuperSecretPass99"));
+        assert!(redacted_uri.contains("[REDACTED:HTTP_BASIC_AUTH_URI]"));
     }
 }

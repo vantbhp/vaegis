@@ -4,6 +4,7 @@ import {
   Cpu,
   HardDrive,
   Network,
+  Plug,
   ScanSearch,
   Server,
   ShieldAlert,
@@ -24,9 +25,10 @@ export const NAV_ITEMS: NavItemConfig[] = [
   { id: "appliance", labelKey: "nav.appliance", shortcutKey: "1", icon: Server },
   { id: "scanner", labelKey: "nav.scanner", shortcutKey: "2", icon: ScanSearch },
   { id: "guard", labelKey: "nav.guard", shortcutKey: "3", icon: ShieldAlert },
-  { id: "harness", labelKey: "nav.harness", shortcutKey: "4", icon: Network },
-  { id: "knowledge", labelKey: "nav.knowledge", shortcutKey: "5", icon: BookOpen },
-  { id: "system", labelKey: "nav.system", shortcutKey: "6", icon: Cpu },
+  { id: "mcp", labelKey: "nav.mcp", shortcutKey: "4", icon: Plug },
+  { id: "harness", labelKey: "nav.harness", shortcutKey: "5", icon: Network },
+  { id: "knowledge", labelKey: "nav.knowledge", shortcutKey: "6", icon: BookOpen },
+  { id: "system", labelKey: "nav.system", shortcutKey: "7", icon: Cpu },
 ];
 
 function formatNavShortcut(shortcutKey: string, osFamily: OsFamily): string {

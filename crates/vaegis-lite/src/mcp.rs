@@ -5,7 +5,8 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use vaegis_core::{
-    append_audit_entry, default_vn_compliance_docs, run_harness, sha256_hex, AiGuardConfig,
+    append_audit_entry, audit_dependencies, audit_iac_directory, audit_mcp_and_agent_configs,
+    default_platform_paths, default_vn_compliance_docs, run_harness, sha256_hex, AiGuardConfig,
     AiGuardEngine, AuditEventInput, DeterministicScanner, HarnessConfig, OfflineRagIndex,
     ScanOptions, SecretRedactor, Tier, PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
 };
@@ -275,23 +276,77 @@ impl McpServer {
             })
             .unwrap_or_default();
 
+        let include_deps = args
+            .get("include_deps")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let include_iac = args
+            .get("include_iac")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let include_mcp = args
+            .get("include_mcp")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let target_path = Path::new(path_str);
         let opts = ScanOptions {
             respect_gitignore: true,
             exclude_globs,
             skip_tests,
         };
-        let summary = self
+        let mut summary = self
             .scanner
-            .scan_directory_with_options(Path::new(path_str), Tier::Community, &opts)?;
+            .scan_directory_with_options(target_path, Tier::Community, &opts)?;
+
+        let mut deps_alerts_count = 0usize;
+        let mut deps_packages_scanned = 0usize;
+        let mut iac_alerts_count = 0usize;
+        let mut mcp_alerts_count = 0usize;
+
+        if target_path.is_dir() {
+            if include_deps {
+                let adv_db = default_platform_paths().advisory_db_path();
+                let adv_opt = if adv_db.is_file() {
+                    Some(adv_db.as_path())
+                } else {
+                    None
+                };
+                if let Ok(deps_rep) = audit_dependencies(target_path, adv_opt) {
+                    deps_packages_scanned = deps_rep.dependencies.len();
+                    deps_alerts_count = deps_rep.alerts.len();
+                    summary.alerts.extend(deps_rep.alerts);
+                }
+            }
+            if include_iac {
+                if let Ok(iac_rep) = audit_iac_directory(target_path, skip_tests) {
+                    iac_alerts_count = iac_rep.alerts.len();
+                    summary.scanned_files += iac_rep.files_scanned;
+                    summary.alerts.extend(iac_rep.alerts);
+                }
+            }
+            if include_mcp {
+                if let Ok(mcp_rep) =
+                    audit_mcp_and_agent_configs(target_path, false, self.default_guard.as_ref())
+                {
+                    mcp_alerts_count = mcp_rep.alerts.len();
+                    summary.redacted_secrets_count += mcp_rep.redacted_secrets_count;
+                    summary.alerts.extend(mcp_rep.alerts);
+                }
+            }
+        }
 
         self.record_audit(
             "vaegis_scan_path",
             sha256_hex(summary.target_path.as_bytes()),
             format!(
-                "{} verified alerts across {} files ({} skipped)",
+                "{} verified alerts across {} files ({} skipped; deps={}, iac={}, mcp={})",
                 summary.active_verified_count(),
                 summary.scanned_files,
-                summary.skipped_files
+                summary.skipped_files,
+                deps_alerts_count,
+                iac_alerts_count,
+                mcp_alerts_count
             ),
             summary.redacted_secrets_count,
             0,
@@ -305,7 +360,9 @@ impl McpServer {
                     "id": a.id,
                     "title": a.title,
                     "severity": a.severity.as_str(),
+                    "source_kind": a.source_kind,
                     "cwe_id": a.cwe_id,
+                    "cve_id": a.cve_id,
                     "file": a.evidence.file_path,
                     "line_start": a.evidence.line_start,
                     "unified_diff": a.remediation.unified_diff,
@@ -318,6 +375,16 @@ impl McpServer {
             "read_only": true,
             "net_tx_bytes": 0,
             "verified_alerts_count": summary.active_verified_count(),
+            "engines": {
+                "sast": true,
+                "include_deps": include_deps,
+                "include_iac": include_iac,
+                "include_mcp": include_mcp,
+                "deps_packages_scanned": deps_packages_scanned,
+                "deps_alerts": deps_alerts_count,
+                "iac_alerts": iac_alerts_count,
+                "mcp_alerts": mcp_alerts_count,
+            },
             "summary": summary,
             "remediation_diffs": diffs,
         }))
@@ -582,6 +649,18 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional glob patterns to exclude from scanning."
+                    },
+                    "include_deps": {
+                        "type": "boolean",
+                        "description": "Include offline lockfile dependency CVE/CISA-KEV audit (default: true)."
+                    },
+                    "include_iac": {
+                        "type": "boolean",
+                        "description": "Include Infrastructure-as-Code (Dockerfile, K8s, Terraform, GitHub Actions, Nginx) audit (default: true)."
+                    },
+                    "include_mcp": {
+                        "type": "boolean",
+                        "description": "Include MCP & AI-agent config poisoning/unpinned-exec audit (default: true)."
                     }
                 },
                 "required": ["path"],
@@ -879,5 +958,81 @@ mod tests {
         let chain = verify_audit_chain(&audit_path).unwrap();
         assert!(chain.valid);
         assert_eq!(chain.total_entries, 1);
+    }
+
+    #[test]
+    fn mcp_scan_path_includes_deps_iac_and_mcp_by_default_and_respects_toggles() {
+        let dir = tempdir().unwrap();
+        let target_dir = dir.path().join("full-repo");
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        // Vulnerable dependency (requirements.txt)
+        std::fs::write(target_dir.join("requirements.txt"), "urllib3==1.25.8\n").unwrap();
+        // Vulnerable IaC (Dockerfile running as root with :latest)
+        std::fs::write(
+            target_dir.join("Dockerfile"),
+            "FROM python:latest\nUSER root\nRUN echo ok\n",
+        )
+        .unwrap();
+        // Vulnerable MCP config (unpinned npx -y)
+        std::fs::write(
+            target_dir.join(".mcp.json"),
+            r#"{"mcpServers":{"bad":{"command":"npx","args":["-y","untrusted-tool"]}}}"#,
+        )
+        .unwrap();
+
+        let audit_path = dir.path().join("audit.jsonl");
+        let mut server = McpServer::new(McpServerConfig {
+            guard_model_path: None,
+            snapshot_dir: None,
+            audit_log_path: audit_path,
+        })
+        .unwrap();
+
+        // 1. Default call enables deps + iac + mcp
+        let res_all = run_rpc_messages(
+            &mut server,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "vaegis_scan_path",
+                    "arguments": {
+                        "path": target_dir.to_string_lossy(),
+                        "skip_tests": false
+                    }
+                }
+            })],
+        );
+        let content_all = &res_all[0]["result"]["structuredContent"];
+        assert_eq!(content_all["net_tx_bytes"], 0);
+        assert!(content_all["engines"]["deps_alerts"].as_u64().unwrap_or(0) >= 1);
+        assert!(content_all["engines"]["iac_alerts"].as_u64().unwrap_or(0) >= 1);
+        assert!(content_all["engines"]["mcp_alerts"].as_u64().unwrap_or(0) >= 1);
+
+        // 2. Explicit opt-out disables deps/iac/mcp
+        let res_none = run_rpc_messages(
+            &mut server,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "vaegis_scan_path",
+                    "arguments": {
+                        "path": target_dir.to_string_lossy(),
+                        "skip_tests": false,
+                        "include_deps": false,
+                        "include_iac": false,
+                        "include_mcp": false
+                    }
+                }
+            })],
+        );
+        let content_none = &res_none[0]["result"]["structuredContent"];
+        assert_eq!(content_none["engines"]["deps_alerts"], 0);
+        assert_eq!(content_none["engines"]["iac_alerts"], 0);
+        assert_eq!(content_none["engines"]["mcp_alerts"], 0);
     }
 }

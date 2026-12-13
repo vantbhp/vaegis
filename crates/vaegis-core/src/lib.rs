@@ -2,29 +2,56 @@
 //! offline RAG, hardware profiler, SARIF/HTML exporters, and responsive TUI for VAegis.
 
 pub mod audit_log;
+pub mod baseline;
 pub mod config;
+pub mod deps_audit;
+pub mod fleet;
 pub mod guard_deterministic;
 pub mod guard_onnx;
 pub mod hw_probe;
+pub mod iac_audit;
+pub mod mcp_audit;
 pub mod models;
 pub mod network_harness;
+pub mod paths;
 pub mod proxy;
 pub mod rag_offline;
 pub mod runtime;
 pub mod tui;
 
 pub use audit_log::{
-    append_audit_entry, compute_audit_entry_hash, sha256_hex, verify_audit_chain,
-    AuditChainVerification, AuditEventInput, AuditLogEntry, AuditLogError, AUDIT_SCHEMA_VERSION,
-    GENESIS_PREV_HASH, VALID_ACTOR_MODES,
+    append_audit_entry, compute_audit_entry_hash, read_audit_entries, sha256_hex,
+    verify_audit_chain, AuditChainVerification, AuditEventInput, AuditLogEntry, AuditLogError,
+    AUDIT_SCHEMA_VERSION, GENESIS_PREV_HASH, VALID_ACTOR_MODES,
+};
+pub use baseline::{
+    active_baseline_fingerprints, alert_fingerprint, apply_baseline_store, canonical_rule_id,
+    compute_alert_fingerprint, is_entry_active, load_baseline, remove_baseline_entry,
+    save_baseline_atomic, upsert_baseline_entry, BaselineEntry, BaselineError, BaselineStore,
+    BaselineTtl, BASELINE_SCHEMA_VERSION,
 };
 pub use config::{
     get_config_value, load_effective_config, load_effective_config_with_env, save_config,
-    set_config_value, validate_config, ConfigError, LoadedConfig, VaegisConfig, VALID_CONFIG_KEYS,
+    set_config_value, validate_config, wildcard_matches, ConfigError, LoadedConfig,
+    McpPolicyVerdict, PolicyConfig, VaegisConfig, VALID_CONFIG_KEYS,
+};
+pub use deps_audit::{
+    audit_dependencies, check_kev_catalog_freshness, check_outdated_online, embedded_advisories,
+    export_cyclonedx_sbom, lookup_kev_and_attack_metadata, parse_cargo_lock, parse_go_mod,
+    parse_package_lock_json, parse_pnpm_lock_yaml, parse_pom_xml, parse_requirements_txt,
+    update_advisory_snapshot_online, version_lt, AdvisoryUpdateSummary, DependencyEcosystem,
+    DepsAuditError, DepsAuditReport, KevAttackMetadata, KevFreshnessStatus, LockedDependency,
+    OfflineAdvisory, OutdatedFinding, EMBEDDED_KEV_CATALOG_DATE, KEV_STALE_DAYS,
+};
+pub use fleet::{
+    discover_ssh_config_hosts, load_fleet_inventory, parse_ssh_config_hosts, remove_fleet_host,
+    run_fleet_harness, save_fleet_inventory_atomic, upsert_fleet_host, validate_fleet_host,
+    FleetError, FleetHostEntry, FleetHostStatus, FleetInventory, FleetNodeReport, FleetReport,
+    DEFAULT_FLEET_CONCURRENCY, MAX_FLEET_HOSTS,
 };
 pub use guard_deterministic::{
-    shannon_entropy, CandidateFinding, DeterministicScanner, EvidenceVerifier, RedactionHit,
-    ScanOptions, SecretRedactor,
+    apply_crown_jewel_policy, shannon_entropy, sort_alerts_by_priority, CandidateFinding,
+    DeterministicScanner, EvidenceVerifier, RedactionHit, ScanOptions, SecretRedactor,
 };
 pub use guard_onnx::{
     AiGuardConfig, AiGuardEngine, GuardBackendMode, GuardEngineMode, GuardError, GuardVerdict,
@@ -35,26 +62,45 @@ pub use hw_probe::{
     compute_fit_plan, probe_hardware, select_profile, AcceleratorKind, FitPill, HardwareFitPlan,
     HardwareProfile, HardwareSnapshot, PrecisionBranch, RuntimeAllocationPlan,
 };
+pub use iac_audit::{
+    audit_iac_directory, audit_iac_file, IacAuditError, IacAuditReport, IAC_RULE_COUNT,
+};
+pub use mcp_audit::{
+    apply_install_vaegis_mcp, audit_mcp_and_agent_configs,
+    audit_mcp_and_agent_configs_with_policy, discover_ide_mcp_configs_for,
+    discover_local_ide_mcp_configs, preview_install_vaegis_mcp, DiscoveredIdeMcp, McpAuditError,
+    McpAuditReport, McpInstallPreview, McpInstallResult,
+};
 pub use models::{
-    ComplianceTag, EvidenceSnippet, RemediationDiff, ScanSummary, Severity, TelemetrySnapshot,
-    Tier, UiState, VerificationStatus, VerifiedAlert,
+    AlertSourceKind, BlindSpot, ComplianceTag, EvidenceSnippet, QuarantineDetail,
+    RedactionHitSummary, RemediationDiff, ScanSummary, Severity, TelemetrySnapshot, Tier, UiState,
+    VerificationStatus, VerifiedAlert,
 };
 pub use network_harness::{
-    baseline_lookup, build_ssh_args, dns_beacon_check, generate_vps_ro_setup_script,
-    generate_watch_cli_command, generate_watch_systemd_unit, log_slice, net_inspect, proc_lineage,
-    resolve_ssh_binary, run_harness, sanitize_log_lines, sanitize_log_lines_with_guard,
-    test_ssh_connection, validate_known_hosts_path, validate_remote_log_path, validate_ssh_target,
-    validate_webhook_url, verify_harness_findings, AlertTier, BatchSummary, DnsBeaconResult,
-    DnsDomainAnalysis, FindingAnchor, HarnessConfig, HarnessError, HarnessFinding, HarnessReport,
-    HarnessSeverity, HarnessVerificationStatus, LogSliceResult, NetInspectResult,
-    ProcLineageResult, ProcessEntry, PromptGuardEngine, SlicedLogLine, SocketEntry,
-    SshConnectivityResult, DEFAULT_MAX_TOOL_STEPS, DEFAULT_TIMEOUT_SECS, HIGH_RISK_PORTS,
+    aggregate_ip_access, aggregate_network_flows, baseline_lookup, build_ssh_args,
+    classify_ip_scope, dns_beacon_check, generate_vps_ro_setup_script, generate_watch_cli_command,
+    generate_watch_systemd_unit, log_slice, net_inspect, parse_apt_simulate_upgrade,
+    parse_os_packages_output, parse_remote_host_telemetry, proc_lineage, resolve_ssh_binary,
+    run_harness, sanitize_log_lines, sanitize_log_lines_with_guard, test_ssh_connection,
+    validate_known_hosts_path, validate_remote_log_path, validate_ssh_target, validate_webhook_url,
+    verify_harness_findings, verify_harness_findings_with_posture, AlertTier, BatchSummary,
+    DiskUsageEntry, DnsBeaconResult, DnsDomainAnalysis, FindingAnchor, HarnessConfig, HarnessError,
+    HarnessFinding, HarnessReport, HarnessSeverity, HarnessVerificationStatus, HostTelemetryResult,
+    IpAccessEntry, IpAccessResult, LogSliceResult, NetIfaceCounter, NetInspectResult,
+    NetworkFlowEntry, NetworkFlowsResult, OsPackageUpdate, OsPackagesResult, ProcLineageResult,
+    ProcessEntry, PromptGuardEngine, SlicedLogLine, SocketEntry, SshConnectivityResult,
+    ToolTraceStep, DEFAULT_MAX_TOOL_STEPS, DEFAULT_TIMEOUT_SECS, HIGH_RISK_PORTS,
     MAX_RAW_EVENTS_BEFORE_BATCH,
 };
+pub use paths::{
+    default_platform_paths, migrate_legacy_desktop_audit_if_needed, read_file_context,
+    resolve_platform_paths_for, ContextLine, FileContextWindow, PathContextError, PlatformPaths,
+    MAX_CONTEXT_FILE_BYTES, MAX_CONTEXT_RADIUS,
+};
 pub use proxy::{
-    build_router, export_report_html, export_sarif, is_strict_loopback_http_url,
-    is_valid_loopback_host_header, serve_proxy, validate_loopback_addr, ProxyConfig, ProxyState,
-    TriageRequest, TriageResponse,
+    build_router, export_report_html, export_sarif, export_sarif_with_blind_spots,
+    is_strict_loopback_http_url, is_valid_loopback_host_header, serve_proxy,
+    validate_loopback_addr, ProxyConfig, ProxyState, TriageRequest, TriageResponse,
 };
 pub use rag_offline::{
     default_vn_compliance_docs, int8_cosine_similarity, rrf_score, OfflineRagIndex, RagDocument,

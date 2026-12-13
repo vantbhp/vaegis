@@ -20,7 +20,7 @@ inputs:
   version:
     description: "Pinned VAegis Community CLI release version (without leading 'v')"
     required: false
-    default: "1.0.0"
+    default: "1.1.0"
   extra-args:
     description: "Optional additional whitespace-separated flags passed to `vaegis scan`"
     required: false

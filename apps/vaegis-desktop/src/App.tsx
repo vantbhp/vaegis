@@ -8,6 +8,7 @@ import { ApplianceView } from "./views/ApplianceView";
 import { GuardView } from "./views/GuardView";
 import { HarnessView } from "./views/HarnessView";
 import { KnowledgeView } from "./views/KnowledgeView";
+import { McpShieldView } from "./views/McpShieldView";
 import { ModelsSystemView } from "./views/ModelsSystemView";
 import { ScannerView } from "./views/ScannerView";
 
@@ -40,9 +41,10 @@ const SHORTCUT_TAB_MAP: Record<string, NavTab> = {
   "1": "appliance",
   "2": "scanner",
   "3": "guard",
-  "4": "harness",
-  "5": "knowledge",
-  "6": "system",
+  "4": "mcp",
+  "5": "harness",
+  "6": "knowledge",
+  "7": "system",
 };
 
 export function App() {
@@ -208,6 +210,15 @@ export function App() {
               hidden={activeTab !== "guard"}
             >
               <GuardView />
+            </div>
+
+            <div
+              className={
+                activeTab === "mcp" ? "tab-panel" : "tab-panel-hidden"
+              }
+              hidden={activeTab !== "mcp"}
+            >
+              <McpShieldView />
             </div>
 
             <div

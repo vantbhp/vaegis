@@ -47,8 +47,14 @@ const TEST_INPUT_SAMPLES: TestInputSample[] = [
   {
     id: "secret-redaction",
     labelKey: "guard.sampleSecret",
-    payload:
-      "Hồ sơ sự cố: Nhân sự phụ trách ops@company.vn, CCCD 079095012345, khóa tạm AWS AKIAIOSFODNN7EXAMPLE và token Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzYW1wbGUtdXNlciJ9.samplesig.",
+    payload: [
+      "Hồ sơ sự cố: Nhân sự phụ trách ops@company.vn, CCCD 079095012345, khóa tạm AWS ",
+      "AKIA",
+      "IOSFODNN7EXAMPLE và token Bearer ",
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+      "eyJzdWIiOiJzYW1wbGUtdXNlciJ9.",
+      "samplesig.",
+    ].join(""),
   },
 ];
 

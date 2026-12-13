@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Bot,
   Check,
+  Clock,
+  Code2,
   Copy,
   Download,
   Eye,
@@ -18,20 +21,28 @@ import type { OsFamily } from "../App";
 import { StateShell } from "../components/StateShell";
 import { useI18n } from "../i18n";
 import {
+  explainFindingLocalLlm,
   exportScanReport,
+  muteFindingWithTtl,
   pickScanDirectory,
+  readFileContext,
   runDemoScan,
   scanDirectory,
-  toggleSuppression,
+  unmuteBaselineEntry,
 } from "../lib/ipc";
 import type {
   AlertSeverity,
+  AlertSourceKind,
+  ExportReportFormat,
+  FileContextWindowDto,
+  LocalLlmExplainResponse,
   ScanDirectoryResponse,
   VerifiedAlertDto,
   ViewStatus,
 } from "../lib/types";
 
 type SeverityFilter = "All" | "Critical" | "High" | "Medium" | "Low" | "Info";
+type SourceFilter = "All" | AlertSourceKind;
 
 export interface ScannerViewProps {
   osFamily?: OsFamily;
@@ -49,6 +60,8 @@ const SEVERITY_FILTERS: SeverityFilter[] = [
   "Low",
   "Info",
 ];
+
+const SOURCE_FILTERS: SourceFilter[] = ["All", "sast", "deps", "iac", "mcp"];
 
 function buildAlertCompositeKey(alert: VerifiedAlertDto, idx: number): string {
   return `${alert.id}-${alert.filePath}-${alert.lineStart}-${idx}`;
@@ -69,10 +82,43 @@ function getSeverityBadgeClass(severity: AlertSeverity): string {
   }
 }
 
-function buildDefaultExportFilename(format: "sarif" | "html"): string {
+function buildDefaultExportFilename(format: ExportReportFormat): string {
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
-  const ext = format === "sarif" ? "sarif.json" : "html";
+  const ext =
+    format === "sarif"
+      ? "sarif.json"
+      : format === "html"
+        ? "html"
+        : format === "md"
+          ? "md"
+          : "cdx.json";
   return `vaegis-scan-report-${ts}.${ext}`;
+}
+
+function buildHitlPlaybook(alert: VerifiedAlertDto): string {
+  const lines = [
+    `# VAegis HITL Remediation Playbook — ${alert.ruleId}`,
+    `- Title: ${alert.title}`,
+    `- Severity: ${alert.severity} (${alert.sourceKind.toUpperCase()})`,
+    `- Location: ${alert.filePath}:${alert.lineStart}`,
+  ];
+  if (alert.cwe) lines.push(`- CWE: ${alert.cwe}`);
+  if (alert.cve) lines.push(`- CVE: ${alert.cve}`);
+  if (alert.packageName) {
+    lines.push(
+      `- Package: ${alert.packageName}@${alert.packageVersion ?? "unknown"} -> fixed in ${alert.fixedIn ?? "latest"}`
+    );
+  }
+  if (alert.remediationSummary) {
+    lines.push("", "## Recommended Fix (Review Before Applying)", alert.remediationSummary);
+  }
+  if (alert.suggestedContainmentCmd) {
+    lines.push("", "## Advisory Containment Command", "```sh", alert.suggestedContainmentCmd, "```");
+  }
+  if (alert.unifiedDiff) {
+    lines.push("", "## Proposed Patch Diff", "```diff", alert.unifiedDiff, "```");
+  }
+  return lines.join("\n");
 }
 
 function renderUnifiedDiff(diff: string) {
@@ -118,17 +164,30 @@ export function ScannerView({
     null
   );
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("All");
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>("All");
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [exportingFormat, setExportingFormat] = useState<
-    "sarif" | "html" | null
-  >(null);
+  const [exportingFormat, setExportingFormat] =
+    useState<ExportReportFormat | null>(null);
   const [exportFeedback, setExportFeedback] = useState<{
     kind: "ok" | "error";
     message: string;
     outputPath?: string;
     sha256?: string;
   } | null>(null);
+
+  // Wave 1.1: ±25-line Context Viewer, TTL Mute Popover, Local 4B Explainer
+  const [contextWindow, setContextWindow] =
+    useState<FileContextWindowDto | null>(null);
+  const [contextLoading, setContextLoading] = useState<boolean>(false);
+  const [contextError, setContextError] = useState<string | null>(null);
+  const [mutePopoverOpen, setMutePopoverOpen] = useState<boolean>(false);
+  const [muteTtlDays, setMuteTtlDays] = useState<number | null>(30);
+  const [muteReason, setMuteReason] = useState<string>("");
+  const [llmExplain, setLlmExplain] =
+    useState<LocalLlmExplainResponse | null>(null);
+  const [llmLoading, setLlmLoading] = useState<boolean>(false);
+  const [llmError, setLlmError] = useState<string | null>(null);
 
   const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lastDemoTriggerRef = useRef<number>(demoScanTrigger);
@@ -190,11 +249,18 @@ export function ScannerView({
         const response = await scanDirectory(trimmed, {
           skipTests: skipTestsOverride ?? skipTests,
           respectGitignore: true,
+          includeDeps: true,
+          includeIac: true,
+          includeMcp: true,
         });
         setScanResult(response);
         setSeverityFilter("All");
+        setSourceFilter("All");
         setSearchFilter("");
         setSelectedIndex(0);
+        setContextWindow(null);
+        setLlmExplain(null);
+        setMutePopoverOpen(false);
         setStatus("populated");
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -219,8 +285,12 @@ export function ScannerView({
       const response = await runDemoScan();
       setScanResult(response);
       setSeverityFilter("All");
+      setSourceFilter("All");
       setSearchFilter("");
       setSelectedIndex(0);
+      setContextWindow(null);
+      setLlmExplain(null);
+      setMutePopoverOpen(false);
       setStatus("populated");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -303,11 +373,54 @@ export function ScannerView({
     return scanResult.alerts.filter((a) => a.falsePositive).length;
   }, [scanResult]);
 
+  const sourceCounts = useMemo(() => {
+    const counts: Record<SourceFilter, number> = {
+      All: 0,
+      sast: 0,
+      deps: 0,
+      iac: 0,
+      mcp: 0,
+      live: 0,
+    };
+    if (!scanResult) return counts;
+    counts.All = scanResult.alerts.length;
+    for (const alert of scanResult.alerts) {
+      const src = alert.sourceKind ?? "sast";
+      if (src in counts) {
+        counts[src] += 1;
+      }
+    }
+    return counts;
+  }, [scanResult]);
+
+  const sourceLabel = useCallback(
+    (src: SourceFilter): string => {
+      switch (src) {
+        case "All":
+          return t("scanner.sourceAll");
+        case "sast":
+          return t("scanner.sourceSast");
+        case "deps":
+          return t("scanner.sourceDeps");
+        case "iac":
+          return t("scanner.sourceIac");
+        case "mcp":
+          return t("scanner.sourceMcp");
+        default:
+          return "LIVE";
+      }
+    },
+    [t]
+  );
+
   const filteredAlerts = useMemo(() => {
     if (!scanResult) return [];
     const q = searchFilter.trim().toLowerCase();
     return scanResult.alerts.filter((a) => {
       if (severityFilter !== "All" && a.severity !== severityFilter) {
+        return false;
+      }
+      if (sourceFilter !== "All" && (a.sourceKind ?? "sast") !== sourceFilter) {
         return false;
       }
       if (!q) return true;
@@ -316,10 +429,11 @@ export function ScannerView({
         a.title.toLowerCase().includes(q) ||
         a.filePath.toLowerCase().includes(q) ||
         (a.cwe ?? "").toLowerCase().includes(q) ||
-        (a.cve ?? "").toLowerCase().includes(q)
+        (a.cve ?? "").toLowerCase().includes(q) ||
+        (a.packageName ?? "").toLowerCase().includes(q)
       );
     });
-  }, [scanResult, searchFilter, severityFilter]);
+  }, [scanResult, searchFilter, severityFilter, sourceFilter]);
 
   useEffect(() => {
     setSelectedIndex((prev) => {
@@ -373,23 +487,68 @@ export function ScannerView({
     ? buildAlertCompositeKey(selectedAlert, selectedIndex)
     : null;
 
-  const handleToggleFalsePositive = useCallback(
+  useEffect(() => {
+    setContextWindow(null);
+    setContextError(null);
+    setLlmExplain(null);
+    setLlmError(null);
+    setMutePopoverOpen(false);
+  }, [selectedAlertKey]);
+
+  const handleLoadContext = useCallback(async (alert: VerifiedAlertDto) => {
+    if (scanResult?.demoMode) {
+      setContextError(t("scanner.contextDemoUnavailable"));
+      return;
+    }
+    setContextLoading(true);
+    setContextError(null);
+    try {
+      const targetFile =
+        alert.filePath.startsWith("/") ||
+        /^[A-Za-z]:[\\/]/.test(alert.filePath) ||
+        !scanResult?.targetPath
+          ? alert.filePath
+          : `${scanResult.targetPath.replace(/\/+$/, "")}/${alert.filePath}`;
+      const win = await readFileContext(
+        targetFile,
+        alert.lineStart,
+        alert.lineEnd,
+        25
+      );
+      setContextWindow(win);
+    } catch (err) {
+      setContextError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setContextLoading(false);
+    }
+  }, [scanResult, t]);
+
+  const handleApplyMuteTtl = useCallback(
     async (alert: VerifiedAlertDto) => {
-      if (!alert.fingerprint) return;
       setTogglingFp(true);
       try {
-        const updatedList = await toggleSuppression(alert.fingerprint);
-        const fpSet = new Set(updatedList);
+        const entries = await muteFindingWithTtl({
+          ruleId: alert.ruleId,
+          filePath: alert.filePath,
+          snippet: alert.snippet,
+          reason: muteReason.trim() || "Muted via VAegis Desktop HITL",
+          ttlDays: muteTtlDays,
+        });
+        const activeFps = new Set(
+          entries.filter((e) => e.active).map((e) => e.fingerprint)
+        );
         setScanResult((prev) => {
           if (!prev) return prev;
           return {
             ...prev,
             alerts: prev.alerts.map((item) => ({
               ...item,
-              falsePositive: fpSet.has(item.fingerprint),
+              falsePositive: item.falsePositive || activeFps.has(item.fingerprint),
             })),
           };
         });
+        setMutePopoverOpen(false);
+        setMuteReason("");
       } catch (err) {
         setExportFeedback({
           kind: "error",
@@ -399,11 +558,54 @@ export function ScannerView({
         setTogglingFp(false);
       }
     },
-    []
+    [muteReason, muteTtlDays]
   );
 
+  const handleRestoreFinding = useCallback(async (alert: VerifiedAlertDto) => {
+    if (!alert.fingerprint) return;
+    setTogglingFp(true);
+    try {
+      await unmuteBaselineEntry(alert.fingerprint);
+      setScanResult((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          alerts: prev.alerts.map((item) =>
+            item.fingerprint === alert.fingerprint
+              ? { ...item, falsePositive: false }
+              : item
+          ),
+        };
+      });
+    } catch (err) {
+      setExportFeedback({
+        kind: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTogglingFp(false);
+    }
+  }, []);
+
+  const handleExplainLocalLlm = useCallback(async (alert: VerifiedAlertDto) => {
+    setLlmLoading(true);
+    setLlmError(null);
+    try {
+      const res = await explainFindingLocalLlm({
+        title: alert.title,
+        cwe: alert.cwe ?? alert.ruleId,
+        snippet: alert.snippet || alert.title,
+      });
+      setLlmExplain(res);
+    } catch (err) {
+      setLlmError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLlmLoading(false);
+    }
+  }, []);
+
   const handleExport = useCallback(
-    async (format: "sarif" | "html") => {
+    async (format: ExportReportFormat) => {
       if (!scanResult) return;
       setExportingFormat(format);
       setExportFeedback(null);
@@ -592,6 +794,35 @@ export function ScannerView({
                     {scanResult.redactionsDetected}
                   </strong>
                 </span>
+                {(scanResult.lockfilesScanned > 0 ||
+                  scanResult.totalDependencies > 0) && (
+                  <>
+                    <span>
+                      {t("scanner.statLockfiles")}:{" "}
+                      <strong className="text-primary">
+                        {scanResult.lockfilesScanned}
+                      </strong>
+                    </span>
+                    <span>
+                      {t("scanner.statDeps")}:{" "}
+                      <strong className="text-primary">
+                        {scanResult.totalDependencies}
+                      </strong>
+                    </span>
+                    <span>
+                      {t("scanner.statCves")}:{" "}
+                      <strong
+                        className={
+                          scanResult.cveCount > 0
+                            ? "text-crimson"
+                            : "text-emerald"
+                        }
+                      >
+                        {scanResult.cveCount}
+                      </strong>
+                    </span>
+                  </>
+                )}
                 <span>
                   {t("scanner.statElapsed")}:{" "}
                   <strong className="text-primary">
@@ -602,6 +833,13 @@ export function ScannerView({
                   <span className="badge badge-safe">
                     <ShieldCheck size={12} />
                     <span>{t("badge.readOnly")}</span>
+                  </span>
+                )}
+                {(scanResult.blindSpots?.length ?? 0) > 0 && (
+                  <span className="badge badge-warn">
+                    <span>
+                      BLIND SPOTS: {scanResult.blindSpots?.length ?? 0}
+                    </span>
                   </span>
                 )}
               </div>
@@ -631,6 +869,32 @@ export function ScannerView({
                     {exportingFormat === "html"
                       ? t("cta.exporting")
                       : t("cta.exportHtml")}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => void handleExport("md")}
+                  disabled={exportingFormat !== null}
+                >
+                  <Download size={13} />
+                  <span>
+                    {exportingFormat === "md"
+                      ? t("cta.exporting")
+                      : t("cta.exportMd")}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => void handleExport("sbom")}
+                  disabled={exportingFormat !== null}
+                >
+                  <Download size={13} />
+                  <span>
+                    {exportingFormat === "sbom"
+                      ? t("cta.exporting")
+                      : t("cta.exportSbom")}
                   </span>
                 </button>
               </div>
@@ -710,6 +974,21 @@ export function ScannerView({
               )}
             </div>
           )}
+
+          {scanResult && (scanResult.blindSpots?.length ?? 0) > 0 && (
+            <details className="export-banner export-banner-err">
+              <summary className="font-semibold text-amber" style={{ cursor: "pointer" }}>
+                BLIND SPOTS ({scanResult.blindSpots?.length ?? 0} paths not fully inspected — never silently treated as clean)
+              </summary>
+              <ul className="mono-tech mono-xs" style={{ marginTop: 8, paddingLeft: 18 }}>
+                {scanResult.blindSpots?.slice(0, 20).map((bs, idx) => (
+                  <li key={`${bs.stage}-${bs.path}-${idx}`}>
+                    [{bs.stage}] {bs.path} — {bs.reason}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
         </div>
       </section>
 
@@ -745,43 +1024,68 @@ export function ScannerView({
       >
         {scanResult && (
           <>
-            <div className="row-between-wrap">
+            <div className="stack-sm">
               <div className="pill-row">
-                {SEVERITY_FILTERS.map((sev) => {
-                  const active = severityFilter === sev;
+                {SOURCE_FILTERS.map((src) => {
+                  const active = sourceFilter === src;
                   return (
                     <button
-                      key={sev}
+                      key={src}
                       type="button"
-                      className={`btn btn-sm ${
+                      className={`btn btn-xs ${
                         active ? "btn-primary" : "btn-ghost"
                       }`}
                       aria-pressed={active}
                       onClick={() => {
-                        setSeverityFilter(sev);
+                        setSourceFilter(src);
                         setSelectedIndex(0);
                       }}
                     >
-                      <span>{severityLabel(sev)}</span>
-                      <span className="tabular-nums">
-                        ({severityCounts[sev]})
-                      </span>
+                      <span>{sourceLabel(src)}</span>
+                      <span className="tabular-nums">({sourceCounts[src]})</span>
                     </button>
                   );
                 })}
               </div>
 
-              <input
-                type="text"
-                className="input-field flex-grow-input"
-                value={searchFilter}
-                onChange={(e) => {
-                  setSearchFilter(e.target.value);
-                  setSelectedIndex(0);
-                }}
-                placeholder={t("scanner.searchPlaceholder")}
-                aria-label={t("scanner.searchPlaceholder")}
-              />
+              <div className="row-between-wrap">
+                <div className="pill-row">
+                  {SEVERITY_FILTERS.map((sev) => {
+                    const active = severityFilter === sev;
+                    return (
+                      <button
+                        key={sev}
+                        type="button"
+                        className={`btn btn-sm ${
+                          active ? "btn-primary" : "btn-ghost"
+                        }`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          setSeverityFilter(sev);
+                          setSelectedIndex(0);
+                        }}
+                      >
+                        <span>{severityLabel(sev)}</span>
+                        <span className="tabular-nums">
+                          ({severityCounts[sev]})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <input
+                  type="text"
+                  className="input-field flex-grow-input"
+                  value={searchFilter}
+                  onChange={(e) => {
+                    setSearchFilter(e.target.value);
+                    setSelectedIndex(0);
+                  }}
+                  placeholder={t("scanner.searchPlaceholder")}
+                  aria-label={t("scanner.searchPlaceholder")}
+                />
+              </div>
             </div>
 
             <div className="split-pane">
@@ -830,6 +1134,23 @@ export function ScannerView({
                                 >
                                   {severityLabel(alert.severity)}
                                 </span>
+                                <span className="badge badge-neutral mono-tech">
+                                  {(alert.sourceKind ?? "sast").toUpperCase()}
+                                </span>
+                                {alert.kevRansomware ? (
+                                  <span className="badge badge-critical mono-tech">
+                                    KEV-RANSOMWARE
+                                  </span>
+                                ) : alert.isCisaKev ? (
+                                  <span className="badge badge-critical mono-tech">
+                                    CISA KEV
+                                  </span>
+                                ) : null}
+                                {alert.crownJewel && (
+                                  <span className="badge badge-warn mono-tech">
+                                    CROWN JEWEL
+                                  </span>
+                                )}
                                 {alert.falsePositive && (
                                   <span className="badge badge-warn">
                                     {t("scanner.suppressedBadge")}
@@ -856,27 +1177,74 @@ export function ScannerView({
               <section className="panel">
                 <div className="panel-header">
                   <h3 className="panel-title">{t("scanner.detailTitle")}</h3>
-                  {selectedAlert && selectedAlert.fingerprint && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-xs"
-                      onClick={() =>
-                        void handleToggleFalsePositive(selectedAlert)
-                      }
-                      disabled={togglingFp}
-                      aria-pressed={selectedAlert.falsePositive}
-                    >
-                      {selectedAlert.falsePositive ? (
-                        <Eye size={12} />
-                      ) : (
-                        <EyeOff size={12} />
-                      )}
-                      <span>
-                        {selectedAlert.falsePositive
-                          ? t("scanner.restoreFinding")
-                          : t("scanner.markFalsePositive")}
-                      </span>
-                    </button>
+                  {selectedAlert && (
+                    <div className="row-wrap">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() =>
+                          void copyText(
+                            `playbook-${selectedAlertKey}`,
+                            buildHitlPlaybook(selectedAlert)
+                          )
+                        }
+                      >
+                        {copiedKey === `playbook-${selectedAlertKey}` ? (
+                          <Check size={12} />
+                        ) : (
+                          <Copy size={12} />
+                        )}
+                        <span>
+                          {copiedKey === `playbook-${selectedAlertKey}`
+                            ? t("cta.copied")
+                            : t("scanner.copyPlaybook")}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() =>
+                          void handleExplainLocalLlm(selectedAlert)
+                        }
+                        disabled={llmLoading}
+                      >
+                        <Bot size={12} />
+                        <span>
+                          {llmLoading
+                            ? t("scanner.explainingLocal4b")
+                            : t("scanner.explainLocal4b")}
+                        </span>
+                      </button>
+
+                      {selectedAlert.fingerprint &&
+                        (selectedAlert.falsePositive ? (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            onClick={() =>
+                              void handleRestoreFinding(selectedAlert)
+                            }
+                            disabled={togglingFp}
+                          >
+                            <Eye size={12} />
+                            <span>{t("scanner.restoreFinding")}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            onClick={() =>
+                              setMutePopoverOpen((prev) => !prev)
+                            }
+                            disabled={togglingFp}
+                            aria-expanded={mutePopoverOpen}
+                          >
+                            <Clock size={12} />
+                            <span>{t("scanner.muteTtlAction")}</span>
+                          </button>
+                        ))}
+                    </div>
                   )}
                 </div>
 
@@ -952,14 +1320,226 @@ export function ScannerView({
                         </div>
                       )}
 
-                      <div className="stack-sm">
-                        <div className="field-label">
-                          {t("scanner.evidenceLabel")}
+                      {mutePopoverOpen && (
+                        <div className="mute-popover-box">
+                          <div className="field-label">
+                            {t("scanner.muteTtlTitle")}
+                          </div>
+                          <div className="pill-row">
+                            {(
+                              [
+                                { days: 7, key: "scanner.ttl7d" },
+                                { days: 30, key: "scanner.ttl30d" },
+                                { days: 90, key: "scanner.ttl90d" },
+                                { days: null, key: "scanner.ttlPermanent" },
+                              ] as const
+                            ).map((opt) => (
+                              <button
+                                key={opt.key}
+                                type="button"
+                                className={`btn btn-xs ${
+                                  muteTtlDays === opt.days
+                                    ? "btn-primary"
+                                    : "btn-ghost"
+                                }`}
+                                onClick={() => setMuteTtlDays(opt.days)}
+                              >
+                                {t(opt.key)}
+                              </button>
+                            ))}
+                          </div>
+                          <input
+                            type="text"
+                            className="input-field"
+                            value={muteReason}
+                            onChange={(e) => setMuteReason(e.target.value)}
+                            placeholder={t("scanner.muteReasonPlaceholder")}
+                          />
+                          <div className="row-wrap">
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-xs"
+                              disabled={togglingFp}
+                              onClick={() =>
+                                void handleApplyMuteTtl(selectedAlert)
+                              }
+                            >
+                              <EyeOff size={11} />
+                              <span>{t("scanner.muteApply")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              onClick={() => setMutePopoverOpen(false)}
+                            >
+                              {t("scanner.muteCancel")}
+                            </button>
+                          </div>
                         </div>
-                        <pre className="diff-block">
-                          {selectedAlert.snippet || t("scanner.noSnippet")}
-                        </pre>
+                      )}
+
+                      {selectedAlert.packageName && (
+                        <div className="hint-banner">
+                          <AlertTriangle size={13} className="icon-accent" />
+                          <span className="mono-tech">
+                            {t("scanner.packageUpgrade", {
+                              pkg: selectedAlert.packageName,
+                              ver: selectedAlert.packageVersion ?? "unknown",
+                              fix: selectedAlert.fixedIn ?? "latest",
+                            })}
+                          </span>
+                        </div>
+                      )}
+
+                      {(llmExplain || llmError) && (
+                        <div className="llm-explain-box">
+                          <div className="row-between-wrap">
+                            <span className="field-label panel-heading-inline">
+                              <Bot size={13} className="icon-accent" />
+                              <span>{t("scanner.explainTitle")}</span>
+                            </span>
+                            {llmExplain && (
+                              <div className="pill-row">
+                                <span
+                                  className={`badge ${
+                                    llmExplain.available
+                                      ? "badge-safe"
+                                      : "badge-warn"
+                                  }`}
+                                >
+                                  {llmExplain.available
+                                    ? t("scanner.explainOnlineBadge")
+                                    : t("scanner.explainOfflineBadge")}
+                                </span>
+                                <span className="mono-xs text-muted">
+                                  {llmExplain.latencyMs} ms ·{" "}
+                                  {llmExplain.redactionsApplied} redacted
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                          {llmError ? (
+                            <span className="text-crimson">{llmError}</span>
+                          ) : (
+                            llmExplain && (
+                              <p className="llm-explain-body">
+                                {llmExplain.explanation}
+                              </p>
+                            )
+                          )}
+                        </div>
+                      )}
+
+                      <div className="stack-sm">
+                        <div className="row-between-wrap">
+                          <div className="field-label">
+                            {t("scanner.evidenceLabel")}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            disabled={contextLoading}
+                            onClick={() => {
+                              if (contextWindow) {
+                                setContextWindow(null);
+                              } else {
+                                void handleLoadContext(selectedAlert);
+                              }
+                            }}
+                          >
+                            <Code2 size={12} />
+                            <span>
+                              {contextLoading
+                                ? t("scanner.contextLoading")
+                                : contextWindow
+                                  ? t("scanner.contextHide")
+                                  : t("scanner.contextLoad")}
+                            </span>
+                          </button>
+                        </div>
+
+                        {contextError && (
+                          <div className="hint-banner">
+                            <AlertTriangle size={13} className="icon-accent" />
+                            <span>{contextError}</span>
+                          </div>
+                        )}
+
+                        {contextWindow ? (
+                          <div className="stack-sm">
+                            <div className="row-between-wrap">
+                              <span className="mono-xs text-muted">
+                                {t("scanner.contextTitle")} (L
+                                {contextWindow.window_start}–L
+                                {contextWindow.window_end} /{" "}
+                                {contextWindow.total_lines})
+                              </span>
+                              {contextWindow.total_redactions > 0 && (
+                                <span className="badge badge-warn">
+                                  {t("scanner.contextRedacted", {
+                                    count: contextWindow.total_redactions,
+                                  })}
+                                </span>
+                              )}
+                            </div>
+                            <div className="context-code-viewer">
+                              {contextWindow.lines.map((ln) => (
+                                <div
+                                  key={ln.line_number}
+                                  className={`context-code-line${
+                                    ln.is_highlighted ? " highlighted" : ""
+                                  }`}
+                                >
+                                  <span className="context-line-no">
+                                    {ln.line_number}
+                                  </span>
+                                  <span className="context-line-text">
+                                    {ln.content}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ) : (
+                          <pre className="diff-block">
+                            {selectedAlert.snippet || t("scanner.noSnippet")}
+                          </pre>
+                        )}
                       </div>
+
+                      {selectedAlert.suggestedContainmentCmd && (
+                        <div className="stack-sm">
+                          <div className="row-between-wrap">
+                            <span className="field-label">
+                              {t("scanner.containmentCmd")}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              onClick={() =>
+                                void copyText(
+                                  `contain-${selectedAlertKey}`,
+                                  selectedAlert.suggestedContainmentCmd!
+                                )
+                              }
+                            >
+                              {copiedKey === `contain-${selectedAlertKey}` ? (
+                                <Check size={11} />
+                              ) : (
+                                <Copy size={11} />
+                              )}
+                              <span>
+                                {copiedKey === `contain-${selectedAlertKey}`
+                                  ? t("cta.copied")
+                                  : t("cta.copy")}
+                              </span>
+                            </button>
+                          </div>
+                          <code className="harness-cmd-box">
+                            {selectedAlert.suggestedContainmentCmd}
+                          </code>
+                        </div>
+                      )}
 
                       {selectedAlert.remediationSummary && (
                         <div className="stack-sm">

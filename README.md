@@ -16,9 +16,9 @@ Licensed under **Apache-2.0**. Built for zero-egress operation (`NET TX: 0 B`), 
 
 | Component | Path | Role |
 | :--- | :--- | :--- |
-| **Core Engine** | `crates/vaegis-core` | Hardware profiler, SAST & Shannon-entropy secret redactor, native `ort` CPU ONNX Prompt Guard (`0 GB VRAM`), deterministic Evidence Verifier, tamper-evident hash-chained Audit Log, offline Tantivy BM25 + RRF RAG, read-only Host/SSH Network Harness, localhost Axum proxy, SARIF 2.1.0/HTML exporters, Ratatui TUI. |
-| **CLI, MCP & TUI (`vaegis`)** | `crates/vaegis-lite` | `demo`, `setup`, `config`, `doctor --plan`, `pull`, `scan`, `guard`, `mcp`, `audit`, `inspect` (local & `--ssh`), `watch` (`--emit-systemd`), `tui`, `up`, `version`, `completions`. |
-| **Desktop App (`VAegis.app`)** | `apps/vaegis-desktop` | Standalone Tauri v2 + React Community Desktop app (`Appliance`, `Scanner`, `Guard`, `Harness`, `Knowledge`, `Models & System`). |
+| **Core Engine** | `crates/vaegis-core` | Hardware profiler, SAST & Shannon-entropy secret redactor, 6-lockfile Deps/SBOM + CISA KEV + MITRE ATT&CK scanner, 32-rule IaC auditor, 6-IDE MCP Shield, native `ort` CPU ONNX Prompt Guard (`0 GB VRAM`), deterministic Evidence Verifier, tamper-evident hash-chained Audit Log, offline Tantivy BM25 + RRF RAG, 1-shot Host/SSH Telemetry + Flows + Multi-Host Fleet Harness, localhost Axum proxy, SARIF 2.1.0/CycloneDX 1.6/HTML exporters, 3-pane Ratatui TUI. |
+| **CLI, MCP & TUI (`vaegis`)** | `crates/vaegis-lite` | `demo`, `setup`, `config`, `doctor --plan`, `pull`, `scan` (`--deps`, `--iac`, `--mcp`), `sbom`, `guard`, `mcp` (`audit`/`install`), `audit`, `inspect` (local, `--ssh`, `--fleet`), `fleet`, `watch` (`--emit-systemd`), `tui`, `up`, `version`, `completions`. |
+| **Desktop App (`VAegis.app`)** | `apps/vaegis-desktop` | Standalone Tauri v2 + React Community Desktop app with System Tray Watch (`Appliance`, `Scanner`, `Guard`, `Harness & Fleet`, `Knowledge`, `Models & System`). |
 
 ## Install
 
@@ -38,20 +38,20 @@ xattr -dr com.apple.quarantine /Applications/VAegis.app
 
 ```bash
 # Verified online install (Ed25519 SHA256SUMS.sig + SHA-256 check)
-./scripts/install.sh --version 1.0.0 --pubkey-pem ./vaegis-release-pub.pem
+./scripts/install.sh --version 1.1.0 --pubkey-pem ./vaegis-release-pub.pem
 
 # Fully air-gapped offline install (0 bytes network traffic)
-./scripts/install.sh --from-file ./vaegis-v1.0.0-x86_64-unknown-linux-gnu.tar.gz --sha256 <64-char-hex>
+./scripts/install.sh --from-file ./vaegis-v1.1.0-x86_64-unknown-linux-gnu.tar.gz --sha256 <64-char-hex>
 ```
 
 ### Windows Installer (`scripts/install.ps1`, x64)
 
 ```powershell
 # Verified online install (TLS 1.3/1.2 + Ed25519 SHA256SUMS.sig + Get-FileHash SHA-256)
-.\scripts\install.ps1 -Version 1.0.0 -PubKeyPem .\vaegis-release-pub.pem
+.\scripts\install.ps1 -Version 1.1.0 -PubKeyPem .\vaegis-release-pub.pem
 
 # Fully air-gapped offline install
-.\scripts\install.ps1 -FromFile .\vaegis-v1.0.0-x86_64-pc-windows-msvc.zip -Sha256 <64-char-hex>
+.\scripts\install.ps1 -FromFile .\vaegis-v1.1.0-x86_64-pc-windows-msvc.zip -Sha256 <64-char-hex>
 ```
 
 > Windows ARM64 prebuilt binaries are not yet published; build from source using `cargo install --locked --features onnx-runtime --path crates/vaegis-lite`.
@@ -94,22 +94,23 @@ vaegis config show
 vaegis config set guard_threshold 0.85
 vaegis pull all --offline-dir /path/to/local/models
 
-# Read-only SAST + SARIF 2.1.0 + HTML report
-vaegis scan ./path/to/repo --sarif report.sarif.json --html report.html
+# Read-only SAST + Deps/CVE + IaC + MCP Shield + SARIF 2.1.0 + HTML report
+vaegis scan ./path/to/repo --deps --iac --mcp --sarif report.sarif.json --html report.html
 
 # CPU ONNX Prompt Injection & Shannon-entropy secret guard (0 GB VRAM)
 vaegis guard --file ./untrusted_alert.log --json
 
-# Read-only Host & Network Harness (Local + Zero-Agent SSH Pull)
+# Read-only Host & Network Harness (Local + 1-Shot Zero-Agent SSH Pull + Multi-Host Fleet)
 vaegis inspect --json
 vaegis inspect --emit-ro-setup > setup_vaegis_ro.sh
 vaegis inspect --ssh vaegis-ro@your-vps --json
+vaegis fleet import-ssh && vaegis fleet inspect --group prod
 
 # Dedicated 24/7 Headless Watch Server (CPU-only, hardened systemd unit)
 vaegis watch --ssh vaegis-ro@your-vps --emit-systemd > vaegis-watch.service
 
-# Interactive TUI (press [s] inside TUI for live Settings panel) & localhost-only API proxy (127.0.0.1:8787)
-vaegis tui --scan ./path/to/repo
+# Interactive 3-Pane TUI ([F] Fleet, [v] Flows/Telemetry, [h] Host/SSH, [g] Quarantine, [s] Settings) & localhost proxy
+vaegis tui --watch --ssh vaegis-ro@your-vps
 vaegis up --bind 127.0.0.1:8787 --llm-upstream http://127.0.0.1:8080
 ```
 
@@ -151,7 +152,7 @@ vaegis scan . --fail-on high --sarif vaegis-results.sarif
 ```yaml
 repos:
   - repo: https://github.com/vantbhp/vaegis
-    rev: v1.0.0
+    rev: v1.1.0
     hooks:
       - id: vaegis-scan
       - id: vaegis-guard-prompts

@@ -5,8 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use vaegis_core::{
-    compute_file_sha256, FORBIDDEN_PICKLE_EXTENSIONS, PINNED_GUARD_ONNX_SHA256,
-    PINNED_GUARD_TOKENIZER_SHA256,
+    compute_file_sha256,
+    config::{load_effective_config, VaegisConfig},
+    paths::{default_platform_paths, migrate_legacy_desktop_audit_if_needed},
+    FORBIDDEN_PICKLE_EXTENSIONS, PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
 };
 use walkdir::WalkDir;
 
@@ -31,7 +33,11 @@ pub struct SavedHostProfile {
     pub strict_host_key: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_minimize_to_tray() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopSettings {
     #[serde(default)]
@@ -40,17 +46,50 @@ pub struct DesktopSettings {
     pub saved_hosts: Vec<SavedHostProfile>,
     #[serde(default)]
     pub suppressed_fingerprints: Vec<String>,
+    #[serde(default = "default_minimize_to_tray")]
+    pub minimize_to_tray: bool,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            vault_root_override: None,
+            saved_hosts: Vec::new(),
+            suppressed_fingerprints: Vec::new(),
+            minimize_to_tray: true,
+        }
+    }
 }
 
 static VAULT_ROOT_OVERRIDE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 static SETTINGS_BOOTSTRAPPED: OnceLock<()> = OnceLock::new();
+static AUDIT_MIGRATED: OnceLock<()> = OnceLock::new();
+
+pub fn ensure_legacy_audit_migrated() {
+    AUDIT_MIGRATED.get_or_init(|| {
+        let paths = default_platform_paths();
+        let _ = migrate_legacy_desktop_audit_if_needed(&paths);
+    });
+}
 
 pub fn desktop_settings_path() -> Option<PathBuf> {
     resolve_user_config_dir().map(|d| d.join("desktop_settings.json"))
 }
 
 pub fn local_audit_trail_path() -> Option<PathBuf> {
-    resolve_user_config_dir().map(|d| d.join("audit_trail.jsonl"))
+    ensure_legacy_audit_migrated();
+    Some(default_platform_paths().audit_log_path())
+}
+
+pub fn shared_baseline_path() -> PathBuf {
+    default_platform_paths().baseline_file_path()
+}
+
+pub fn load_shared_vaegis_config(project_dir: Option<&Path>) -> VaegisConfig {
+    let config_path = default_platform_paths().config_file_path();
+    load_effective_config(&config_path, project_dir)
+        .map(|loaded| loaded.config)
+        .unwrap_or_default()
 }
 
 pub fn load_desktop_settings_from_path(path: &Path) -> DesktopSettings {
@@ -73,8 +112,10 @@ pub fn load_desktop_settings() -> DesktopSettings {
 }
 
 /// Loads persisted `vault_root_override` from `<config_dir>/desktop_settings.json` once at startup
-/// if the configured directory still exists.
+/// if the configured directory still exists, and migrates any legacy v1.0.0 audit ledger into the
+/// unified cross-component `audit_trail.jsonl`.
 pub fn init_desktop_settings_on_startup() {
+    ensure_legacy_audit_migrated();
     SETTINGS_BOOTSTRAPPED.get_or_init(|| {
         let settings = load_desktop_settings();
         if let Some(raw) = settings
@@ -348,10 +389,26 @@ pub fn default_vault_root() -> PathBuf {
 }
 
 pub fn resolve_vault_root(vault_root: Option<&str>) -> PathBuf {
-    match vault_root.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => expand_tilde_path(custom),
-        None => get_vault_root_override().unwrap_or_else(default_vault_root),
+    if let Some(custom) = vault_root.map(str::trim).filter(|s| !s.is_empty()) {
+        return expand_tilde_path(custom);
     }
+    if let Some(override_dir) = get_vault_root_override() {
+        return override_dir;
+    }
+    if let Ok(env_root) = std::env::var(VAEGIS_VAULT_ROOT_ENV) {
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde_path(trimmed);
+        }
+    }
+    let shared_cfg = load_shared_vaegis_config(None);
+    if let Some(ref models_dir) = shared_cfg.models_dir {
+        let trimmed = models_dir.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde_path(trimmed);
+        }
+    }
+    default_vault_root()
 }
 
 /// Discovers a local CPU ONNX guard model inside the active vault or `VAEGIS_GUARD_MODEL_PATH`.
@@ -609,7 +666,7 @@ pub struct VaultVerificationResponse {
     pub artifacts: Vec<VaultArtifactVerificationDto>,
 }
 
-fn match_known_pinned_hash(sha256: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn match_known_pinned_hash(sha256: &str) -> Option<(&'static str, &'static str)> {
     let norm = sha256.trim().to_ascii_lowercase();
     if norm == PINNED_4B_Q4_K_M_SHA256 {
         return Some(("VAegis-4B-Looped (Q4_K_M)", PINNED_4B_Q4_K_M_SHA256));
@@ -638,7 +695,7 @@ fn match_known_pinned_hash(sha256: &str) -> Option<(&'static str, &'static str)>
     None
 }
 
-fn expected_pin_for_filename(name: &str, is_guard_tokenizer: bool) -> Option<(&'static str, &'static str)> {
+pub(crate) fn expected_pin_for_filename(name: &str, is_guard_tokenizer: bool) -> Option<(&'static str, &'static str)> {
     let lower = name.to_ascii_lowercase();
     if lower == PINNED_GUARD_INT8_FILENAME {
         return Some((

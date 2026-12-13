@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod tray;
 pub mod vault;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -6,6 +7,9 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             vault::init_desktop_settings_on_startup();
+            if let Err(err) = tray::setup_tray(app) {
+                eprintln!("[vaegis-desktop] warning: tray icon setup failed: {err}");
+            }
             #[cfg(target_os = "macos")]
             {
                 use tauri::{Manager, TitleBarStyle};
@@ -14,9 +18,17 @@ pub fn run() {
                     let _ = window.set_focus();
                 }
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = app;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if tray::should_minimize_to_tray() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    tray::stop_background_watch_on_exit();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_system_telemetry,
@@ -33,6 +45,19 @@ pub fn run() {
             commands::get_aibom_and_licenses,
             commands::verify_vault_artifacts,
             commands::verify_local_audit_log,
+            commands::read_audit_trail,
+            commands::read_file_context_cmd,
+            commands::list_baseline_entries,
+            commands::mute_finding_with_ttl,
+            commands::unmute_baseline_entry,
+            commands::discover_and_audit_ide_mcp,
+            commands::preview_install_vaegis_mcp_cmd,
+            commands::apply_install_vaegis_mcp_cmd,
+            commands::pick_model_file,
+            commands::import_local_model_cmd,
+            commands::explain_finding_local_llm,
+            commands::get_tray_watch_status,
+            commands::set_background_watch,
             commands::run_host_harness,
             commands::test_ssh_connection,
             commands::pick_log_file,
@@ -40,6 +65,11 @@ pub fn run() {
             commands::get_saved_hosts,
             commands::save_host_profile,
             commands::delete_host_profile,
+            commands::get_fleet_hosts,
+            commands::save_fleet_host,
+            commands::delete_fleet_host,
+            commands::import_ssh_config_hosts,
+            commands::run_fleet_harness_cmd,
             commands::get_suppressions,
             commands::toggle_suppression,
         ])

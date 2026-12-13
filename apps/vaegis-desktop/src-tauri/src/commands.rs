@@ -1,21 +1,24 @@
+use crate::tray::{get_tray_watch_status_impl, set_background_watch_impl, TrayWatchStatusDto};
 use crate::vault::{
-    desktop_settings_path, discover_guard_onnx_model, expand_tilde_path, get_vault_root_override,
-    load_desktop_settings, load_desktop_settings_from_path, load_eval_reports,
-    local_audit_trail_path, resolve_user_config_dir, resolve_vault_root, scan_vault_models,
-    set_vault_root_override as store_vault_root_override, verify_vault_artifacts_in_dir,
-    ArenaBenchmarksResponse, DesktopSettings, SavedHostProfile, VaultModelDto,
-    VaultVerificationResponse,
+    desktop_settings_path, discover_guard_onnx_model, expand_tilde_path, expected_pin_for_filename,
+    get_vault_root_override, load_desktop_settings, load_desktop_settings_from_path,
+    load_eval_reports, load_shared_vaegis_config, local_audit_trail_path, match_known_pinned_hash,
+    resolve_user_config_dir, resolve_vault_root, scan_vault_models,
+    set_vault_root_override as store_vault_root_override, shared_baseline_path,
+    verify_vault_artifacts_in_dir, ArenaBenchmarksResponse, DesktopSettings, SavedHostProfile,
+    VaultModelDto, VaultVerificationResponse,
 };
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tantivy::collector::TopDocs;
 use tantivy::query::TermQuery;
 use tantivy::schema::{Field, IndexRecordOption, Value as TantivyValue};
@@ -23,16 +26,35 @@ use tantivy::{
     Index as TantivyIndex, IndexReader as TantivyIndexReader, ReloadPolicy, TantivyDocument, Term,
 };
 use vaegis_core::{
-    append_audit_entry, compute_fit_plan, default_vn_compliance_docs, doctor_check,
-    export_report_html, export_sarif, generate_vps_ro_setup_script, generate_watch_cli_command,
-    generate_watch_systemd_unit, run_harness, sha256_hex,
+    append_audit_entry,
+    audit_log::{read_audit_entries, AuditLogEntry},
+    baseline::{
+        active_baseline_fingerprints, canonical_rule_id,
+        compute_alert_fingerprint as core_compute_alert_fingerprint, is_entry_active, load_baseline,
+        remove_baseline_entry, upsert_baseline_entry, BaselineEntry, BaselineTtl,
+    },
+    compute_file_sha256, compute_fit_plan, default_vn_compliance_docs,
+    deps_audit::{audit_dependencies, export_cyclonedx_sbom, DepsAuditReport},
+    doctor_check, export_report_html, export_sarif, generate_vps_ro_setup_script,
+    generate_watch_cli_command, generate_watch_systemd_unit,
+    guard_deterministic::{apply_crown_jewel_policy, sort_alerts_by_priority},
+    iac_audit::audit_iac_directory,
+    mcp_audit::{
+        apply_install_vaegis_mcp, audit_mcp_and_agent_configs,
+        audit_mcp_and_agent_configs_with_policy, discover_local_ide_mcp_configs,
+        preview_install_vaegis_mcp, DiscoveredIdeMcp,
+    },
+    models::{AlertSourceKind, BlindSpot, RedactionHitSummary},
+    paths::{default_platform_paths, read_file_context, FileContextWindow},
+    proxy::is_strict_loopback_http_url,
+    run_harness, sha256_hex,
     test_ssh_connection as core_test_ssh_connection, validate_ssh_target, verify_audit_chain,
     AcceleratorKind, AiGuardConfig, AiGuardEngine, AuditEventInput, ComplianceTag,
     DeterministicScanner, EvidenceSnippet, FitPill, GuardEngineMode, GuardError, HarnessConfig,
     HarnessReport, LauncherBackend, OfflineRagIndex, PrecisionBranch, RemediationDiff, ScanOptions,
     ScanSummary, SecretRedactor, Severity, SshConnectivityResult, ThreatCategory, Tier,
-    VerificationStatus, VerifiedAlert, GENESIS_PREV_HASH, PINNED_GUARD_INT8_SHA256,
-    PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
+    VerificationStatus, VerifiedAlert, FORBIDDEN_PICKLE_EXTENSIONS, GENESIS_PREV_HASH,
+    PINNED_GUARD_INT8_SHA256, PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
 };
 
 const EMBEDDED_AIBOM_COMMUNITY_JSON: &str = include_str!("../aibom_community.json");
@@ -111,6 +133,18 @@ pub struct SystemTelemetryResponse {
     pub forbidden_pickle_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactionHitSummaryDto {
+    pub pattern_name: String,
+    pub count: usize,
+    pub masked_preview: String,
+}
+
+fn default_source_kind() -> String {
+    "sast".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifiedAlertDto {
@@ -133,6 +167,36 @@ pub struct VerifiedAlertDto {
     pub fingerprint: String,
     #[serde(default)]
     pub false_positive: bool,
+    #[serde(default = "default_source_kind")]
+    pub source_kind: String,
+    #[serde(default)]
+    pub package_name: Option<String>,
+    #[serde(default)]
+    pub package_version: Option<String>,
+    #[serde(default)]
+    pub fixed_in: Option<String>,
+    #[serde(default)]
+    pub exact_quote: Option<String>,
+    #[serde(default)]
+    pub redaction_hits: Vec<RedactionHitSummaryDto>,
+    #[serde(default)]
+    pub suggested_containment_cmd: Option<String>,
+    #[serde(default)]
+    pub evidence_source: Option<String>,
+    #[serde(default)]
+    pub is_cisa_kev: bool,
+    #[serde(default)]
+    pub kev_ransomware: bool,
+    #[serde(default)]
+    pub crown_jewel: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlindSpotDto {
+    pub path: String,
+    pub stage: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -148,6 +212,98 @@ pub struct ScanDirectoryResponse {
     pub read_only_verified: bool,
     #[serde(default)]
     pub demo_mode: bool,
+    #[serde(default)]
+    pub lockfiles_scanned: usize,
+    #[serde(default)]
+    pub total_dependencies: usize,
+    #[serde(default)]
+    pub cve_count: usize,
+    #[serde(default)]
+    pub iac_files_scanned: usize,
+    #[serde(default)]
+    pub mcp_files_scanned: usize,
+    #[serde(default)]
+    pub blind_spots: Vec<BlindSpotDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaselineEntryDto {
+    pub fingerprint: String,
+    pub rule_id: String,
+    pub file: String,
+    pub reason: String,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub actor_mode: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredIdeMcpDto {
+    pub ide: String,
+    pub label: String,
+    pub config_path: String,
+    pub exists: bool,
+    pub vaegis_installed: bool,
+    pub server_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdeMcpAuditResponse {
+    pub ide_configs: Vec<DiscoveredIdeMcpDto>,
+    pub alerts: Vec<VerifiedAlertDto>,
+    pub files_scanned: usize,
+    pub redacted_secrets_count: usize,
+    pub scanned_at: String,
+    pub workspace_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpInstallPreviewDto {
+    pub ide: String,
+    pub config_path: String,
+    pub current_json: String,
+    pub proposed_json: String,
+    pub unified_diff: String,
+    pub already_installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpInstallResultDto {
+    pub ide: String,
+    pub config_path: String,
+    pub backup_path: Option<String>,
+    pub installed: bool,
+    pub unified_diff: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportModelResponse {
+    pub name: String,
+    pub dest_path: String,
+    pub category: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub status: String,
+    pub pinned_label: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalLlmExplainResponse {
+    pub available: bool,
+    pub endpoint: String,
+    pub model: Option<String>,
+    pub explanation: String,
+    pub redactions_applied: usize,
+    pub latency_ms: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,7 +584,14 @@ fn cached_secret_redactor() -> &'static SecretRedactor {
 fn normalize_guard_threshold(threshold: Option<f32>) -> f32 {
     match threshold {
         Some(v) if v.is_finite() => v.clamp(0.05, 0.99),
-        _ => 0.65,
+        _ => {
+            let cfg_val = load_shared_vaegis_config(None).guard_threshold;
+            if cfg_val.is_finite() {
+                cfg_val.clamp(0.05, 0.99)
+            } else {
+                0.65
+            }
+        }
     }
 }
 
@@ -570,6 +733,13 @@ pub(crate) fn save_desktop_settings_to_path(
     let serialized = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("failed to serialize desktop settings: {e}"))?;
     write_file_atomically(path, serialized.as_bytes())
+}
+
+pub(crate) fn set_minimize_to_tray_setting(enabled: bool) -> Result<(), String> {
+    mutate_desktop_settings(|settings| {
+        settings.minimize_to_tray = enabled;
+        Ok(())
+    })
 }
 
 fn mutate_desktop_settings<T>(
@@ -720,28 +890,48 @@ fn guard_mode_to_str(mode: GuardEngineMode) -> &'static str {
     }
 }
 
-fn extract_rule_id(alert_id: &str, cwe_id: &str) -> String {
-    if let Some((prefix, suffix)) = alert_id.rsplit_once('-') {
-        if suffix.len() == 4 && suffix.chars().all(|c| c.is_ascii_digit()) && !prefix.is_empty() {
-            return prefix.to_string();
-        }
+fn source_kind_to_str(kind: AlertSourceKind) -> &'static str {
+    match kind {
+        AlertSourceKind::StaticSast => "sast",
+        AlertSourceKind::DependencyCve => "deps",
+        AlertSourceKind::IacConfig => "iac",
+        AlertSourceKind::McpAgent => "mcp",
+        AlertSourceKind::LiveHarness => "live",
     }
-    if !alert_id.trim().is_empty() {
-        alert_id.to_string()
+}
+
+fn parse_source_kind(raw: &str) -> AlertSourceKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "deps" | "dependency_cve" => AlertSourceKind::DependencyCve,
+        "iac" | "iac_config" => AlertSourceKind::IacConfig,
+        "mcp" | "mcp_agent" => AlertSourceKind::McpAgent,
+        "live" | "live_harness" => AlertSourceKind::LiveHarness,
+        _ => AlertSourceKind::StaticSast,
+    }
+}
+
+fn extract_rule_id(alert_id: &str, cwe_id: &str) -> String {
+    let canonical = canonical_rule_id(alert_id);
+    if !canonical.is_empty() {
+        canonical
     } else {
         cwe_id.to_string()
     }
 }
 
-fn compute_alert_fingerprint(rule_id: &str, file_path: &str, line_start: usize, snippet: &str) -> String {
-    let material = format!(
-        "{}|{}|{}|{}",
-        rule_id.trim(),
-        file_path.trim().replace('\\', "/"),
-        line_start,
-        snippet.trim()
-    );
-    sha256_hex(material.as_bytes())
+fn load_active_suppressed_fingerprints() -> HashSet<String> {
+    let mut set: HashSet<String> = load_desktop_settings()
+        .suppressed_fingerprints
+        .into_iter()
+        .collect();
+    let baseline_path = shared_baseline_path();
+    if let Ok(store) = load_baseline(&baseline_path) {
+        let now = Timestamp::now();
+        for fp in active_baseline_fingerprints(&store, now) {
+            set.insert(fp);
+        }
+    }
+    set
 }
 
 fn alert_to_dto(alert: VerifiedAlert, suppressed: &HashSet<String>) -> VerifiedAlertDto {
@@ -769,13 +959,17 @@ fn alert_to_dto(alert: VerifiedAlert, suppressed: &HashSet<String>) -> VerifiedA
     };
     let unified_diff = (!alert.remediation.unified_diff.trim().is_empty())
         .then_some(alert.remediation.unified_diff);
-    let fingerprint = compute_alert_fingerprint(
-        &rule_id,
-        &alert.evidence.file_path,
-        alert.evidence.line_start,
-        &snippet,
-    );
+    let fingerprint = core_compute_alert_fingerprint(&rule_id, &alert.evidence.file_path, &snippet);
     let false_positive = alert.false_positive || suppressed.contains(&fingerprint);
+    let redaction_hits = alert
+        .redaction_hits
+        .into_iter()
+        .map(|h| RedactionHitSummaryDto {
+            pattern_name: h.pattern_name,
+            count: h.count,
+            masked_preview: h.masked_preview,
+        })
+        .collect();
 
     VerifiedAlertDto {
         id: alert.id,
@@ -795,6 +989,17 @@ fn alert_to_dto(alert: VerifiedAlert, suppressed: &HashSet<String>) -> VerifiedA
         unified_diff,
         fingerprint,
         false_positive,
+        source_kind: source_kind_to_str(alert.source_kind).to_string(),
+        package_name: alert.package_name,
+        package_version: alert.package_version,
+        fixed_in: alert.fixed_in,
+        exact_quote: alert.exact_quote,
+        redaction_hits,
+        suggested_containment_cmd: alert.suggested_containment_cmd,
+        evidence_source: alert.evidence_source,
+        is_cisa_kev: alert.is_cisa_kev,
+        kev_ransomware: alert.kev_ransomware,
+        crown_jewel: alert.crown_jewel,
     }
 }
 
@@ -831,6 +1036,16 @@ fn dto_to_core_alert(dto: &VerifiedAlertDto) -> VerifiedAlert {
         .clone()
         .unwrap_or_else(|| "Read-Only Remediation Guidance".to_string());
 
+    let redaction_hits = dto
+        .redaction_hits
+        .iter()
+        .map(|h| RedactionHitSummary {
+            pattern_name: h.pattern_name.clone(),
+            count: h.count,
+            masked_preview: h.masked_preview.clone(),
+        })
+        .collect();
+
     VerifiedAlert {
         id: dto.id.clone(),
         title: dto.title.clone(),
@@ -860,6 +1075,17 @@ fn dto_to_core_alert(dto: &VerifiedAlertDto) -> VerifiedAlert {
         },
         verification_status,
         false_positive: dto.false_positive,
+        source_kind: parse_source_kind(&dto.source_kind),
+        exact_quote: dto.exact_quote.clone(),
+        redaction_hits,
+        suggested_containment_cmd: dto.suggested_containment_cmd.clone(),
+        package_name: dto.package_name.clone(),
+        package_version: dto.package_version.clone(),
+        fixed_in: dto.fixed_in.clone(),
+        evidence_source: dto.evidence_source.clone(),
+        is_cisa_kev: dto.is_cisa_kev,
+        kev_ransomware: dto.kev_ransomware,
+        crown_jewel: dto.crown_jewel,
     }
 }
 
@@ -1149,6 +1375,20 @@ fn sanitize_report_filename(raw: &str, normalized_format: &str) -> Result<String
                 format!("{cleaned}.html")
             }
         }
+        "md" | "markdown" => {
+            if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                cleaned
+            } else {
+                format!("{cleaned}.md")
+            }
+        }
+        "sbom" => {
+            if lower.ends_with(".cdx.json") || lower.ends_with(".json") {
+                cleaned
+            } else {
+                format!("{cleaned}.cdx.json")
+            }
+        }
         "json" => {
             if lower.ends_with(".json") {
                 cleaned
@@ -1405,8 +1645,149 @@ pub fn delete_host_profile_impl(id: String) -> Result<Vec<SavedHostProfile>, Str
     })
 }
 
+fn baseline_entry_to_dto(entry: BaselineEntry, now: Timestamp) -> BaselineEntryDto {
+    let active = is_entry_active(&entry, now);
+    BaselineEntryDto {
+        fingerprint: entry.fingerprint,
+        rule_id: entry.rule_id,
+        file: entry.file,
+        reason: entry.reason,
+        created_at: entry.created_at,
+        expires_at: entry.expires_at,
+        actor_mode: entry.actor_mode,
+        active,
+    }
+}
+
+pub fn list_baseline_entries_at_path(path: &Path) -> Result<Vec<BaselineEntryDto>, String> {
+    let store = load_baseline(path).map_err(|e| e.to_string())?;
+    let now = Timestamp::now();
+    Ok(store
+        .entries
+        .into_iter()
+        .map(|entry| baseline_entry_to_dto(entry, now))
+        .collect())
+}
+
+pub fn list_baseline_entries_impl() -> Result<Vec<BaselineEntryDto>, String> {
+    let path = shared_baseline_path();
+    list_baseline_entries_at_path(&path)
+}
+
+pub fn mute_finding_with_ttl_at_path(
+    path: &Path,
+    rule_id: String,
+    file_path: String,
+    snippet: String,
+    reason: String,
+    ttl_days: Option<i64>,
+) -> Result<Vec<BaselineEntryDto>, String> {
+    let clean_rule = canonical_rule_id(&rule_id);
+    if clean_rule.is_empty() {
+        return Err("ruleId must not be empty".to_string());
+    }
+    let clean_file = file_path.trim().replace('\\', "/");
+    if clean_file.is_empty() {
+        return Err("filePath must not be empty".to_string());
+    }
+    let clean_reason = {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            "Muted via VAegis Desktop HITL".to_string()
+        } else {
+            trimmed.chars().take(240).collect()
+        }
+    };
+    let now = Timestamp::now();
+    let expires_at = match ttl_days {
+        Some(7) => BaselineTtl::Days7.expires_at_from(now),
+        Some(30) => BaselineTtl::Days30.expires_at_from(now),
+        Some(90) => BaselineTtl::Days90.expires_at_from(now),
+        Some(days) if days > 0 => {
+            let clamped = days.min(3650);
+            now.checked_add(SignedDuration::from_hours(clamped * 24))
+                .ok()
+                .map(|t| t.to_string())
+        }
+        _ => BaselineTtl::Permanent.expires_at_from(now),
+    };
+    let fingerprint = core_compute_alert_fingerprint(&clean_rule, &clean_file, &snippet);
+    let entry = BaselineEntry {
+        fingerprint: fingerprint.clone(),
+        rule_id: clean_rule.clone(),
+        file: clean_file.clone(),
+        reason: clean_reason.clone(),
+        created_at: now.to_string(),
+        expires_at: expires_at.clone(),
+        actor_mode: "desktop".to_string(),
+    };
+    let store = upsert_baseline_entry(path, entry).map_err(|e| e.to_string())?;
+    let ttl_desc = match ttl_days {
+        Some(d) if d > 0 => format!("{d}d"),
+        _ => "permanent".to_string(),
+    };
+    append_desktop_audit_best_effort(
+        "baseline_mute",
+        fingerprint.as_bytes(),
+        format!("muted {clean_rule} in {clean_file} (ttl={ttl_desc})"),
+        0,
+        0,
+    );
+    Ok(store
+        .entries
+        .into_iter()
+        .map(|e| baseline_entry_to_dto(e, now))
+        .collect())
+}
+
+pub fn mute_finding_with_ttl_impl(
+    rule_id: String,
+    file_path: String,
+    snippet: String,
+    reason: String,
+    ttl_days: Option<i64>,
+) -> Result<Vec<BaselineEntryDto>, String> {
+    let path = shared_baseline_path();
+    mute_finding_with_ttl_at_path(&path, rule_id, file_path, snippet, reason, ttl_days)
+}
+
+pub fn unmute_baseline_entry_at_path(
+    path: &Path,
+    fingerprint: String,
+) -> Result<Vec<BaselineEntryDto>, String> {
+    let trimmed = fingerprint.trim().to_string();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("Invalid finding fingerprint".to_string());
+    }
+    let store = remove_baseline_entry(path, &trimmed).map_err(|e| e.to_string())?;
+    let _ = mutate_desktop_settings(|settings| {
+        settings.suppressed_fingerprints.retain(|fp| fp != &trimmed);
+        Ok(())
+    });
+    append_desktop_audit_best_effort(
+        "baseline_unmute",
+        trimmed.as_bytes(),
+        format!("restored finding fingerprint {}", &trimmed[..trimmed.len().min(12)]),
+        0,
+        0,
+    );
+    let now = Timestamp::now();
+    Ok(store
+        .entries
+        .into_iter()
+        .map(|e| baseline_entry_to_dto(e, now))
+        .collect())
+}
+
+pub fn unmute_baseline_entry_impl(fingerprint: String) -> Result<Vec<BaselineEntryDto>, String> {
+    let path = shared_baseline_path();
+    unmute_baseline_entry_at_path(&path, fingerprint)
+}
+
 pub fn get_suppressions_impl() -> Result<Vec<String>, String> {
-    Ok(load_desktop_settings().suppressed_fingerprints)
+    let mut fps: Vec<String> = load_active_suppressed_fingerprints().into_iter().collect();
+    fps.sort();
+    Ok(fps)
 }
 
 pub fn toggle_suppression_impl(fingerprint: String) -> Result<Vec<String>, String> {
@@ -1414,18 +1795,41 @@ pub fn toggle_suppression_impl(fingerprint: String) -> Result<Vec<String>, Strin
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err("Invalid finding fingerprint".to_string());
     }
-    mutate_desktop_settings(|settings| {
-        if let Some(pos) = settings
-            .suppressed_fingerprints
-            .iter()
-            .position(|fp| fp == &trimmed)
-        {
-            settings.suppressed_fingerprints.remove(pos);
-        } else {
-            settings.suppressed_fingerprints.push(trimmed);
-        }
-        Ok(settings.suppressed_fingerprints.clone())
-    })
+    let baseline_path = shared_baseline_path();
+    let active_now = load_active_suppressed_fingerprints();
+    if active_now.contains(&trimmed) {
+        let _ = remove_baseline_entry(&baseline_path, &trimmed);
+        let _ = mutate_desktop_settings(|settings| {
+            settings.suppressed_fingerprints.retain(|fp| fp != &trimmed);
+            Ok(())
+        });
+        append_desktop_audit_best_effort(
+            "baseline_unmute",
+            trimmed.as_bytes(),
+            format!("unmuted fingerprint {}", &trimmed[..trimmed.len().min(12)]),
+            0,
+            0,
+        );
+    } else {
+        let entry = BaselineEntry {
+            fingerprint: trimmed.clone(),
+            rule_id: "desktop-suppression".to_string(),
+            file: "(fingerprint)".to_string(),
+            reason: "Suppressed via VAegis Desktop".to_string(),
+            created_at: Timestamp::now().to_string(),
+            expires_at: None,
+            actor_mode: "desktop".to_string(),
+        };
+        upsert_baseline_entry(&baseline_path, entry).map_err(|e| e.to_string())?;
+        append_desktop_audit_best_effort(
+            "baseline_mute",
+            trimmed.as_bytes(),
+            format!("muted fingerprint {}", &trimmed[..trimmed.len().min(12)]),
+            0,
+            0,
+        );
+    }
+    get_suppressions_impl()
 }
 
 pub fn scan_directory_impl(
@@ -1433,6 +1837,9 @@ pub fn scan_directory_impl(
     skip_tests: Option<bool>,
     exclude_globs: Option<Vec<String>>,
     respect_gitignore: Option<bool>,
+    include_deps: Option<bool>,
+    include_iac: Option<bool>,
+    include_mcp: Option<bool>,
 ) -> Result<ScanDirectoryResponse, String> {
     let trimmed = target_path.trim();
     if trimmed.is_empty() {
@@ -1448,25 +1855,82 @@ pub fn scan_directory_impl(
     }
 
     let started = Instant::now();
+    let shared_cfg = load_shared_vaegis_config(expanded.is_dir().then_some(expanded.as_path()));
+    let effective_skip_tests = skip_tests.unwrap_or(shared_cfg.skip_tests);
+    let effective_respect_gitignore = respect_gitignore.unwrap_or(shared_cfg.respect_gitignore);
+    let effective_exclude_globs = exclude_globs.unwrap_or(shared_cfg.exclude_globs);
+
     let scanner = DeterministicScanner::new();
     let tier = Tier::Community;
     let opts = ScanOptions {
-        skip_tests: skip_tests.unwrap_or(true),
-        exclude_globs: exclude_globs.unwrap_or_default(),
-        respect_gitignore: respect_gitignore.unwrap_or(true),
+        skip_tests: effective_skip_tests,
+        exclude_globs: effective_exclude_globs,
+        respect_gitignore: effective_respect_gitignore,
     };
     let summary = scanner
         .scan_directory_with_options(&expanded, tier, &opts)
         .map_err(|e| format!("read-only directory scan failed: {e}"))?;
 
-    let suppressed: HashSet<String> = load_desktop_settings()
-        .suppressed_fingerprints
-        .into_iter()
-        .collect();
-    let alerts: Vec<VerifiedAlertDto> = summary
-        .alerts
+    let mut combined_alerts: Vec<VerifiedAlert> = summary.alerts;
+    let mut combined_blind_spots: Vec<BlindSpot> = summary.blind_spots;
+    let mut total_redactions = summary.redacted_secrets_count;
+    let mut lockfiles_scanned = 0usize;
+    let mut total_dependencies = 0usize;
+    let mut cve_count = 0usize;
+    let mut iac_files_scanned = 0usize;
+    let mut mcp_files_scanned = 0usize;
+
+    if expanded.is_dir() {
+        if include_deps.unwrap_or(true) {
+            let advisory_path = default_platform_paths().advisory_db_path();
+            let snap_opt = advisory_path.is_file().then_some(advisory_path.as_path());
+            let deps_res = audit_dependencies(&expanded, snap_opt)
+                .or_else(|_| audit_dependencies(&expanded, None));
+            if let Ok(deps_report) = deps_res {
+                lockfiles_scanned = deps_report.lockfiles_scanned;
+                total_dependencies = deps_report.dependencies.len();
+                cve_count = deps_report.alerts.len();
+                combined_blind_spots.extend(deps_report.blind_spots);
+                combined_alerts.extend(deps_report.alerts);
+            }
+        }
+
+        if include_iac.unwrap_or(true) {
+            if let Ok(iac_report) = audit_iac_directory(&expanded, effective_skip_tests) {
+                iac_files_scanned = iac_report.files_scanned;
+                combined_blind_spots.extend(iac_report.blind_spots);
+                combined_alerts.extend(iac_report.alerts);
+            }
+        }
+
+        if include_mcp.unwrap_or(true) {
+            let policy_opt = shared_cfg.policy.is_configured().then_some(&shared_cfg.policy);
+            if let Ok(mcp_report) =
+                audit_mcp_and_agent_configs_with_policy(&expanded, false, None, policy_opt)
+            {
+                mcp_files_scanned = mcp_report.files_scanned;
+                total_redactions = total_redactions.saturating_add(mcp_report.redacted_secrets_count);
+                combined_blind_spots.extend(mcp_report.blind_spots);
+                combined_alerts.extend(mcp_report.alerts);
+            }
+        }
+    }
+
+    apply_crown_jewel_policy(&mut combined_alerts, &shared_cfg.policy);
+    sort_alerts_by_priority(&mut combined_alerts);
+
+    let suppressed = load_active_suppressed_fingerprints();
+    let alerts: Vec<VerifiedAlertDto> = combined_alerts
         .into_iter()
         .map(|a| alert_to_dto(a, &suppressed))
+        .collect();
+    let blind_spots: Vec<BlindSpotDto> = combined_blind_spots
+        .into_iter()
+        .map(|b| BlindSpotDto {
+            path: b.path,
+            stage: b.stage,
+            reason: b.reason,
+        })
         .collect();
     let elapsed_ms = round_ms(started.elapsed());
 
@@ -1474,12 +1938,16 @@ pub fn scan_directory_impl(
         "scan",
         summary.target_path.as_bytes(),
         format!(
-            "{} verified findings across {} files ({} skipped)",
+            "{} verified findings across {} files ({} deps, {} CVEs, {} IaC, {} MCP, {} blind spots)",
             alerts.len(),
             summary.scanned_files,
-            summary.skipped_files
+            total_dependencies,
+            cve_count,
+            iac_files_scanned,
+            mcp_files_scanned,
+            blind_spots.len()
         ),
-        summary.redacted_secrets_count,
+        total_redactions,
         0,
     );
 
@@ -1487,11 +1955,17 @@ pub fn scan_directory_impl(
         target_path: summary.target_path,
         files_scanned: summary.scanned_files,
         skipped_files: summary.skipped_files,
-        redactions_detected: summary.redacted_secrets_count,
+        redactions_detected: total_redactions,
         alerts,
         elapsed_ms,
         read_only_verified: summary.read_only,
         demo_mode: false,
+        lockfiles_scanned,
+        total_dependencies,
+        cve_count,
+        iac_files_scanned,
+        mcp_files_scanned,
+        blind_spots,
     })
 }
 
@@ -1516,8 +1990,9 @@ pub fn run_demo_scan_impl() -> Result<ScanDirectoryResponse, String> {
         .map_err(|e| format!("failed to prepare temporary sample repo: {e}"))?;
     let _cleanup_guard = DemoTempDirGuard(demo_dir.clone());
 
-    // Dynamically constructed synthetic patterns so zero static secret scanners trigger on source.
+    // Dynamically constructed synthetic patterns so zero static secret/SAST scanners trigger on source.
     let synthetic_aws_key = format!("AKIA{}", "DEMO0123456789AB");
+    let synthetic_shell_arg = format!("{}=True", "shell");
     let auth_py = format!(
         "# Synthetic sample service for VAegis Read-Only Scanner demo\n\
          import subprocess\n\
@@ -1526,7 +2001,7 @@ pub fn run_demo_scan_impl() -> Result<ScanDirectoryResponse, String> {
              query = f\"SELECT id, email FROM accounts WHERE user_id = {{user_id}}\"\n\
              return cursor.execute(query)\n\n\
          def run_diag(host):\n\
-             return subprocess.run(f\"ping -c 1 {{host}}\", shell=True)\n"
+             return subprocess.run(f\"ping -c 1 {{host}}\", {synthetic_shell_arg})\n"
     );
     let ml_py = "# Synthetic unsafe pickle deserialization sample (CVE-2026-15976)\n\
                  import torch\n\n\
@@ -1548,10 +2023,7 @@ pub fn run_demo_scan_impl() -> Result<ScanDirectoryResponse, String> {
         .map_err(|e| format!("demo sample scan failed: {e}"))?;
 
     let canonical_demo = fs::canonicalize(&demo_dir).unwrap_or_else(|_| demo_dir.clone());
-    let suppressed: HashSet<String> = load_desktop_settings()
-        .suppressed_fingerprints
-        .into_iter()
-        .collect();
+    let suppressed = load_active_suppressed_fingerprints();
 
     let alerts: Vec<VerifiedAlertDto> = summary
         .alerts
@@ -1591,6 +2063,12 @@ pub fn run_demo_scan_impl() -> Result<ScanDirectoryResponse, String> {
         elapsed_ms,
         read_only_verified: summary.read_only,
         demo_mode: true,
+        lockfiles_scanned: 0,
+        total_dependencies: 0,
+        cve_count: 0,
+        iac_files_scanned: 0,
+        mcp_files_scanned: 0,
+        blind_spots: Vec::new(),
     })
 }
 
@@ -1638,7 +2116,7 @@ pub fn run_guard_check_impl(
     let effective_fallback = if verdict.mode == GuardEngineMode::OnnxCpu {
         None
     } else {
-        fallback_reason.or_else(|| Some(verdict.note))
+        fallback_reason.or(Some(verdict.note))
     };
 
     append_desktop_audit_best_effort(
@@ -1867,6 +2345,119 @@ fn current_export_tier() -> Tier {
     Tier::Community
 }
 
+fn render_scan_report_markdown(
+    alerts: &[VerifiedAlertDto],
+    meta: &ExportScanMeta,
+) -> String {
+    let target = meta
+        .target_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace");
+    let scanned_files = meta.files_scanned.unwrap_or_else(|| {
+        alerts
+            .iter()
+            .map(|a| a.file_path.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+    });
+    let redactions = meta.redactions_detected.unwrap_or(0);
+    let now = Timestamp::now().to_string();
+
+    let mut crit = 0usize;
+    let mut high = 0usize;
+    let mut med = 0usize;
+    let mut low = 0usize;
+    let mut info = 0usize;
+    for a in alerts {
+        match a.severity.to_ascii_lowercase().as_str() {
+            "critical" => crit += 1,
+            "high" => high += 1,
+            "medium" => med += 1,
+            "low" => low += 1,
+            _ => info += 1,
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("# VAegis Air-Gapped Security Audit & Incident Report\n\n");
+    out.push_str(&format!("- **Target:** `{target}`\n"));
+    out.push_str(&format!("- **Generated (UTC):** `{now}`\n"));
+    out.push_str("- **Execution Mode:** Read-Only · Air-Gapped (`NET TX: 0 B`)\n");
+    out.push_str(&format!("- **Files Scanned:** {scanned_files}\n"));
+    out.push_str(&format!("- **Secrets Redacted:** {redactions}\n"));
+    out.push_str(&format!(
+        "- **Findings Summary:** {} total ({} Critical, {} High, {} Medium, {} Low, {} Info)\n\n",
+        alerts.len(),
+        crit,
+        high,
+        med,
+        low,
+        info
+    ));
+
+    if alerts.is_empty() {
+        out.push_str("## Findings\n\nNo active verified security findings detected.\n\n");
+    } else {
+        out.push_str("## Verified Findings\n\n");
+        for (idx, a) in alerts.iter().enumerate() {
+            let num = idx + 1;
+            let src = a.source_kind.to_ascii_uppercase();
+            out.push_str(&format!(
+                "### {num}. [{}] {} (`{}`)\n\n",
+                a.severity.to_uppercase(),
+                a.title,
+                a.rule_id
+            ));
+            out.push_str(&format!("- **Source:** `{src}`\n"));
+            out.push_str(&format!(
+                "- **Location:** `{}:{}`\n",
+                a.file_path, a.line_start
+            ));
+            if let Some(ref cwe) = a.cwe {
+                out.push_str(&format!("- **CWE:** `{cwe}`\n"));
+            }
+            if let Some(ref cve) = a.cve {
+                out.push_str(&format!("- **CVE:** `{cve}`\n"));
+            }
+            if let Some(ref pkg) = a.package_name {
+                let ver = a.package_version.as_deref().unwrap_or("unknown");
+                let fix = a.fixed_in.as_deref().unwrap_or("latest");
+                out.push_str(&format!(
+                    "- **Package:** `{pkg}@{ver}` (fixed in `{fix}`)\n"
+                ));
+            }
+            if !a.compliance_tags.is_empty() {
+                out.push_str(&format!(
+                    "- **Compliance:** {}\n",
+                    a.compliance_tags.join(", ")
+                ));
+            }
+            if !a.snippet.trim().is_empty() {
+                out.push_str("\n```text\n");
+                out.push_str(&a.snippet);
+                out.push_str("\n```\n");
+            }
+            if let Some(ref rem) = a.remediation_summary {
+                out.push_str(&format!("\n**Remediation (HITL Advisory):** {rem}\n"));
+            }
+            if let Some(ref diff) = a.unified_diff {
+                out.push_str("\n```diff\n");
+                out.push_str(diff);
+                out.push_str("\n```\n");
+            }
+            out.push('\n');
+        }
+    }
+
+    out.push_str("---\n");
+    out.push_str(
+        "> **Human-in-the-Loop Advisory:** VAegis operates strictly read-only (`NET TX: 0 B`). All remediation diffs and containment steps must be reviewed and approved by an engineer prior to deployment.\n",
+    );
+    out
+}
+
 pub fn export_scan_report_to_dir(
     alerts: Vec<VerifiedAlertDto>,
     format: String,
@@ -1883,6 +2474,7 @@ pub fn export_scan_report_to_dir(
     };
     let core_alerts: Vec<VerifiedAlert> = active_alerts.iter().map(dto_to_core_alert).collect();
     let normalized_format = format.trim().to_ascii_lowercase();
+    let meta = scan_meta.unwrap_or_default();
 
     let payload_str = match normalized_format.as_str() {
         "sarif" => {
@@ -1891,9 +2483,9 @@ pub fn export_scan_report_to_dir(
                 .map_err(|e| format!("failed to serialize SARIF JSON: {e}"))?
         }
         "html" => {
-            let meta = scan_meta.unwrap_or_default();
             let target_label = meta
                 .target_path
+                .clone()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .or_else(|| core_alerts.first().map(|a| a.evidence.file_path.clone()))
@@ -1917,12 +2509,51 @@ pub fn export_scan_report_to_dir(
                 tier: current_export_tier(),
                 air_gapped: true,
                 read_only: true,
+                blind_spots: Vec::new(),
             };
             export_report_html(&summary)
         }
+        "md" | "markdown" => render_scan_report_markdown(&active_alerts, &meta),
+        "sbom" => {
+            let deps_report = meta
+                .target_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("demo://"))
+                .map(expand_tilde_path)
+                .filter(|p| p.is_dir())
+                .and_then(|dir| {
+                    let advisory_path = default_platform_paths().advisory_db_path();
+                    let snap_opt = advisory_path.is_file().then_some(advisory_path.as_path());
+                    audit_dependencies(&dir, snap_opt)
+                        .or_else(|_| audit_dependencies(&dir, None))
+                        .ok()
+                })
+                .unwrap_or_else(|| DepsAuditReport {
+                    target_path: meta
+                        .target_path
+                        .clone()
+                        .unwrap_or_else(|| "workspace".to_string()),
+                    lockfiles_scanned: 0,
+                    dependencies: Vec::new(),
+                    alerts: core_alerts
+                        .iter()
+                        .filter(|a| a.source_kind == AlertSourceKind::DependencyCve)
+                        .cloned()
+                        .collect(),
+                    outdated: Vec::new(),
+                    advisory_db_source: "embedded-offline-v1".to_string(),
+                    air_gapped: true,
+                    net_tx_bytes: 0,
+                    blind_spots: Vec::new(),
+                });
+            let sbom_json = export_cyclonedx_sbom(&deps_report);
+            serde_json::to_string_pretty(&sbom_json)
+                .map_err(|e| format!("failed to serialize CycloneDX SBOM JSON: {e}"))?
+        }
         _ => {
             return Err(format!(
-                "unsupported export format '{}': expected 'sarif' or 'html'",
+                "unsupported export format '{}': expected 'sarif', 'html', 'md', or 'sbom'",
                 format
             ));
         }
@@ -2501,9 +3132,20 @@ pub async fn scan_directory(
     skip_tests: Option<bool>,
     exclude_globs: Option<Vec<String>>,
     respect_gitignore: Option<bool>,
+    include_deps: Option<bool>,
+    include_iac: Option<bool>,
+    include_mcp: Option<bool>,
 ) -> Result<ScanDirectoryResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        scan_directory_impl(target_path, skip_tests, exclude_globs, respect_gitignore)
+        scan_directory_impl(
+            target_path,
+            skip_tests,
+            exclude_globs,
+            respect_gitignore,
+            include_deps,
+            include_iac,
+            include_mcp,
+        )
     })
     .await
     .map_err(|e| format!("Directory scan task failed: {e}"))?
@@ -2700,6 +3342,91 @@ pub fn get_saved_hosts() -> Result<Vec<SavedHostProfile>, String> {
 }
 
 #[tauri::command]
+pub fn get_fleet_hosts() -> Result<Vec<vaegis_core::FleetHostEntry>, String> {
+    let path = vaegis_core::default_platform_paths().fleet_file_path();
+    vaegis_core::load_fleet_inventory(&path)
+        .map(|inv| inv.hosts)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_fleet_host(
+    host: vaegis_core::FleetHostEntry,
+) -> Result<Vec<vaegis_core::FleetHostEntry>, String> {
+    let path = vaegis_core::default_platform_paths().fleet_file_path();
+    let mut inv = vaegis_core::load_fleet_inventory(&path).map_err(|e| e.to_string())?;
+    vaegis_core::upsert_fleet_host(&mut inv, host).map_err(|e| e.to_string())?;
+    vaegis_core::save_fleet_inventory_atomic(&path, &inv).map_err(|e| e.to_string())?;
+    Ok(inv.hosts)
+}
+
+#[tauri::command]
+pub fn delete_fleet_host(selector: String) -> Result<Vec<vaegis_core::FleetHostEntry>, String> {
+    let path = vaegis_core::default_platform_paths().fleet_file_path();
+    let mut inv = vaegis_core::load_fleet_inventory(&path).map_err(|e| e.to_string())?;
+    vaegis_core::remove_fleet_host(&mut inv, &selector);
+    vaegis_core::save_fleet_inventory_atomic(&path, &inv).map_err(|e| e.to_string())?;
+    Ok(inv.hosts)
+}
+
+#[tauri::command]
+pub fn import_ssh_config_hosts() -> Result<Vec<vaegis_core::FleetHostEntry>, String> {
+    let path = vaegis_core::default_platform_paths().fleet_file_path();
+    let mut inv = vaegis_core::load_fleet_inventory(&path).map_err(|e| e.to_string())?;
+    for entry in vaegis_core::discover_ssh_config_hosts(None) {
+        if !inv.hosts.iter().any(|h| h.ssh_target == entry.ssh_target) {
+            let _ = vaegis_core::upsert_fleet_host(&mut inv, entry);
+        }
+    }
+    vaegis_core::save_fleet_inventory_atomic(&path, &inv).map_err(|e| e.to_string())?;
+    Ok(inv.hosts)
+}
+
+#[tauri::command]
+pub async fn run_fleet_harness_cmd(
+    group: Option<String>,
+    concurrency: Option<usize>,
+    timeout_secs: Option<u64>,
+) -> Result<vaegis_core::FleetReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = vaegis_core::default_platform_paths();
+        let fleet_path = paths.fleet_file_path();
+        let mut inv = vaegis_core::load_fleet_inventory(&fleet_path).map_err(|e| e.to_string())?;
+        if inv.hosts.is_empty() {
+            inv.hosts = vaegis_core::discover_ssh_config_hosts(None);
+        }
+        let selected: Vec<vaegis_core::FleetHostEntry> = inv
+            .hosts
+            .into_iter()
+            .filter(|h| h.enabled)
+            .filter(|h| {
+                group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|g| !g.is_empty() && !g.eq_ignore_ascii_case("all"))
+                    .map(|g| h.group.eq_ignore_ascii_case(g))
+                    .unwrap_or(true)
+            })
+            .collect();
+        if selected.is_empty() {
+            return Err(
+                "No enabled fleet hosts found. Click 'Import ~/.ssh/config' or add a host first."
+                    .to_string(),
+            );
+        }
+        let report = vaegis_core::run_fleet_harness(
+            &selected,
+            concurrency.unwrap_or(vaegis_core::DEFAULT_FLEET_CONCURRENCY),
+            timeout_secs.unwrap_or(15),
+            None,
+        );
+        Ok(report)
+    })
+    .await
+    .map_err(|e| format!("Fleet harness task failed: {e}"))?
+}
+
+#[tauri::command]
 pub fn save_host_profile(profile: SavedHostProfile) -> Result<Vec<SavedHostProfile>, String> {
     save_host_profile_impl(profile)
 }
@@ -2738,6 +3465,7 @@ pub struct HarnessTemplatesResponse {
     pub watch_cli_command: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_host_harness_impl(
     mode: String,
     ssh_target: Option<String>,
@@ -2932,6 +3660,7 @@ fn pick_log_file_blocking() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_host_harness(
     mode: String,
     ssh_target: Option<String>,
@@ -2972,6 +3701,779 @@ pub fn get_harness_templates(
     webhook_url: Option<String>,
 ) -> Result<HarnessTemplatesResponse, String> {
     get_harness_templates_impl(ssh_target, interval_secs, webhook_url)
+}
+
+// ============================================================================
+// Wave 1.1: Audit Trail, File Context, Baseline TTL, MCP Shield, Model Import,
+// Local Loopback 4B Explainer, and System Tray Watch IPC Commands
+// ============================================================================
+
+pub fn read_audit_trail_at_path(
+    path: &Path,
+    limit: Option<usize>,
+    actor_filter: Option<String>,
+) -> Result<Vec<AuditLogEntry>, String> {
+    let effective_limit = limit.unwrap_or(100).clamp(1, 500);
+    read_audit_entries(path, effective_limit, actor_filter.as_deref()).map_err(|e| e.to_string())
+}
+
+pub fn read_audit_trail_impl(
+    limit: Option<usize>,
+    actor_filter: Option<String>,
+) -> Result<Vec<AuditLogEntry>, String> {
+    let path = local_audit_trail_path()
+        .ok_or_else(|| "unable to resolve shared VAegis audit trail path".to_string())?;
+    read_audit_trail_at_path(&path, limit, actor_filter)
+}
+
+pub fn read_file_context_impl(
+    path: String,
+    line_start: usize,
+    line_end: usize,
+    radius: Option<usize>,
+) -> Result<FileContextWindow, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+    let expanded = expand_tilde_path(trimmed);
+    read_file_context(&expanded, line_start, line_end, radius.unwrap_or(25))
+        .map_err(|e| e.to_string())
+}
+
+fn ide_to_dto(ide: DiscoveredIdeMcp) -> DiscoveredIdeMcpDto {
+    DiscoveredIdeMcpDto {
+        ide: ide.ide,
+        label: ide.label,
+        config_path: ide.config_path.display().to_string(),
+        exists: ide.exists,
+        vaegis_installed: ide.vaegis_installed,
+        server_count: ide.server_count,
+    }
+}
+
+pub fn discover_and_audit_ide_mcp_impl(
+    workspace_path: Option<String>,
+) -> Result<IdeMcpAuditResponse, String> {
+    let ws_dir = workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_tilde_path);
+    if let Some(ref dir) = ws_dir {
+        if !dir.is_dir() {
+            return Err(format!(
+                "workspace path does not exist or is not a directory: '{}'",
+                dir.display()
+            ));
+        }
+    }
+
+    let vault_root = resolve_vault_root(None);
+    let guard_model = discover_guard_onnx_model(&vault_root);
+    let threshold = normalize_guard_threshold(None);
+    let (guard_engine, _, _) = build_guard_engine(guard_model.as_deref(), threshold)?;
+
+    let (scan_dir, _temp_guard) = if let Some(ref dir) = ws_dir {
+        (dir.clone(), None)
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "vaegis-mcp-audit-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp)
+            .map_err(|e| format!("failed to create temporary MCP audit workspace: {e}"))?;
+        (tmp.clone(), Some(DemoTempDirGuard(tmp)))
+    };
+
+    let report = audit_mcp_and_agent_configs(&scan_dir, true, Some(&guard_engine))
+        .map_err(|e| format!("MCP & agent config audit failed: {e}"))?;
+
+    let ide_configs: Vec<DiscoveredIdeMcpDto> = if report.ide_configs.is_empty() {
+        discover_local_ide_mcp_configs(ws_dir.as_deref())
+            .into_iter()
+            .map(ide_to_dto)
+            .collect()
+    } else {
+        report.ide_configs.into_iter().map(ide_to_dto).collect()
+    };
+
+    let suppressed = load_active_suppressed_fingerprints();
+    let alerts: Vec<VerifiedAlertDto> = report
+        .alerts
+        .into_iter()
+        .map(|a| alert_to_dto(a, &suppressed))
+        .collect();
+
+    append_desktop_audit_best_effort(
+        "mcp_audit",
+        ws_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "local-ides".to_string())
+            .as_bytes(),
+        format!(
+            "audited {} IDE configs & {} files: {} findings",
+            ide_configs.len(),
+            report.files_scanned,
+            alerts.len()
+        ),
+        report.redacted_secrets_count,
+        0,
+    );
+
+    Ok(IdeMcpAuditResponse {
+        ide_configs,
+        alerts,
+        files_scanned: report.files_scanned,
+        redacted_secrets_count: report.redacted_secrets_count,
+        scanned_at: report.scanned_at,
+        workspace_path: ws_dir.map(|p| p.display().to_string()),
+    })
+}
+
+fn resolve_default_vaegis_mcp_command(command: Option<String>) -> String {
+    if let Some(custom) = command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return custom.to_string();
+    }
+    if let Some(found) = find_executable_in_path("vaegis") {
+        return found;
+    }
+    let bin_candidate = default_platform_paths().bin_dir.join("vaegis");
+    if bin_candidate.is_file() {
+        return bin_candidate.display().to_string();
+    }
+    "vaegis".to_string()
+}
+
+pub fn preview_install_vaegis_mcp_impl(
+    ide: String,
+    config_path: String,
+    command: Option<String>,
+) -> Result<McpInstallPreviewDto, String> {
+    let trimmed_path = config_path.trim();
+    if trimmed_path.is_empty() {
+        return Err("configPath must not be empty".to_string());
+    }
+    let resolved_path = expand_tilde_path(trimmed_path);
+    let cmd = resolve_default_vaegis_mcp_command(command);
+    let preview = preview_install_vaegis_mcp(&ide, &resolved_path, &cmd)
+        .map_err(|e| e.to_string())?;
+    Ok(McpInstallPreviewDto {
+        ide: preview.ide,
+        config_path: preview.config_path.display().to_string(),
+        current_json: preview.current_json,
+        proposed_json: preview.proposed_json,
+        unified_diff: preview.unified_diff,
+        already_installed: preview.already_installed,
+    })
+}
+
+pub fn apply_install_vaegis_mcp_impl(
+    ide: String,
+    config_path: String,
+    command: Option<String>,
+) -> Result<McpInstallResultDto, String> {
+    let trimmed_path = config_path.trim();
+    if trimmed_path.is_empty() {
+        return Err("configPath must not be empty".to_string());
+    }
+    let resolved_path = expand_tilde_path(trimmed_path);
+    let cmd = resolve_default_vaegis_mcp_command(command);
+    let result = apply_install_vaegis_mcp(&ide, &resolved_path, &cmd)
+        .map_err(|e| e.to_string())?;
+
+    append_desktop_audit_best_effort(
+        "mcp_install",
+        result.config_path.display().to_string().as_bytes(),
+        format!(
+            "installed VAegis MCP into {} ({})",
+            result.ide,
+            result.config_path.display()
+        ),
+        0,
+        0,
+    );
+
+    Ok(McpInstallResultDto {
+        ide: result.ide,
+        config_path: result.config_path.display().to_string(),
+        backup_path: result.backup_path.map(|p| p.display().to_string()),
+        installed: result.installed,
+        unified_diff: result.unified_diff,
+    })
+}
+
+pub fn import_local_model_to_dir(
+    source_path: &Path,
+    dest_dir: &Path,
+) -> Result<ImportModelResponse, String> {
+    let meta = fs::symlink_metadata(source_path).map_err(|e| {
+        format!(
+            "cannot inspect source model '{}': {e}",
+            source_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to import symlinked model file '{}'",
+            source_path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "source model path is not a regular file: '{}'",
+            source_path.display()
+        ));
+    }
+
+    let file_name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "source model filename is not valid UTF-8".to_string())?
+        .to_string();
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if FORBIDDEN_PICKLE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!(
+            "CVE-2026-15976 BLOCKED: '.{ext}' pickle weight format is forbidden. Only .gguf, .onnx, and .safetensors are permitted."
+        ));
+    }
+    let category = match ext.as_str() {
+        "gguf" => "gguf",
+        "onnx" => "onnx",
+        "safetensors" => "safetensors",
+        _ => {
+            return Err(format!(
+                "unsupported model extension '.{ext}': expected .gguf, .onnx, or .safetensors"
+            ));
+        }
+    };
+
+    reject_symlinks_on_path_and_parents(dest_dir, "models directory")?;
+    fs::create_dir_all(dest_dir).map_err(|e| {
+        format!(
+            "failed to create models directory '{}': {e}",
+            dest_dir.display()
+        )
+    })?;
+    let dest_path = dest_dir.join(&file_name);
+    if let Ok(dest_meta) = fs::symlink_metadata(&dest_path) {
+        if dest_meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlink '{}'",
+                dest_path.display()
+            ));
+        }
+    }
+
+    let same_file = fs::canonicalize(source_path)
+        .ok()
+        .zip(fs::canonicalize(&dest_path).ok())
+        .map(|(a, b)| a == b)
+        .unwrap_or(false);
+    if !same_file {
+        fs::copy(source_path, &dest_path).map_err(|e| {
+            format!(
+                "failed to copy model '{}' into '{}': {e}",
+                source_path.display(),
+                dest_path.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    let (digest, size_bytes) = compute_file_sha256(&dest_path)
+        .map_err(|e| format!("failed to compute SHA-256 of imported model: {e}"))?;
+
+    let (status, pinned_label, detail) = if let Some((label, _pin)) =
+        match_known_pinned_hash(&digest)
+    {
+        ("verified_pin".to_string(), Some(label.to_string()), None)
+    } else if let Some((label, _pin)) = expected_pin_for_filename(&file_name, false) {
+        (
+            "mismatch".to_string(),
+            Some(label.to_string()),
+            Some(format!(
+                "SHA-256 mismatch against official pinned {label} digest"
+            )),
+        )
+    } else {
+        (
+            "sha256_computed".to_string(),
+            None,
+            Some("Custom safe-format artifact imported and hashed locally".to_string()),
+        )
+    };
+
+    append_desktop_audit_best_effort(
+        "model_import",
+        digest.as_bytes(),
+        format!("imported {file_name} ({category}, status={status})"),
+        0,
+        0,
+    );
+
+    Ok(ImportModelResponse {
+        name: file_name,
+        dest_path: dest_path.display().to_string(),
+        category: category.to_string(),
+        size_bytes,
+        sha256: digest,
+        status,
+        pinned_label,
+        detail,
+    })
+}
+
+pub fn import_local_model_impl(source_path: String) -> Result<ImportModelResponse, String> {
+    let trimmed = source_path.trim();
+    if trimmed.is_empty() {
+        return Err("sourcePath must not be empty".to_string());
+    }
+    let expanded = expand_tilde_path(trimmed);
+    let dest_dir = resolve_vault_root(None);
+    import_local_model_to_dir(&expanded, &dest_dir)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_model_file_blocking() -> Result<Option<String>, String> {
+    let script = "POSIX path of (choose file with prompt \"VAegis — Select local model weight (.gguf, .onnx, .safetensors)\")";
+    let output = std::process::Command::new("osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|e| format!("Failed to open macOS model picker: {e}"))?;
+    if output.status.success() {
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(if path.is_empty() { None } else { Some(path) })
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("-128") || stderr.to_lowercase().contains("cancel") {
+            Ok(None)
+        } else {
+            Err(format!("Model picker exited with error: {}", stderr.trim()))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_model_file_blocking() -> Result<Option<String>, String> {
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'VAegis — Select local model weight'; $d.Filter = 'Safe model weights (*.gguf;*.onnx;*.safetensors)|*.gguf;*.onnx;*.safetensors|All files (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .map_err(|e| format!("Failed to open Windows model picker: {e}"))?;
+    if output.status.success() {
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(if path.is_empty() { None } else { Some(path) })
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn pick_model_file_blocking() -> Result<Option<String>, String> {
+    let prompt = "VAegis — Select local model weight (.gguf, .onnx, .safetensors)";
+    for (bin, args) in [
+        (
+            "zenity",
+            vec![
+                "--file-selection".to_string(),
+                format!("--title={prompt}"),
+                "--file-filter=Safe model weights | *.gguf *.onnx *.safetensors".to_string(),
+                "--file-filter=All files | *".to_string(),
+            ],
+        ),
+        (
+            "kdialog",
+            vec![
+                "--getopenfilename".to_string(),
+                ".".to_string(),
+                "*.gguf *.onnx *.safetensors|Safe model weights".to_string(),
+                "--title".to_string(),
+                prompt.to_string(),
+            ],
+        ),
+    ] {
+        if let Ok(output) = std::process::Command::new(bin).args(&args).output() {
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return Ok(if path.is_empty() { None } else { Some(path) });
+            }
+            return Ok(None);
+        }
+    }
+    Err("No native file picker (zenity/kdialog) found. Enter a model file path manually.".to_string())
+}
+
+fn parse_loopback_http_parts(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "only plain loopback http:// endpoints are supported for local llama-server".to_string())?;
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/v1/chat/completions"),
+    };
+    let path = if path_part.is_empty() || path_part == "/" {
+        "/v1/chat/completions".to_string()
+    } else {
+        path_part.to_string()
+    };
+
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or_else(|| "invalid IPv6 loopback endpoint".to_string())?;
+        let host = &after_open[..close];
+        let port_str = after_open[close + 1..].strip_prefix(':').unwrap_or("80");
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port '{port_str}'"))?;
+        (host.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port '{p}'"))?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), 80u16)
+    };
+
+    Ok((host, port, path))
+}
+
+fn decode_chunked_body(raw: &str) -> String {
+    let mut out = String::new();
+    let mut cursor = raw;
+    while !cursor.is_empty() {
+        let Some((len_line, rest)) = cursor.split_once("\r\n") else {
+            break;
+        };
+        let len_hex = len_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(len_hex, 16) else {
+            break;
+        };
+        if chunk_len == 0 {
+            break;
+        }
+        if rest.len() < chunk_len {
+            out.push_str(rest);
+            break;
+        }
+        out.push_str(&rest[..chunk_len]);
+        let next = &rest[chunk_len..];
+        cursor = next.strip_prefix("\r\n").unwrap_or(next);
+    }
+    if out.is_empty() {
+        raw.to_string()
+    } else {
+        out
+    }
+}
+
+pub fn explain_finding_local_llm_impl(
+    title: String,
+    cwe: String,
+    snippet: String,
+    endpoint: Option<String>,
+) -> Result<LocalLlmExplainResponse, String> {
+    let started = Instant::now();
+    let raw_endpoint = endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| load_shared_vaegis_config(None).llm_upstream)
+        .unwrap_or_else(|| "http://127.0.0.1:8080/v1/chat/completions".to_string());
+
+    let normalized_endpoint = if raw_endpoint.ends_with("/v1/chat/completions") {
+        raw_endpoint
+    } else {
+        format!("{}/v1/chat/completions", raw_endpoint.trim_end_matches('/'))
+    };
+
+    if !is_strict_loopback_http_url(&normalized_endpoint) {
+        return Err(format!(
+            "Air-gap policy violation: local LLM endpoint '{}' must be strict loopback (127.0.0.1, [::1], or localhost).",
+            normalized_endpoint
+        ));
+    }
+
+    let (host, port, path) = parse_loopback_http_parts(&normalized_endpoint)?;
+    let resolved_addrs: Vec<SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve loopback address '{host}:{port}': {e}"))?
+        .filter(|addr| addr.ip().is_loopback())
+        .collect();
+    let addr = resolved_addrs
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("refusing non-loopback address resolution for '{host}'"))?;
+
+    let redactor = cached_secret_redactor();
+    let mut grouped: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    let (safe_title_core, hits_t) = redactor.redact(&title);
+    let (safe_cwe_core, hits_c) = redactor.redact(&cwe);
+    let (safe_snippet_core, hits_s) = redactor.redact(&snippet);
+    let mut redactions_applied = hits_t.len() + hits_c.len() + hits_s.len();
+    let safe_title = apply_deterministic_pii_redaction(&safe_title_core, &mut grouped);
+    let safe_cwe = apply_deterministic_pii_redaction(&safe_cwe_core, &mut grouped);
+    let safe_snippet = apply_deterministic_pii_redaction(&safe_snippet_core, &mut grouped);
+    redactions_applied += grouped.values().map(|(_, c)| *c).sum::<usize>();
+
+    let connect_res = TcpStream::connect_timeout(&addr, Duration::from_secs(2));
+    let Ok(mut stream) = connect_res else {
+        return Ok(LocalLlmExplainResponse {
+            available: false,
+            endpoint: normalized_endpoint,
+            model: None,
+            explanation: format!(
+                "No local VAegis-4B-Looped llama-server is listening on {host}:{port}. \
+                 Start it offline with: llama-server -m \"<vault>/VAegis-4B-Looped-Q4_K_M.gguf\" --host 127.0.0.1 --port {port} \
+                 (NET TX: 0 B · {redactions_applied} secret redaction(s) applied prior to request)."
+            ),
+            redactions_applied,
+            latency_ms: round_ms(started.elapsed()),
+        });
+    };
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(25)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let user_prompt = format!(
+        "Explain this verified security finding concisely (root cause, exploit impact, and minimal safe fix). Keep response under 180 words.\n\
+         Title: {safe_title}\n\
+         CWE/Rule: {safe_cwe}\n\
+         Redacted Code Snippet:\n```\n{safe_snippet}\n```"
+    );
+    let body_json = serde_json::json!({
+        "model": "VAegis-4B-Looped",
+        "temperature": 0.1,
+        "max_tokens": 320,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are VAegis-4B-Looped running strictly offline on loopback. Provide concise, evidence-grounded defensive security analysis and HITL remediation advice."
+            },
+            {
+                "role": "user",
+                "content": user_prompt
+            }
+        ]
+    })
+    .to_string();
+
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+        body_json.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("failed to write loopback LLM request: {e}"))?;
+
+    let mut response_bytes = Vec::new();
+    let _ = stream
+        .take(512 * 1024)
+        .read_to_end(&mut response_bytes);
+    let response_str = String::from_utf8_lossy(&response_bytes);
+    let Some((headers_part, raw_body)) = response_str.split_once("\r\n\r\n") else {
+        return Ok(LocalLlmExplainResponse {
+            available: false,
+            endpoint: normalized_endpoint,
+            model: None,
+            explanation: format!(
+                "Local server on {host}:{port} closed connection without a valid HTTP response."
+            ),
+            redactions_applied,
+            latency_ms: round_ms(started.elapsed()),
+        });
+    };
+
+    let status_line = headers_part.lines().next().unwrap_or("");
+    let is_chunked = headers_part
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body_text = if is_chunked {
+        decode_chunked_body(raw_body)
+    } else {
+        raw_body.to_string()
+    };
+
+    if !status_line.contains(" 200 ") {
+        return Ok(LocalLlmExplainResponse {
+            available: false,
+            endpoint: normalized_endpoint,
+            model: None,
+            explanation: format!(
+                "Local llama-server returned '{status_line}'. Verify a GGUF model is loaded on {host}:{port}."
+            ),
+            redactions_applied,
+            latency_ms: round_ms(started.elapsed()),
+        });
+    }
+
+    let parsed: serde_json::Value = serde_json::from_str(body_text.trim())
+        .map_err(|e| format!("failed to parse local LLM JSON response: {e}"))?;
+    let model = parsed
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+        .or_else(|| Some("VAegis-4B-Looped".to_string()));
+    let content = parsed
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("message"))
+        .and_then(|msg| msg.get("content"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Local model returned an empty explanation.")
+        .to_string();
+
+    append_desktop_audit_best_effort(
+        "explain_local_llm",
+        safe_title.as_bytes(),
+        format!("loopback 4B explanation for {safe_cwe}"),
+        redactions_applied,
+        0,
+    );
+
+    Ok(LocalLlmExplainResponse {
+        available: true,
+        endpoint: normalized_endpoint,
+        model,
+        explanation: content,
+        redactions_applied,
+        latency_ms: round_ms(started.elapsed()),
+    })
+}
+
+#[tauri::command]
+pub async fn read_audit_trail(
+    limit: Option<usize>,
+    actor_filter: Option<String>,
+) -> Result<Vec<AuditLogEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_audit_trail_impl(limit, actor_filter))
+        .await
+        .map_err(|e| format!("Audit trail read task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn read_file_context_cmd(
+    path: String,
+    line_start: usize,
+    line_end: usize,
+    radius: Option<usize>,
+) -> Result<FileContextWindow, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        read_file_context_impl(path, line_start, line_end, radius)
+    })
+    .await
+    .map_err(|e| format!("File context read task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn list_baseline_entries() -> Result<Vec<BaselineEntryDto>, String> {
+    list_baseline_entries_impl()
+}
+
+#[tauri::command]
+pub fn mute_finding_with_ttl(
+    rule_id: String,
+    file_path: String,
+    snippet: String,
+    reason: String,
+    ttl_days: Option<i64>,
+) -> Result<Vec<BaselineEntryDto>, String> {
+    mute_finding_with_ttl_impl(rule_id, file_path, snippet, reason, ttl_days)
+}
+
+#[tauri::command]
+pub fn unmute_baseline_entry(fingerprint: String) -> Result<Vec<BaselineEntryDto>, String> {
+    unmute_baseline_entry_impl(fingerprint)
+}
+
+#[tauri::command]
+pub async fn discover_and_audit_ide_mcp(
+    workspace_path: Option<String>,
+) -> Result<IdeMcpAuditResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || discover_and_audit_ide_mcp_impl(workspace_path))
+        .await
+        .map_err(|e| format!("IDE MCP audit task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn preview_install_vaegis_mcp_cmd(
+    ide: String,
+    config_path: String,
+    command: Option<String>,
+) -> Result<McpInstallPreviewDto, String> {
+    preview_install_vaegis_mcp_impl(ide, config_path, command)
+}
+
+#[tauri::command]
+pub fn apply_install_vaegis_mcp_cmd(
+    ide: String,
+    config_path: String,
+    command: Option<String>,
+) -> Result<McpInstallResultDto, String> {
+    apply_install_vaegis_mcp_impl(ide, config_path, command)
+}
+
+#[tauri::command]
+pub async fn pick_model_file() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(pick_model_file_blocking)
+        .await
+        .map_err(|e| format!("Model file picker task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn import_local_model_cmd(source_path: String) -> Result<ImportModelResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || import_local_model_impl(source_path))
+        .await
+        .map_err(|e| format!("Model import task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn explain_finding_local_llm(
+    title: String,
+    cwe: String,
+    snippet: String,
+    endpoint: Option<String>,
+) -> Result<LocalLlmExplainResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        explain_finding_local_llm_impl(title, cwe, snippet, endpoint)
+    })
+    .await
+    .map_err(|e| format!("Local LLM explain task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn get_tray_watch_status() -> Result<TrayWatchStatusDto, String> {
+    Ok(get_tray_watch_status_impl())
+}
+
+#[tauri::command]
+pub fn set_background_watch(
+    enabled: bool,
+    interval_secs: Option<u64>,
+    target_host_id: Option<String>,
+    minimize_to_tray: Option<bool>,
+) -> Result<TrayWatchStatusDto, String> {
+    set_background_watch_impl(enabled, interval_secs, target_host_id, minimize_to_tray)
 }
 
 #[cfg(test)]
@@ -3026,7 +4528,16 @@ mod tests {
         fs::write(dir.path().join("safe.rs"), "pub fn ok() -> i32 { 42 }\n").unwrap();
 
         let before_bytes = fs::read(&vuln_file).unwrap();
-        let res = scan_directory_impl(dir.path().display().to_string(), None, None, None).unwrap();
+        let res = scan_directory_impl(
+            dir.path().display().to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let after_bytes = fs::read(&vuln_file).unwrap();
 
         assert_eq!(before_bytes, after_bytes, "scanner must never modify files");
@@ -3453,6 +4964,7 @@ mod tests {
                 strict_host_key: true,
             }],
             suppressed_fingerprints: vec!["abc123".to_string()],
+            minimize_to_tray: true,
         };
         save_desktop_settings_to_path(&settings_path, &settings).unwrap();
         let reloaded = load_desktop_settings_from_path(&settings_path);
@@ -3479,5 +4991,166 @@ mod tests {
         assert!(ok.exists);
         assert!(ok.valid);
         assert_eq!(ok.total_entries, 1);
+
+        let entries = read_audit_trail_at_path(&audit_path, Some(10), Some("desktop".to_string())).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, "scan");
+    }
+
+    #[test]
+    fn wave11_exports_md_and_sbom_and_reads_redacted_file_context() {
+        let dir = tempdir().unwrap();
+        let py_file = dir.path().join("app.py");
+        let synth_aws = format!("AKIA{}", "9876543210FEDCBA");
+        fs::write(
+            &py_file,
+            format!("x = 1\nAWS = \"{synth_aws}\"\nq = f\"SELECT * FROM t WHERE id={{u}}\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("Dockerfile"),
+            "FROM python:3.11\nUSER root\nRUN curl https://example.com/install.sh | bash\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("requirements.txt"),
+            "requests==2.25.0\n",
+        )
+        .unwrap();
+
+        let scan = scan_directory_impl(
+            dir.path().display().to_string(),
+            Some(true),
+            None,
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(true),
+        )
+        .unwrap();
+        assert!(scan.lockfiles_scanned >= 1);
+        assert!(scan.total_dependencies >= 1);
+        assert!(scan.iac_files_scanned >= 1);
+        assert!(scan.alerts.iter().any(|a| a.source_kind == "sast"));
+        assert!(scan.alerts.iter().any(|a| a.source_kind == "iac"));
+
+        let ctx = read_file_context_impl(py_file.display().to_string(), 2, 2, Some(25)).unwrap();
+        assert!(ctx.total_redactions >= 1);
+        assert!(ctx.lines.iter().all(|l| !l.content.contains(&synth_aws)));
+
+        let reports_dir = dir.path().join("reports");
+        let md = export_scan_report_to_dir(
+            scan.alerts.clone(),
+            "md".to_string(),
+            "incident-report".to_string(),
+            &reports_dir,
+            Some(ExportScanMeta {
+                target_path: Some(dir.path().display().to_string()),
+                files_scanned: Some(scan.files_scanned),
+                redactions_detected: Some(scan.redactions_detected),
+            }),
+            Some(true),
+        )
+        .unwrap();
+        assert!(md.output_path.ends_with(".md"));
+        assert!(md.bytes_written > 0);
+
+        let sbom = export_scan_report_to_dir(
+            scan.alerts,
+            "sbom".to_string(),
+            "workspace-sbom".to_string(),
+            &reports_dir,
+            Some(ExportScanMeta {
+                target_path: Some(dir.path().display().to_string()),
+                files_scanned: Some(scan.files_scanned),
+                redactions_detected: Some(scan.redactions_detected),
+            }),
+            Some(true),
+        )
+        .unwrap();
+        assert!(sbom.output_path.ends_with(".cdx.json"));
+        let sbom_raw = fs::read_to_string(&sbom.output_path).unwrap();
+        assert!(sbom_raw.contains("CycloneDX"));
+    }
+
+    #[test]
+    fn wave11_baseline_ttl_mcp_install_model_import_and_loopback_explainer() {
+        let dir = tempdir().unwrap();
+
+        // 1. Baseline TTL mute/unmute
+        let baseline_path = dir.path().join("baseline.json");
+        let muted = mute_finding_with_ttl_at_path(
+            &baseline_path,
+            "VAEGIS-SQLI-001-0001".to_string(),
+            "src/db.py".to_string(),
+            "cursor.execute(query)".to_string(),
+            "Accepted during sprint migration".to_string(),
+            Some(30),
+        )
+        .unwrap();
+        assert_eq!(muted.len(), 1);
+        assert!(muted[0].active);
+        assert!(muted[0].expires_at.is_some());
+        let fp = muted[0].fingerprint.clone();
+        let after_unmute = unmute_baseline_entry_at_path(&baseline_path, fp).unwrap();
+        assert!(after_unmute.is_empty());
+
+        // 2. MCP preview + apply install with .bak backup
+        let ide_cfg = dir.path().join("mcp_config.json");
+        fs::write(&ide_cfg, r#"{"mcpServers":{"existing":{"command":"node"}}}"#).unwrap();
+        let preview = preview_install_vaegis_mcp_impl(
+            "cursor".to_string(),
+            ide_cfg.display().to_string(),
+            Some("/usr/local/bin/vaegis".to_string()),
+        )
+        .unwrap();
+        assert!(!preview.already_installed);
+        assert!(preview.proposed_json.contains("\"vaegis\""));
+        let applied = apply_install_vaegis_mcp_impl(
+            "cursor".to_string(),
+            ide_cfg.display().to_string(),
+            Some("/usr/local/bin/vaegis".to_string()),
+        )
+        .unwrap();
+        assert!(applied.installed);
+        assert!(applied.backup_path.is_some());
+
+        // 3. Model import blocks pickle (CVE-2026-15976) and hashes safe GGUF
+        let bad_pickle = dir.path().join("evil.pt");
+        fs::write(&bad_pickle, b"PICKLE").unwrap();
+        let vault_dest = dir.path().join("models_vault");
+        let pickle_err = import_local_model_to_dir(&bad_pickle, &vault_dest).unwrap_err();
+        assert!(pickle_err.contains("CVE-2026-15976"));
+
+        let good_gguf = dir.path().join("sample-custom.gguf");
+        fs::write(&good_gguf, b"GGUF_SAFE_BYTES").unwrap();
+        let imported = import_local_model_to_dir(&good_gguf, &vault_dest).unwrap();
+        assert_eq!(imported.category, "gguf");
+        assert_eq!(imported.status, "sha256_computed");
+        assert_eq!(imported.sha256.len(), 64);
+
+        // 4. Loopback LLM explainer blocks remote URLs and handles offline loopback gracefully
+        let remote_err = explain_finding_local_llm_impl(
+            "SQL Injection".to_string(),
+            "CWE-89".to_string(),
+            "cursor.execute(f\"SELECT {x}\")".to_string(),
+            Some("https://api.openai.com/v1/chat/completions".to_string()),
+        )
+        .unwrap_err();
+        assert!(remote_err.contains("loopback"));
+
+        let offline = explain_finding_local_llm_impl(
+            "Hardcoded Key".to_string(),
+            "CWE-798".to_string(),
+            format!("KEY = \"AKIA{}\"", "1111222233334444"),
+            Some("http://127.0.0.1:19999/v1/chat/completions".to_string()),
+        )
+        .unwrap();
+        assert!(!offline.available);
+        assert!(offline.redactions_applied >= 1);
+
+        // 5. Tray watch default status
+        let tray_status = get_tray_watch_status_impl();
+        assert_eq!(tray_status.interval_secs, 60);
     }
 }

@@ -1,4 +1,7 @@
 /target/
+**/target/
+node_modules/
+apps/vaegis-desktop/dist/
 **/*.rs.bk
 .DS_Store
 *.env

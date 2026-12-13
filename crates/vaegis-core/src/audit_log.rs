@@ -24,14 +24,14 @@ pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Allowed actor modes recorded in the local audit trail.
-pub const VALID_ACTOR_MODES: &[&str] = &["cli", "desktop", "proxy", "watch", "mcp"];
+pub const VALID_ACTOR_MODES: &[&str] = &["cli", "tui", "desktop", "proxy", "watch", "mcp"];
 
 #[derive(Debug, Error)]
 pub enum AuditLogError {
     #[error("symlink rejected for audit trail path '{path}'")]
     SymlinkRejected { path: String },
 
-    #[error("invalid actor_mode '{mode}': expected one of cli, desktop, proxy, watch, mcp")]
+    #[error("invalid actor_mode '{mode}': expected one of cli, tui, desktop, proxy, watch, mcp")]
     InvalidActorMode { mode: String },
 
     #[error("audit trail '{path}' has corrupted tail at line {line}: {detail}")]
@@ -327,6 +327,42 @@ pub fn verify_audit_chain(path: &Path) -> Result<AuditChainVerification, AuditLo
         head_hash: expected_prev_hash,
         error_detail: None,
     })
+}
+
+/// Reads recent audit log entries (newest first) with optional `actor_mode` filter,
+/// rejecting symlinked ledger paths.
+pub fn read_audit_entries(
+    path: &Path,
+    limit: usize,
+    actor_filter: Option<&str>,
+) -> Result<Vec<AuditLogEntry>, AuditLogError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(AuditLogError::SymlinkRejected {
+            path: path.display().to_string(),
+        });
+    }
+    let raw = fs::read_to_string(path)?;
+    let norm_filter = actor_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let mut entries: Vec<AuditLogEntry> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<AuditLogEntry>(line).ok())
+        .filter(|entry| match &norm_filter {
+            Some(actor) => entry.actor_mode.eq_ignore_ascii_case(actor),
+            None => true,
+        })
+        .collect();
+    entries.reverse();
+    if limit > 0 && entries.len() > limit {
+        entries.truncate(limit);
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

@@ -164,6 +164,60 @@ impl VerificationStatus {
     }
 }
 
+/// Origin engine that produced a `VerifiedAlert`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertSourceKind {
+    #[default]
+    StaticSast,
+    DependencyCve,
+    IacConfig,
+    McpAgent,
+    LiveHarness,
+}
+
+impl AlertSourceKind {
+    pub fn badge(&self) -> &'static str {
+        match self {
+            AlertSourceKind::StaticSast => "SAST",
+            AlertSourceKind::DependencyCve => "DEPS",
+            AlertSourceKind::IacConfig => "IAC",
+            AlertSourceKind::McpAgent => "MCP",
+            AlertSourceKind::LiveHarness => "LIVE",
+        }
+    }
+}
+
+/// Compact redaction summary attached to findings/events for the Redaction Inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactionHitSummary {
+    pub pattern_name: String,
+    pub count: usize,
+    pub masked_preview: String,
+}
+
+/// Quarantine details recorded when Prompt Guard isolates a payload without dropping the alert.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuarantineDetail {
+    pub engine_mode: String,
+    pub risk_score: f32,
+    pub threshold: f32,
+    pub category: String,
+    pub matched_signals: Vec<String>,
+    pub quarantined_payload: String,
+    pub alert_preserved: bool,
+}
+
+/// Explicit blind spot encountered during a read-only scan or audit
+/// (e.g., unreadable file, malformed lockfile/MCP JSON, rejected symlink, or oversized file).
+/// Never silently dropped so operators always know what was not inspected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlindSpot {
+    pub path: String,
+    pub stage: String,
+    pub reason: String,
+}
+
 /// Security finding verified against real source evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedAlert {
@@ -179,6 +233,28 @@ pub struct VerifiedAlert {
     pub remediation: RemediationDiff,
     pub verification_status: VerificationStatus,
     pub false_positive: bool,
+    #[serde(default)]
+    pub source_kind: AlertSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redaction_hits: Vec<RedactionHitSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_containment_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_source: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_cisa_kev: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kev_ransomware: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crown_jewel: bool,
 }
 
 /// Aggregate result of a deterministic read-only workspace scan.
@@ -196,6 +272,8 @@ pub struct ScanSummary {
     pub tier: Tier,
     pub air_gapped: bool,
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blind_spots: Vec<BlindSpot>,
 }
 
 impl ScanSummary {

@@ -7,6 +7,7 @@ const TOPBAR_TITLE_KEYS: Record<NavTab, DictKey> = {
   appliance: "topbar.appliance",
   scanner: "topbar.scanner",
   guard: "topbar.guard",
+  mcp: "topbar.mcp",
   harness: "topbar.harness",
   knowledge: "topbar.knowledge",
   system: "topbar.system",

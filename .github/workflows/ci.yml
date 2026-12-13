@@ -164,6 +164,13 @@ jobs:
           cargo-deny check advisories
           cargo-deny check licenses bans sources
 
+      - name: Run VAegis dogfooding self-scan & doctor gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked --bin vaegis -- scan . --deps --iac --mcp --fail-on high --format table
+          cargo run --locked --bin vaegis -- doctor --json
+
   desktop-checks:
     name: Community Desktop Frontend & Tauri Checks
     runs-on: ubuntu-24.04

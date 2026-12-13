@@ -2,20 +2,31 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AibomAndLicensesResponse,
   ArenaBenchmarksResponse,
+  AuditLogEntryDto,
   AuditLogStatusResponse,
+  BaselineEntryDto,
   ExportReportFormat,
   ExportReportResponse,
   ExportScanMeta,
+  FileContextWindowDto,
+  FleetHostEntry,
+  FleetReport,
   GuardCheckResponse,
   HarnessExportFormat,
   HarnessReport,
   HarnessTemplatesResponse,
+  IdeMcpAuditResponse,
+  ImportModelResponse,
+  LocalLlmExplainResponse,
+  McpInstallPreviewDto,
+  McpInstallResultDto,
   RagSearchResponse,
   RagStatusResponse,
   SavedHostProfile,
   ScanDirectoryResponse,
   SshConnectivityResult,
   SystemTelemetryResponse,
+  TrayWatchStatusDto,
   VaultVerificationResponse,
   VerifiedAlertDto,
 } from "./types";
@@ -60,6 +71,9 @@ export interface ScanDirectoryOptions {
   skipTests?: boolean;
   excludeGlobs?: string[];
   respectGitignore?: boolean;
+  includeDeps?: boolean;
+  includeIac?: boolean;
+  includeMcp?: boolean;
 }
 
 export async function scanDirectory(
@@ -71,6 +85,9 @@ export async function scanDirectory(
     skipTests: options?.skipTests,
     excludeGlobs: options?.excludeGlobs,
     respectGitignore: options?.respectGitignore,
+    includeDeps: options?.includeDeps,
+    includeIac: options?.includeIac,
+    includeMcp: options?.includeMcp,
   });
 }
 
@@ -233,6 +250,38 @@ export async function deleteHostProfile(
   return invokeTauri<SavedHostProfile[]>("delete_host_profile", { id });
 }
 
+export async function getFleetHosts(): Promise<FleetHostEntry[]> {
+  return invokeTauri<FleetHostEntry[]>("get_fleet_hosts", {});
+}
+
+export async function saveFleetHost(
+  host: FleetHostEntry
+): Promise<FleetHostEntry[]> {
+  return invokeTauri<FleetHostEntry[]>("save_fleet_host", { host });
+}
+
+export async function deleteFleetHost(
+  selector: string
+): Promise<FleetHostEntry[]> {
+  return invokeTauri<FleetHostEntry[]>("delete_fleet_host", { selector });
+}
+
+export async function importSshConfigHosts(): Promise<FleetHostEntry[]> {
+  return invokeTauri<FleetHostEntry[]>("import_ssh_config_hosts", {});
+}
+
+export async function runFleetHarnessCmd(args?: {
+  group?: string | null;
+  concurrency?: number;
+  timeoutSecs?: number;
+}): Promise<FleetReport> {
+  return invokeTauri<FleetReport>("run_fleet_harness_cmd", {
+    group: args?.group ?? undefined,
+    concurrency: args?.concurrency,
+    timeoutSecs: args?.timeoutSecs,
+  });
+}
+
 export async function getSuppressions(): Promise<string[]> {
   return invokeTauri<string[]>("get_suppressions", {});
 }
@@ -241,4 +290,144 @@ export async function toggleSuppression(
   fingerprint: string
 ): Promise<string[]> {
   return invokeTauri<string[]>("toggle_suppression", { fingerprint });
+}
+
+export async function readAuditTrail(
+  limit?: number,
+  actorFilter?: string | null
+): Promise<AuditLogEntryDto[]> {
+  return invokeTauri<AuditLogEntryDto[]>("read_audit_trail", {
+    limit,
+    actorFilter: actorFilter ?? undefined,
+  });
+}
+
+export async function readFileContext(
+  path: string,
+  lineStart: number,
+  lineEnd: number,
+  radius = 25
+): Promise<FileContextWindowDto> {
+  return invokeTauri<FileContextWindowDto>("read_file_context_cmd", {
+    path,
+    lineStart,
+    lineEnd,
+    radius,
+  });
+}
+
+export async function listBaselineEntries(): Promise<BaselineEntryDto[]> {
+  return invokeTauri<BaselineEntryDto[]>("list_baseline_entries", {});
+}
+
+export interface MuteFindingWithTtlArgs {
+  ruleId: string;
+  filePath: string;
+  snippet: string;
+  reason: string;
+  ttlDays: number | null;
+}
+
+export async function muteFindingWithTtl(
+  args: MuteFindingWithTtlArgs
+): Promise<BaselineEntryDto[]> {
+  return invokeTauri<BaselineEntryDto[]>("mute_finding_with_ttl", {
+    ruleId: args.ruleId,
+    filePath: args.filePath,
+    snippet: args.snippet,
+    reason: args.reason,
+    ttlDays: args.ttlDays ?? undefined,
+  });
+}
+
+export async function unmuteBaselineEntry(
+  fingerprint: string
+): Promise<BaselineEntryDto[]> {
+  return invokeTauri<BaselineEntryDto[]>("unmute_baseline_entry", {
+    fingerprint,
+  });
+}
+
+export async function discoverAndAuditIdeMcp(
+  workspacePath?: string | null
+): Promise<IdeMcpAuditResponse> {
+  return invokeTauri<IdeMcpAuditResponse>("discover_and_audit_ide_mcp", {
+    workspacePath: workspacePath ?? undefined,
+  });
+}
+
+export async function previewInstallVaegisMcp(
+  ide: string,
+  configPath: string,
+  command?: string | null
+): Promise<McpInstallPreviewDto> {
+  return invokeTauri<McpInstallPreviewDto>("preview_install_vaegis_mcp_cmd", {
+    ide,
+    configPath,
+    command: command ?? undefined,
+  });
+}
+
+export async function applyInstallVaegisMcp(
+  ide: string,
+  configPath: string,
+  command?: string | null
+): Promise<McpInstallResultDto> {
+  return invokeTauri<McpInstallResultDto>("apply_install_vaegis_mcp_cmd", {
+    ide,
+    configPath,
+    command: command ?? undefined,
+  });
+}
+
+export async function pickModelFile(): Promise<string | null> {
+  return invokeTauri<string | null>("pick_model_file", {});
+}
+
+export async function importLocalModel(
+  sourcePath: string
+): Promise<ImportModelResponse> {
+  return invokeTauri<ImportModelResponse>("import_local_model_cmd", {
+    sourcePath,
+  });
+}
+
+export interface ExplainFindingLocalLlmArgs {
+  title: string;
+  cwe: string;
+  snippet: string;
+  endpoint?: string | null;
+}
+
+export async function explainFindingLocalLlm(
+  args: ExplainFindingLocalLlmArgs
+): Promise<LocalLlmExplainResponse> {
+  return invokeTauri<LocalLlmExplainResponse>("explain_finding_local_llm", {
+    title: args.title,
+    cwe: args.cwe,
+    snippet: args.snippet,
+    endpoint: args.endpoint ?? undefined,
+  });
+}
+
+export async function getTrayWatchStatus(): Promise<TrayWatchStatusDto> {
+  return invokeTauri<TrayWatchStatusDto>("get_tray_watch_status", {});
+}
+
+export interface SetBackgroundWatchArgs {
+  enabled: boolean;
+  intervalSecs?: number;
+  targetHostId?: string | null;
+  minimizeToTray?: boolean;
+}
+
+export async function setBackgroundWatch(
+  args: SetBackgroundWatchArgs
+): Promise<TrayWatchStatusDto> {
+  return invokeTauri<TrayWatchStatusDto>("set_background_watch", {
+    enabled: args.enabled,
+    intervalSecs: args.intervalSecs,
+    targetHostId: args.targetHostId ?? undefined,
+    minimizeToTray: args.minimizeToTray,
+  });
 }

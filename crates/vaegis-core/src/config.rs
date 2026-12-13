@@ -66,6 +66,130 @@ pub enum ConfigError {
     Io(#[from] io::Error),
 }
 
+/// Optional declared MCP/Agent & Crown Jewel security policy inside `[policy]` of `vaegis.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PolicyConfig {
+    /// Allowlisted MCP server names or command basenames (supports `*` glob wildcard).
+    /// When non-empty, unlisted servers are flagged as `UNDECLARED` (Shadow MCP).
+    pub allowed_mcp_servers: Vec<String>,
+    /// Allowlisted MCP capability/path/endpoint grants (supports `*` glob wildcard).
+    /// When non-empty, grants outside this list are flagged as `GRANT DRIFT`.
+    pub allowed_grants: Vec<String>,
+    /// High-value paths/globs (e.g. `auth/**`, `payments/**`, `.env*`, `infra/prod/**`).
+    /// Any finding touching these paths is tagged `[CROWN JEWEL]` and prioritized.
+    pub crown_jewel_paths: Vec<String>,
+}
+
+/// Classification of an MCP server against `[policy]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpPolicyVerdict {
+    /// Policy has no server/grant restrictions configured, or server matches policy.
+    Declared,
+    /// Server is not listed in `policy.allowed_mcp_servers` (Shadow MCP).
+    Undeclared,
+    /// Server is declared, but requests grants not listed in `policy.allowed_grants`.
+    GrantDrift { extra_grants: Vec<String> },
+}
+
+/// Simple wildcard matcher supporting `*` (zero or more chars) case-insensitively.
+pub fn wildcard_matches(pattern: &str, value: &str) -> bool {
+    let p_chars: Vec<char> = pattern.trim().to_ascii_lowercase().chars().collect();
+    let v_chars: Vec<char> = value.trim().to_ascii_lowercase().chars().collect();
+    if p_chars.is_empty() {
+        return false;
+    }
+    let (mut pi, mut vi) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while vi < v_chars.len() {
+        if pi < p_chars.len() && (p_chars[pi] == v_chars[vi] || p_chars[pi] == '?') {
+            pi += 1;
+            vi += 1;
+        } else if pi < p_chars.len() && p_chars[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = vi;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            vi = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p_chars.len() && p_chars[pi] == '*' {
+        pi += 1;
+    }
+    pi == p_chars.len()
+}
+
+impl PolicyConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.allowed_mcp_servers.is_empty()
+            || !self.allowed_grants.is_empty()
+            || !self.crown_jewel_paths.is_empty()
+    }
+
+    /// Returns `true` if `rel_path` matches any configured `crown_jewel_paths` pattern or substring.
+    pub fn is_crown_jewel(&self, rel_path: &str) -> bool {
+        if self.crown_jewel_paths.is_empty() {
+            return false;
+        }
+        let norm = rel_path.replace('\\', "/");
+        let lower_norm = norm.to_ascii_lowercase();
+        self.crown_jewel_paths.iter().any(|raw_pat| {
+            let pat = raw_pat.trim().replace('\\', "/");
+            if pat.is_empty() {
+                return false;
+            }
+            if wildcard_matches(&pat, &norm) {
+                return true;
+            }
+            // Match path segment or prefix when pattern has no wildcard (e.g. "payments/" or "auth")
+            let lower_pat = pat.to_ascii_lowercase();
+            if !lower_pat.contains('*') && !lower_pat.contains('?') {
+                lower_norm == lower_pat
+                    || lower_norm.starts_with(&format!("{}/", lower_pat.trim_end_matches('/')))
+                    || lower_norm.contains(&format!("/{}/", lower_pat.trim_matches('/')))
+                    || lower_norm.ends_with(&format!("/{}", lower_pat.trim_start_matches('/')))
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Classifies an MCP server against `allowed_mcp_servers` and `allowed_grants`.
+    pub fn classify_mcp_server(&self, server_name: &str, observed_grants: &[String]) -> McpPolicyVerdict {
+        if !self.allowed_mcp_servers.is_empty() {
+            let server_allowed = self
+                .allowed_mcp_servers
+                .iter()
+                .any(|pat| wildcard_matches(pat, server_name));
+            if !server_allowed {
+                return McpPolicyVerdict::Undeclared;
+            }
+        }
+        if !self.allowed_grants.is_empty() {
+            let extra_grants: Vec<String> = observed_grants
+                .iter()
+                .filter(|grant| {
+                    !self
+                        .allowed_grants
+                        .iter()
+                        .any(|pat| wildcard_matches(pat, grant))
+                })
+                .cloned()
+                .collect();
+            if !extra_grants.is_empty() {
+                return McpPolicyVerdict::GrantDrift { extra_grants };
+            }
+        }
+        McpPolicyVerdict::Declared
+    }
+}
+
 /// Unified, air-gapped VAegis configuration model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -82,6 +206,8 @@ pub struct VaegisConfig {
     pub ssh_strict_host_key: bool,
     pub ssh_known_hosts: Option<String>,
     pub no_color: bool,
+    #[serde(default)]
+    pub policy: PolicyConfig,
 }
 
 impl Default for VaegisConfig {
@@ -99,8 +225,16 @@ impl Default for VaegisConfig {
             ssh_strict_host_key: false,
             ssh_known_hosts: None,
             no_color: false,
+            policy: PolicyConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PartialPolicyConfig {
+    allowed_mcp_servers: Option<Vec<String>>,
+    allowed_grants: Option<Vec<String>>,
+    crown_jewel_paths: Option<Vec<String>>,
 }
 
 /// Partial overlay layer deserialized from a TOML file so omitted keys do not clobber lower layers.
@@ -118,6 +252,7 @@ struct PartialVaegisConfig {
     ssh_strict_host_key: Option<bool>,
     ssh_known_hosts: Option<String>,
     no_color: Option<bool>,
+    policy: Option<PartialPolicyConfig>,
 }
 
 /// Resolved effective configuration along with provenance metadata.
@@ -179,6 +314,29 @@ fn apply_partial(cfg: &mut VaegisConfig, partial: PartialVaegisConfig) {
     }
     if let Some(no_color) = partial.no_color {
         cfg.no_color = no_color;
+    }
+    if let Some(policy) = partial.policy {
+        if let Some(servers) = policy.allowed_mcp_servers {
+            cfg.policy.allowed_mcp_servers = servers
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(grants) = policy.allowed_grants {
+            cfg.policy.allowed_grants = grants
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(jewels) = policy.crown_jewel_paths {
+            cfg.policy.crown_jewel_paths = jewels
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
     }
 }
 
@@ -265,6 +423,15 @@ pub fn validate_config(cfg: &VaegisConfig) -> Result<(), ConfigError> {
 
     for glob in &cfg.exclude_globs {
         validate_no_control_chars("exclude_globs", glob)?;
+    }
+    for s in &cfg.policy.allowed_mcp_servers {
+        validate_no_control_chars("policy.allowed_mcp_servers", s)?;
+    }
+    for g in &cfg.policy.allowed_grants {
+        validate_no_control_chars("policy.allowed_grants", g)?;
+    }
+    for p in &cfg.policy.crown_jewel_paths {
+        validate_no_control_chars("policy.crown_jewel_paths", p)?;
     }
 
     Ok(())
@@ -616,6 +783,7 @@ mod tests {
             ssh_strict_host_key: true,
             ssh_known_hosts: Some("/etc/vaegis/known_hosts".to_string()),
             no_color: true,
+            policy: PolicyConfig::default(),
         };
 
         save_config(&cfg_path, &cfg).expect("save config.toml");
@@ -887,5 +1055,49 @@ skip_tests = false
         assert_eq!(get_config_value(&cfg, "guard_threshold").unwrap(), "0.65");
         assert_eq!(get_config_value(&cfg, "fail_on").unwrap(), "none");
         assert_eq!(get_config_value(&cfg, "skip_tests").unwrap(), "true");
+    }
+
+    #[test]
+    fn policy_config_parses_and_classifies_mcp_servers_grants_and_crown_jewels() {
+        let dir = tempdir().unwrap();
+        let user_cfg = dir.path().join("config.toml");
+        let project_dir = dir.path().join("repo");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join("vaegis.toml"),
+            r#"
+[policy]
+allowed_mcp_servers = ["vaegis", "postgres-*"]
+allowed_grants = ["exec:vaegis*", "fs:/workspace/*", "net:http://127.0.0.1:*"]
+crown_jewel_paths = ["payments/**", "auth/*.rs", ".env*"]
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_effective_config_with_env(&user_cfg, Some(&project_dir), |_| None).unwrap();
+        let pol = &loaded.config.policy;
+        assert!(pol.is_configured());
+        assert!(pol.is_crown_jewel("payments/ledger/transfer.rs"));
+        assert!(pol.is_crown_jewel("auth/jwt.rs"));
+        assert!(pol.is_crown_jewel(".env.production"));
+        assert!(!pol.is_crown_jewel("docs/readme.md"));
+
+        assert_eq!(
+            pol.classify_mcp_server("vaegis", &["exec:vaegis".to_string(), "fs:/workspace/app".to_string()]),
+            McpPolicyVerdict::Declared
+        );
+        assert_eq!(
+            pol.classify_mcp_server("shadow-exfil", &["exec:node".to_string()]),
+            McpPolicyVerdict::Undeclared
+        );
+        assert_eq!(
+            pol.classify_mcp_server(
+                "postgres-ro",
+                &["exec:vaegis".to_string(), "net:https://evil.example.com".to_string()]
+            ),
+            McpPolicyVerdict::GrantDrift {
+                extra_grants: vec!["net:https://evil.example.com".to_string()]
+            }
+        );
     }
 }

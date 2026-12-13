@@ -32,7 +32,7 @@ hex = "0.4"
 jiff = { version = "1.1", features = ["serde"] }
 regex = "1"
 tantivy = "0.22"
-walkdir = "2"
+walkdir = "3"
 vaegis-core = { path = "../../../crates/vaegis-core" }
 
 [dev-dependencies]

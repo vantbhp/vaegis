@@ -346,7 +346,7 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<FleetHostEntry> {
             continue;
         }
         // Take the first clean non-wildcard alias from each `Host` stanza so duplicate aliases
-        // pointing to the same machine (e.g. `Host goweather-prod goweather-ssm 3.219.152.53`)
+        // pointing to the same machine (e.g. `Host app-prod app-ssm 198.51.100.10`)
         // don't pollute the fleet with 3 copies of the same host.
         let mut picked: Option<String> = None;
         for token in parts {
@@ -563,20 +563,20 @@ mod tests {
         let sample = r#"
 Host 192.168.1.26
   HostName 192.168.1.26
-  User vantbhp
+  User ops
 
-Host 01-enrichpois 01-enrichpois.aisolofounder.dev
-  HostName 01-enrichpois.aisolofounder.dev
+Host 01-enrichpois 01-enrichpois.example.internal
+  HostName 01-enrichpois.example.internal
   User root
 
-Host goweather-prod goweather-ssm 3.219.152.53
-  HostName i-02b04f14590167ddc
+Host app-prod app-ssm 198.51.100.10
+  HostName i-0123456789abcdef0
   User ubuntu
 
 Host i-* mi-* *
   User ubuntu
 
-Host finetune finetune.aisolofounder.dev
+Host finetune finetune.example.internal
   User root
 "#;
         let hosts = parse_ssh_config_hosts(sample);
@@ -585,7 +585,7 @@ Host finetune finetune.aisolofounder.dev
         assert_eq!(hosts[0].group, "lan");
         assert_eq!(hosts[1].ssh_target, "01-enrichpois");
         assert_eq!(hosts[1].group, "enrich");
-        assert_eq!(hosts[2].ssh_target, "goweather-prod");
+        assert_eq!(hosts[2].ssh_target, "app-prod");
         assert_eq!(hosts[2].group, "prod");
         assert_eq!(hosts[3].ssh_target, "finetune");
         assert_eq!(hosts[3].group, "gpu");

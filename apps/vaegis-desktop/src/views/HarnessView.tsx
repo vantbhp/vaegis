@@ -1205,7 +1205,7 @@ export function HarnessView({ inspectLocalTrigger = 0 }: HarnessViewProps) {
                 className="input-field mono-tech"
                 value={fleetNewTarget}
                 onChange={(e) => setFleetNewTarget(e.target.value)}
-                placeholder="SSH target or alias (e.g. goweather-prod)"
+                placeholder="SSH target or alias (e.g. prod-vps)"
                 aria-label="Fleet SSH target"
               />
               <div className="row-wrap">

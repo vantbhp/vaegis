@@ -1994,7 +1994,7 @@ fn parse_dns_log_line(line: &str) -> Option<(Option<f64>, String)> {
     }
 
     // Ignore HTTP access logs and systemd/container lifecycle journal entries so webmail
-    // referers (`https://webmail.starryboo.mobi/`) and podman `.scope` units are never
+    // referers (`https://webmail.example.com/`) and podman `.scope` units are never
     // misclassified as DNS queries.
     if trimmed.contains("HTTP/1.")
         || trimmed.contains("HTTP/2")
@@ -4033,7 +4033,7 @@ fn finalize_net_inspect_sockets(
 /// Single fixed read-only SSH probe batching all 6 host collectors into ONE SSH handshake
 /// (~5–6x faster than 6 sequential SSH handshakes, zero user-controlled interpolation).
 const ONE_SHOT_SSH_PROBE_CMD: &str = concat!(
-    "echo '===VAEGIS_PROC==='; ",
+    "echo '===VAEGIS_PS==='; ",
     "(ps -eo pid,ppid,user,%cpu,%mem,rss,comm,args --no-headers --sort=-%cpu 2>/dev/null | head -n 200 || ps -eo pid,ppid,user,%cpu,%mem,rss,comm,args --no-headers 2>/dev/null | head -n 200 || ps -eo pid,ppid,user,comm,args --no-headers | head -n 200); ",
     "echo '===VAEGIS_SOCK==='; ",
     "(ss -tunap 2>/dev/null | head -n 200 || netstat -tunap 2>/dev/null | head -n 200); ",
@@ -4081,7 +4081,7 @@ fn split_one_shot_ssh_output(stdout: &str) -> OneShotSections {
     let mut cur = "";
     for line in stdout.lines() {
         match line.trim() {
-            "===VAEGIS_PROC===" => cur = "PROC",
+            "===VAEGIS_PS===" => cur = "PROC",
             "===VAEGIS_SOCK===" => cur = "SOCK",
             "===VAEGIS_TEL===" => cur = "TEL",
             "===VAEGIS_OS===" => cur = "OS",
@@ -5988,11 +5988,11 @@ mod tests {
 
     #[test]
     fn production_anti_fp_ignores_http_webmail_logs_podman_scopes_inbound_80_and_postgres_5432() {
-        // 1. Nginx HTTP access logs mentioning webmail.starryboo.mobi + systemd podman .scope units
+        // 1. Nginx HTTP access logs mentioning webmail.example.com + systemd podman .scope units
         let mut prod_journal = String::new();
         for sec in 10..28 {
             prod_journal.push_str(&format!(
-                "Dec 13 20:49:{sec:02} ip-172-31-16-118 podman[1234]: 10.89.2.13 - user@example.org [13/Dec/2026:20:49:{sec:02} +0000] \"POST /jmap/ HTTP/1.1\" 200 506 \"https://webmail.starryboo.mobi/\" \"Mozilla/5.0\"\n"
+                "Dec 13 20:49:{sec:02} ip-172-31-16-118 podman[1234]: 10.89.2.13 - user@example.org [13/Dec/2026:20:49:{sec:02} +0000] \"POST /jmap/ HTTP/1.1\" 200 506 \"https://webmail.example.com/\" \"Mozilla/5.0\"\n"
             ));
         }
         prod_journal.push_str(

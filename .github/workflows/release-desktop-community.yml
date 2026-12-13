@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Verify pinned workflow SHAs, least-privilege permissions & zero commercial manifests
         shell: bash
@@ -95,12 +95,12 @@ jobs:
           PYEOF
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "pnpm"
@@ -117,10 +117,10 @@ jobs:
           pnpm run build
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
 
       - name: Cache Cargo registry and supply-chain tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/bin/
@@ -157,23 +157,27 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-15
             bundle_args: "--bundles app,dmg"
+            tauri_extra_args: ""
             platform: macos
           - target: x86_64-apple-darwin
             os: macos-15
             bundle_args: "--bundles app,dmg"
+            tauri_extra_args: "--no-default-features --features custom-protocol,community"
             platform: macos
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             bundle_args: "--bundles deb,appimage"
+            tauri_extra_args: ""
             platform: linux
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             bundle_args: "--bundles nsis"
+            tauri_extra_args: ""
             platform: windows
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Determine release version tag
         id: version
@@ -207,19 +211,19 @@ jobs:
             libssl-dev
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "pnpm"
           cache-dependency-path: apps/vaegis-desktop/pnpm-lock.yaml
 
       - name: Install Rust toolchain and target
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           targets: ${{ matrix.target }}
 
@@ -230,7 +234,7 @@ jobs:
         run: rustup target add "${TARGET_TRIPLE}"
 
       - name: Cache Cargo artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -260,12 +264,13 @@ jobs:
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
           BUNDLE_ARGS: ${{ matrix.bundle_args }}
+          TAURI_EXTRA_ARGS: ${{ matrix.tauri_extra_args }}
         run: |
           set -euo pipefail
           # Lockfile-pinned @tauri-apps/cli via pnpm exec (zero runtime npx network download)
-          pnpm exec tauri build --target "${TARGET_TRIPLE}" ${BUNDLE_ARGS}
+          pnpm exec tauri build --target "${TARGET_TRIPLE}" ${BUNDLE_ARGS} ${TAURI_EXTRA_ARGS}
 
-      - name: Verify zero commercial symbols in built binary (strings gate)
+      - name: Verify zero commercial symbols in built binary (cross-platform byte gate)
         working-directory: apps/vaegis-desktop/src-tauri
         shell: bash
         env:
@@ -278,13 +283,21 @@ jobs:
             BIN="${BIN}.exe"
           fi
           test -f "${BIN}"
-          PAT="vaegis""_pro|vaegis""pack|DEFAULT_""PRO_KID|f8b34291c6ed9d5a0c9b4e266337c220"
-          MATCHES="$(strings "${BIN}" | grep -E "${PAT}" | wc -l | tr -d ' ')"
-          if [[ "${MATCHES}" != "0" ]]; then
-            echo "ERROR: Commercial symbol leak detected (${MATCHES} matches) in ${BIN}" >&2
-            exit 1
-          fi
-          echo "[OK] Zero commercial symbols in ${BIN} (0 matches)."
+          python3 - "${BIN}" <<'PYEOF'
+          import pathlib, re, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          patterns = [
+              b"vaegis" + b"_pro",
+              b"vaegis" + b"pack",
+              b"DEFAULT_" + b"PRO_KID",
+              b"f8b34291c6ed9d5a0c9b4e266337c220",
+          ]
+          hits = [p.decode("ascii") for p in patterns if re.search(re.escape(p), data)]
+          if hits:
+              print(f"ERROR: Commercial symbol leak detected ({hits}) in {sys.argv[1]}", file=sys.stderr)
+              sys.exit(1)
+          print(f"[OK] Zero commercial symbols in {sys.argv[1]} (0 matches).")
+          PYEOF
 
       - name: Stage desktop release artifacts
         working-directory: apps/vaegis-desktop
@@ -319,7 +332,7 @@ jobs:
           ls -la release-stage/
 
       - name: Upload target desktop artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vaegis-desktop-${{ matrix.target }}
           path: apps/vaegis-desktop/release-stage/*
@@ -336,7 +349,7 @@ jobs:
       attestations: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Determine release version tag
         id: version
@@ -358,22 +371,22 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "pnpm"
           cache-dependency-path: apps/vaegis-desktop/pnpm-lock.yaml
 
       - name: Install Rust toolchain for CycloneDX SBOM
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
 
       - name: Cache cargo-cyclonedx binary
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/bin/
@@ -387,7 +400,7 @@ jobs:
           cosign-release: "v3.1.6"
 
       - name: Download all desktop target artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
           merge-multiple: true
@@ -508,7 +521,7 @@ jobs:
             release-assets/SHA256SUMS-desktop
 
       - name: Upload unified desktop release bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vaegis-desktop-release-${{ steps.version.outputs.tag }}
           path: release-assets/*

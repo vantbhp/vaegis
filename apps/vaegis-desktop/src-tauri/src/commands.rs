@@ -375,7 +375,9 @@ impl TantivyFulltextLookup {
         let searcher = self.reader.searcher();
         let term = Term::from_field_text(self.id_field, doc_id);
         let query = TermQuery::new(term, IndexRecordOption::Basic);
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(1)).ok()?;
+        let top_docs = searcher
+            .search(&query, &TopDocs::with_limit(1).order_by_score())
+            .ok()?;
         let (_, addr) = top_docs.into_iter().next()?;
         let retrieved: TantivyDocument = searcher.doc(addr).ok()?;
         retrieved

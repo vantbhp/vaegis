@@ -446,7 +446,7 @@ export function ScannerView({
       ? scanResult.targetPath
       : targetPath.trim());
     if (!p) return null;
-    const escaped = p.replace(/"/g, '\\"');
+    const escaped = p.replace(/([\\"$`])/g, "\\$1");
     return `vaegis scan "${escaped}" --fail-on high`;
   }, [scanResult, targetPath]);
 

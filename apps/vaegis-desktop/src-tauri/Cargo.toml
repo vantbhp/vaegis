@@ -31,8 +31,8 @@ sha2 = "0.11.3"
 hex = "0.4"
 jiff = { version = "1.1", features = ["serde"] }
 regex = "1"
-tantivy = "0.22"
-walkdir = "2"
+tantivy = "0.27"
+walkdir = "3.1"
 vaegis-core = { path = "../../../crates/vaegis-core" }
 
 [dev-dependencies]

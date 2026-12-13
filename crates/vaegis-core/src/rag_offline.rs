@@ -599,7 +599,8 @@ impl OfflineRagIndex {
         let mut retrieved_docs: HashMap<String, RagDocument> = HashMap::new();
         if !sanitized_query.trim().is_empty() {
             if let Ok(parsed) = query_parser.parse_query(&sanitized_query) {
-                let top_docs = searcher.search(&parsed, &TopDocs::with_limit(limit * 4))?;
+                let top_docs =
+                    searcher.search(&parsed, &TopDocs::with_limit(limit * 4).order_by_score())?;
                 for (rank_idx, (score, doc_addr)) in top_docs.into_iter().enumerate() {
                     let retrieved: TantivyDocument = searcher.doc(doc_addr)?;
                     if let Some(id_val) = retrieved

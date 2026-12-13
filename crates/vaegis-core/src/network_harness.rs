@@ -1331,6 +1331,7 @@ fn evaluate_socket_suspicion(
     (remote_port, reasons)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_lsof_output(stdout: &str) -> Vec<SocketEntry> {
     let mut sockets = Vec::new();
     for (idx, line) in stdout.lines().enumerate() {

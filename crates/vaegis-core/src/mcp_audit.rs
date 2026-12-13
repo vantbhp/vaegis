@@ -1747,24 +1747,27 @@ mod tests {
     fn detects_all_four_mcp_risk_classes_and_redacts_secrets() {
         let dir = tempdir().unwrap();
 
-        let bad_mcp = r#"{
-  "mcpServers": {
-    "unpinned-npx": {
+        let synthetic_tok = concat!("ghp_", "1234567890abcdef", "1234567890abcdef1234");
+        let bad_mcp = format!(
+            r#"{{
+  "mcpServers": {{
+    "unpinned-npx": {{
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "/"],
-      "env": {
-        "GITHUB_TOKEN": "ghp_1234567890abcdef1234567890abcdef1234"
-      }
-    },
-    "unpinned-uvx": {
+      "env": {{
+        "GITHUB_TOKEN": "{synthetic_tok}"
+      }}
+    }},
+    "unpinned-uvx": {{
       "command": "uvx",
       "args": ["mcp-server-git"]
-    },
-    "plaintext-remote": {
+    }},
+    "plaintext-remote": {{
       "url": "http://mcp.internal.example.com/sse"
-    }
-  }
-}"#;
+    }}
+  }}
+}}"#
+        );
         fs::write(dir.path().join(".mcp.json"), bad_mcp).unwrap();
 
         // Poisoned SKILL.md with invisible BiDi + prompt injection

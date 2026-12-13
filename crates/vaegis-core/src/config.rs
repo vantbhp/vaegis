@@ -603,19 +603,20 @@ mod tests {
         let dir = tempdir().unwrap();
         let cfg_path = dir.path().join("nested").join("config.toml");
 
-        let mut cfg = VaegisConfig::default();
-        cfg.locale = "vi".to_string();
-        cfg.models_dir = Some("/opt/vaegis/models".to_string());
-        cfg.guard_model = Some("/opt/vaegis/models/guard/guard.onnx".to_string());
-        cfg.guard_threshold = 0.85;
-        cfg.llm_upstream = Some("http://127.0.0.1:8080".to_string());
-        cfg.skip_tests = false;
-        cfg.respect_gitignore = false;
-        cfg.exclude_globs = vec!["**/vendor/**".to_string(), "*.min.js".to_string()];
-        cfg.fail_on = "high".to_string();
-        cfg.ssh_strict_host_key = true;
-        cfg.ssh_known_hosts = Some("/etc/vaegis/known_hosts".to_string());
-        cfg.no_color = true;
+        let cfg = VaegisConfig {
+            locale: "vi".to_string(),
+            models_dir: Some("/opt/vaegis/models".to_string()),
+            guard_model: Some("/opt/vaegis/models/guard/guard.onnx".to_string()),
+            guard_threshold: 0.85,
+            llm_upstream: Some("http://127.0.0.1:8080".to_string()),
+            skip_tests: false,
+            respect_gitignore: false,
+            exclude_globs: vec!["**/vendor/**".to_string(), "*.min.js".to_string()],
+            fail_on: "high".to_string(),
+            ssh_strict_host_key: true,
+            ssh_known_hosts: Some("/etc/vaegis/known_hosts".to_string()),
+            no_color: true,
+        };
 
         save_config(&cfg_path, &cfg).expect("save config.toml");
 
@@ -711,8 +712,10 @@ skip_tests = false
         let dir = tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
 
-        let mut bad_upstream = VaegisConfig::default();
-        bad_upstream.llm_upstream = Some("https://api.openai.com/v1".to_string());
+        let bad_upstream = VaegisConfig {
+            llm_upstream: Some("https://api.openai.com/v1".to_string()),
+            ..Default::default()
+        };
         let err = save_config(&cfg_path, &bad_upstream).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidValue { key, .. } if key == "llm_upstream"));
         assert!(!cfg_path.exists());
@@ -723,8 +726,10 @@ skip_tests = false
             "http://localhost:11434",
             "http://[::1]:8080",
         ] {
-            let mut ok_cfg = VaegisConfig::default();
-            ok_cfg.llm_upstream = Some(ok_url.to_string());
+            let ok_cfg = VaegisConfig {
+                llm_upstream: Some(ok_url.to_string()),
+                ..Default::default()
+            };
             assert!(
                 validate_config(&ok_cfg).is_ok(),
                 "loopback URL should pass: {ok_url}"
@@ -737,8 +742,10 @@ skip_tests = false
             "http://192.168.1.5:8080",
             "http://user@127.0.0.1:8080",
         ] {
-            let mut cfg = VaegisConfig::default();
-            cfg.llm_upstream = Some(bad_url.to_string());
+            let cfg = VaegisConfig {
+                llm_upstream: Some(bad_url.to_string()),
+                ..Default::default()
+            };
             assert!(
                 validate_config(&cfg).is_err(),
                 "non-loopback URL must fail: {bad_url}"
@@ -747,18 +754,24 @@ skip_tests = false
 
         // Invalid guard_threshold
         for bad_thr in [0.0, 0.04, 1.0, -0.5, f32::NAN, f32::INFINITY] {
-            let mut cfg = VaegisConfig::default();
-            cfg.guard_threshold = bad_thr;
+            let cfg = VaegisConfig {
+                guard_threshold: bad_thr,
+                ..Default::default()
+            };
             assert!(validate_config(&cfg).is_err());
         }
 
         // Invalid locale & fail_on
-        let mut bad_locale = VaegisConfig::default();
-        bad_locale.locale = "fr".to_string();
+        let bad_locale = VaegisConfig {
+            locale: "fr".to_string(),
+            ..Default::default()
+        };
         assert!(validate_config(&bad_locale).is_err());
 
-        let mut bad_fail_on = VaegisConfig::default();
-        bad_fail_on.fail_on = "severe".to_string();
+        let bad_fail_on = VaegisConfig {
+            fail_on: "severe".to_string(),
+            ..Default::default()
+        };
         assert!(validate_config(&bad_fail_on).is_err());
     }
 

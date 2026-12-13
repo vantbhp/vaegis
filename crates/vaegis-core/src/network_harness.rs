@@ -1255,17 +1255,16 @@ fn extract_port(endpoint: &str) -> Option<u16> {
     }
     let port_part = if let Some(idx) = trimmed.rfind("]:") {
         &trimmed[idx + 2..]
-    } else if let Some(idx) = trimmed.rfind(':') {
-        &trimmed[idx + 1..]
     } else {
-        return None;
+        let idx = trimmed.rfind(':')?;
+        &trimmed[idx + 1..]
     };
     port_part.parse::<u16>().ok()
 }
 
 fn is_loopback_or_wildcard_endpoint(endpoint: &str) -> bool {
     let trimmed = endpoint.trim();
-    if trimmed.is_empty()
+    trimmed.is_empty()
         || trimmed == "*"
         || trimmed == "*:*"
         || trimmed.starts_with("0.0.0.0")
@@ -1275,10 +1274,6 @@ fn is_loopback_or_wildcard_endpoint(endpoint: &str) -> bool {
         || trimmed.starts_with("[::1]")
         || trimmed.starts_with("::1")
         || trimmed.starts_with("localhost")
-    {
-        return true;
-    }
-    false
 }
 
 fn is_private_rfc1918_endpoint(endpoint: &str) -> bool {

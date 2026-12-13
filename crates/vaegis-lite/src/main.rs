@@ -844,12 +844,12 @@ fn record_audit_best_effort(audit_path: &Path, input: &AuditEventInput) {
     }
 }
 
-fn resolve_snapshot_dir(explicit: Option<PathBuf>, default_dir: &PathBuf) -> Option<PathBuf> {
+fn resolve_snapshot_dir(explicit: Option<PathBuf>, default_dir: &Path) -> Option<PathBuf> {
     if explicit.is_some() {
         return explicit;
     }
     if default_dir.is_dir() {
-        Some(default_dir.clone())
+        Some(default_dir.to_path_buf())
     } else {
         None
     }

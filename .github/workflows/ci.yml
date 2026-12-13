@@ -225,5 +225,8 @@ jobs:
           if ! command -v cargo-deny >/dev/null 2>&1; then
             cargo install --locked cargo-deny@0.22.3
           fi
-          cargo-deny check --manifest-path apps/vaegis-desktop/src-tauri/Cargo.toml advisories
-          cargo-deny check --manifest-path apps/vaegis-desktop/src-tauri/Cargo.toml licenses bans sources
+          (
+            cd apps/vaegis-desktop/src-tauri
+            cargo-deny check advisories
+            cargo-deny check licenses bans sources
+          )

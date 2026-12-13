@@ -409,7 +409,7 @@ impl OfflineRagIndex {
         let mut sidecar_vectors = HashMap::new();
         if vectors_path.exists() {
             let loaded = Self::read_vectors_int8_bin(&vectors_path)?;
-            for (doc, vec) in docs.iter().zip(loaded.into_iter()) {
+            for (doc, vec) in docs.iter().zip(loaded) {
                 sidecar_vectors.insert(doc.id.clone(), vec);
             }
         }

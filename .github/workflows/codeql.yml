@@ -30,7 +30,7 @@ jobs:
           - language: actions
             build-mode: none
           - language: rust
-            build-mode: autobuild
+            build-mode: none
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

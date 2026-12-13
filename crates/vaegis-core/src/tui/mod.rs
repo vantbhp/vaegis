@@ -849,7 +849,7 @@ impl TuiApp {
                     "OFF"
                 };
                 self.status_message = Some(if self.config.locale == "vi" {
-                    format!("SSH Strict Host Key: {state}")
+                    format!("Khóa máy chủ SSH nghiêm ngặt: {state}")
                 } else {
                     format!("SSH Strict Host Key: {state}")
                 });

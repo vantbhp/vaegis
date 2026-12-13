@@ -2,18 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Product tier controlling displayed engine identity and runtime capabilities.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
+    #[default]
     Community,
     Pro,
     Enterprise,
-}
-
-impl Default for Tier {
-    fn default() -> Self {
-        Self::Community
-    }
 }
 
 impl Tier {

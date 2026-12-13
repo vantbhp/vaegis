@@ -162,7 +162,7 @@ jobs:
           - target: x86_64-apple-darwin
             os: macos-15
             bundle_args: "--bundles app,dmg"
-            tauri_extra_args: "--no-default-features --features custom-protocol,community"
+            tauri_extra_args: "--features custom-protocol,community -- --no-default-features"
             platform: macos
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04

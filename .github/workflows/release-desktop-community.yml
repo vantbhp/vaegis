@@ -415,8 +415,8 @@ jobs:
           if ! command -v cargo-cyclonedx >/dev/null 2>&1; then
             cargo install --locked cargo-cyclonedx@0.5.10
           fi
-          cargo cyclonedx --spec-version 1.6 --format json --describe crate --override-filename "vaegis-desktop-${RELEASE_TAG}-sbom"
-          SBOM_SRC="$(find . -maxdepth 3 -name "vaegis-desktop-${RELEASE_TAG}-sbom*.json" | head -n 1)"
+          cargo cyclonedx --spec-version 1.6 --format json --describe crate
+          SBOM_SRC="$(find . -maxdepth 3 -name "*.cdx.json" | sort | head -n 1)"
           if [[ -z "${SBOM_SRC}" || ! -f "${SBOM_SRC}" ]]; then
             echo "ERROR: CycloneDX 1.6 SBOM JSON was not generated" >&2
             exit 1

@@ -14,4 +14,6 @@ paths = [
 regexes = [
   '''"tokenizer_sha256":\s*"[0-9a-f]{64}"''',
   '''ghp_1234567890abcdef(?:1234567890abcdef1234)''',
+  '''ghp_ABCDEFGHIJKLM(?:NOPQRSTUVWXYZ0123456789)''',
+  '''AKIA(?:IOSFODNN7EXAMPLE)''',
 ]

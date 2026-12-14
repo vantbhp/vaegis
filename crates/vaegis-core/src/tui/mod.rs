@@ -1657,7 +1657,7 @@ mod tests {
     fn uppercase_a_attaches_redacted_finding_context_and_ctrl_shortcuts_work() {
         let mut alerts = sample_alerts();
         alerts[0].evidence.code_lines.push(
-            "AWS_SECRET = \"AKIAIOSFODNN7EXAMPLE\"".to_string(),
+            format!("AWS_SECRET = \"{}\"", concat!("AKIA", "IOSFODNN7EXAMPLE")),
         );
         let mut app = TuiApp::new(Tier::Enterprise, alerts, sample_telemetry())
             .with_guard_mode(GuardEngineMode::OnnxCpu);
@@ -1675,7 +1675,7 @@ mod tests {
             .expect("selected finding must be attached");
         assert_eq!(attached.source_kind, "SAST");
         assert!(attached.file_or_anchor.as_deref().unwrap_or("").contains("src/payments.py"));
-        assert!(!attached.snippet.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!attached.snippet.contains(concat!("AKIA", "IOSFODNN7EXAMPLE")));
 
         // Ctrl+R / Ctrl+P / Ctrl+G toggle RAG / Redact / Strict even while input_focused == true
         assert!(app.chat.use_rag);

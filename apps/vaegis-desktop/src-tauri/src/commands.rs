@@ -7014,7 +7014,7 @@ mod tests {
         };
 
         // 1. Streaming + secret redaction + attached context + offline RAG citations.
-        let synthetic_secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let synthetic_secret = concat!("ghp_", "ABCDEFGHIJKLM", "NOPQRSTUVWXYZ0123456789");
         let (ep1, h1) = spawn_mock_chat_server(
             vec![
                 "Use parameterized queries ".to_string(),

@@ -10,7 +10,8 @@ export type NavTab =
   | "mcp"
   | "harness"
   | "knowledge"
-  | "system";
+  | "system"
+  | "chat";
 
 export type ViewStatus = "loading" | "empty" | "error" | "populated";
 
@@ -271,6 +272,10 @@ export interface LocalLlmStatusResponse {
   engineKind: string;
   endpoint: string;
   activeModel: string | null;
+  modelProvenance: "official_verified" | "custom_unverified" | "missing" | string;
+  modelProvenanceLabel: string;
+  modelSha256: string | null;
+  requireVerifiedModels: boolean;
   perfProfile: PerfProfile | string;
   perfCores: number;
   llamaServerAvailable: boolean;
@@ -911,4 +916,88 @@ export interface HarnessTemplatesResponse {
   vps_ro_setup_script: string;
   watch_systemd_unit: string;
   watch_cli_command: string;
+}
+
+export interface LocalChatAttachedContextDto {
+  sourceKind: string;
+  title: string;
+  referenceId?: string | null;
+  fileOrAnchor?: string | null;
+  snippet: string;
+}
+
+export interface LocalChatSendRequest {
+  message: string;
+  requestId?: string | null;
+  endpoint?: string | null;
+  useRag?: boolean;
+  redactSecrets?: boolean;
+  strictGuard?: boolean;
+  maxTokens?: number;
+  attachedContext?: LocalChatAttachedContextDto | null;
+  clearAttachedContext?: boolean;
+}
+
+export interface LocalChatChunkEvent {
+  requestId: string;
+  delta: string;
+  done: boolean;
+  ttftMs: number | null;
+  tokensPerSec: number | null;
+  cancelled: boolean;
+}
+
+export interface LocalChatGuardDto {
+  mode: string;
+  flagged: boolean;
+  blocked: boolean;
+  wrappedUntrusted: boolean;
+  category: string;
+  score: number;
+  latencyMs: number;
+  note: string;
+}
+
+export interface LocalChatCitationDto {
+  id: string;
+  title: string;
+  source: string;
+  score: number;
+  snippet: string;
+}
+
+export interface LocalChatContextUsageDto {
+  usedTokens: number;
+  limitTokens: number;
+  percentUsed: number;
+  trimmedMessages: number;
+}
+
+export interface LocalChatTurnResponse {
+  available: boolean;
+  requestId: string;
+  assistantReply: string;
+  endpoint: string;
+  model: string | null;
+  ttftMs: number | null;
+  prefillTokPerSec: number | null;
+  decodeTokPerSec: number | null;
+  tokensGenerated: number;
+  latencyMs: number;
+  redactionsApplied: number;
+  cancelled: boolean;
+  guard: LocalChatGuardDto;
+  ragCitations: LocalChatCitationDto[];
+  contextUsage: LocalChatContextUsageDto;
+  turnCount: number;
+  attachedContextTitle: string | null;
+}
+
+export interface LocalChatSessionStatusDto {
+  turnCount: number;
+  contextUsedTokens: number;
+  contextLimitTokens: number;
+  contextPercentUsed: number;
+  attachedContextTitle: string | null;
+  llmStatus: LocalLlmStatusResponse;
 }

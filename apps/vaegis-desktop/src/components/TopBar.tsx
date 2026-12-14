@@ -11,6 +11,7 @@ const TOPBAR_TITLE_KEYS: Record<NavTab, DictKey> = {
   harness: "topbar.harness",
   knowledge: "topbar.knowledge",
   system: "topbar.system",
+  chat: "topbar.chat",
 };
 
 export interface TopBarProps {

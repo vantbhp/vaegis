@@ -4,8 +4,8 @@
 
 | Version | Supported | Security Updates |
 | :--- | :---: | :--- |
-| `1.0.x` | Yes | Active security fixes, advisory triage, and signed patch releases |
-| `< 1.0.0` | No | Upgrade to `1.0.x` |
+| `1.1.x` | Yes | Active security fixes, advisory triage, and signed patch releases |
+| `< 1.1.0` | No | Upgrade to `1.1.x` |
 
 ## Reporting a Vulnerability (Coordinated Vulnerability Disclosure)
 
@@ -84,8 +84,8 @@ For Desktop releases, verify `SHA256SUMS-desktop` with `--bundle SHA256SUMS-desk
 ### 4. Verify GitHub SLSA Build Provenance Attestation
 
 ```bash
-gh attestation verify vaegis-v1.0.0-aarch64-apple-darwin.tar.gz --repo vantbhp/vaegis
-gh attestation verify VAegis-v1.0.0-aarch64-apple-darwin.dmg --repo vantbhp/vaegis
+gh attestation verify vaegis-v1.1.2-aarch64-apple-darwin.tar.gz --repo vantbhp/vaegis
+gh attestation verify VAegis-v1.1.2-aarch64-apple-darwin.dmg --repo vantbhp/vaegis
 ```
 
 ## Security Invariants
@@ -94,5 +94,10 @@ VAegis Community enforces the following architectural invariants across CLI, TUI
 
 - **Air-Gapped by Default (`NET TX: 0 B`):** Zero telemetry, zero background phone-home, and strict loopback binding (`127.0.0.1`) for local proxy and services. Outbound transport activates only when explicitly requested by the user (for example `--ssh`, `--webhook-url` over HTTPS/loopback, or explicit model `pull`).
 - **Model Weight Supply-Chain Safety (`CVE-2026-15976`):** Only SHA-256-verified `.safetensors`, `.gguf`, and `.onnx` model artifacts are permitted. Pickle and legacy checkpoint extensions (`.bin`, `.pt`, `.pth`, `.ckpt`, `.pkl`, `.pickle`) are unconditionally rejected.
-- **Read-Only Inspection Harness:** Local and Zero-Agent SSH host/network inspections execute read-only allowlisted probes only; VAegis never mutates target repositories or runs remediation commands automatically (`bash -c` / `sh -c` execution is forbidden).
+- **Read-Only Inspection Harness & Non-Agentic Community Boundary:** Local and Zero-Agent SSH host/network inspections execute read-only allowlisted probes only; VAegis Community never exposes autonomous shell execution, offensive network probing, or LLM function-calling write tools (`bash -c` / `sh -c` execution is forbidden). Local 4B Security Chat operates strictly in ephemeral RAM-only HITL mode (zero chat history written to disk).
+- **Official Model Provenance (`OFFICIAL VAEGIS-4B ✓` vs `CUSTOM / UNVERIFIED MODEL`):** VAegis verifies local `.gguf` files against the official `vantbhp/VAegis-4B-Looped` SHA-256 digests (`Q4_K_M`: `ef05eb4710c77b33383276e2257e31080af49acb64b3d007e313526668c39bb2`; `Q8_0`: `bdf15a14dd96c18b162e3d96e0bfd2e94a961bf0bf150bd986093891767c89a5`). Third-party or modified GGUF artifacts are explicitly labeled `CUSTOM / UNVERIFIED MODEL` across CLI, TUI, and Desktop. Organizations can enforce official-only weights by setting `require_verified_models = true` in `config.toml` (or `VAEGIS_REQUIRE_VERIFIED_MODELS=true`).
 - **Tamper-Evident Audit Logging:** Scan, guard, and inspect operations can emit chained audit records verifiable offline via `vaegis audit verify`.
+
+## Trademark & Responsible Defensive Use
+
+VAegis Community code and the open-weight `VAegis-4B-Looped` model are licensed under Apache-2.0. Pursuant to Apache-2.0 Section 6, this license **does not grant permission to use the trade names, trademarks, service marks, or logos of "VAegis" or "v-aegis.com"** on modified, uncensored/abliterated, or third-party forks, nor to imply endorsement of offensive or unauthorized security tooling. Official VAegis binaries are verifiable exclusively via the Ed25519 key, Sigstore Cosign OIDC identity (`github.com/vantbhp/vaegis`), and SLSA attestations documented above.

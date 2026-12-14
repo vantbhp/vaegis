@@ -38,20 +38,20 @@ xattr -dr com.apple.quarantine /Applications/VAegis.app
 
 ```bash
 # Verified online install (Ed25519 SHA256SUMS.sig + SHA-256 check)
-./scripts/install.sh --version 1.1.1 --pubkey-pem ./vaegis-release-pub.pem
+./scripts/install.sh --version 1.1.2 --pubkey-pem ./vaegis-release-pub.pem
 
 # Fully air-gapped offline install (0 bytes network traffic)
-./scripts/install.sh --from-file ./vaegis-v1.1.1-x86_64-unknown-linux-gnu.tar.gz --sha256 <64-char-hex>
+./scripts/install.sh --from-file ./vaegis-v1.1.2-x86_64-unknown-linux-gnu.tar.gz --sha256 <64-char-hex>
 ```
 
 ### Windows Installer (`scripts/install.ps1`, x64)
 
 ```powershell
 # Verified online install (TLS 1.3/1.2 + Ed25519 SHA256SUMS.sig + Get-FileHash SHA-256)
-.\scripts\install.ps1 -Version 1.1.1 -PubKeyPem .\vaegis-release-pub.pem
+.\scripts\install.ps1 -Version 1.1.2 -PubKeyPem .\vaegis-release-pub.pem
 
 # Fully air-gapped offline install
-.\scripts\install.ps1 -FromFile .\vaegis-v1.1.1-x86_64-pc-windows-msvc.zip -Sha256 <64-char-hex>
+.\scripts\install.ps1 -FromFile .\vaegis-v1.1.2-x86_64-pc-windows-msvc.zip -Sha256 <64-char-hex>
 ```
 
 > Windows ARM64 prebuilt binaries are not yet published; build from source using `cargo install --locked --features onnx-runtime --path crates/vaegis-lite`.
@@ -109,8 +109,9 @@ vaegis fleet import-ssh && vaegis fleet inspect --group prod
 # Dedicated 24/7 Headless Watch Server (CPU-only, hardened systemd unit)
 vaegis watch --ssh vaegis-ro@your-vps --emit-systemd > vaegis-watch.service
 
-# Interactive 3-Pane TUI ([F] Fleet, [v] Flows/Telemetry, [h] Host/SSH, [g] Quarantine, [s] Settings) & localhost proxy
+# Interactive 3-Pane TUI ([3] Chat, [A] Ask 4B, [F] Fleet, [v] Flows/Telemetry, [h] Host/SSH, [g] Quarantine, [s] Settings) & Air-Gapped Security Chat
 vaegis tui --watch --ssh vaegis-ro@your-vps
+vaegis chat --auto-llm
 vaegis llm start && vaegis bench --guard --llm
 vaegis up --bind 127.0.0.1:8787 --auto-llm
 ```
@@ -153,7 +154,7 @@ vaegis scan . --fail-on high --sarif vaegis-results.sarif
 ```yaml
 repos:
   - repo: https://github.com/vantbhp/vaegis
-    rev: v1.1.1
+    rev: v1.1.2
     hooks:
       - id: vaegis-scan
       - id: vaegis-guard-prompts

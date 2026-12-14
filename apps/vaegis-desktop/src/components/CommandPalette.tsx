@@ -5,6 +5,7 @@ import {
   Cpu,
   FolderOpen,
   Globe,
+  MessageSquare,
   Network,
   Plug,
   RefreshCw,
@@ -180,6 +181,15 @@ export function CommandPalette({
         shortcut: `${modPrefix}7`,
         icon: Cpu,
         run: () => onSelectTab("system"),
+      },
+      {
+        id: "nav-chat",
+        label: t("cmd.goTab", { tab: t("nav.chat") }),
+        keywords: "chat 4b llm air-gapped security assistant ram-only hoi dap bao mat",
+        group: "nav",
+        shortcut: `${modPrefix}8`,
+        icon: MessageSquare,
+        run: () => onSelectTab("chat"),
       },
     ],
     [

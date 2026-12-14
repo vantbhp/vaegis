@@ -5,12 +5,14 @@ use crate::hw_probe::{
 use crate::proxy::is_strict_loopback_http_url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Write as IoWrite};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Safe, non-code-executing model weight formats allowed by SPEC_LOOPED_CONTRACT L4.
@@ -34,6 +36,128 @@ impl WeightFormat {
 
 /// Forbidden legacy pickle extensions blocked to prevent CVE-2026-15976 arbitrary code execution.
 pub const FORBIDDEN_PICKLE_EXTENSIONS: &[&str] = &["bin", "pt", "pth", "ckpt", "pkl"];
+
+/// Pinned official SHA-256 digest for `vantbhp/VAegis-4B-Looped` (`gguf/VAegis-4B-Looped-Q4_K_M.gguf`).
+pub const PINNED_VAEGIS_4B_Q4_K_M_SHA256: &str =
+    "ef05eb4710c77b33383276e2257e31080af49acb64b3d007e313526668c39bb2";
+
+/// Pinned official SHA-256 digest for `vantbhp/VAegis-4B-Looped` (`gguf/VAegis-4B-Looped-Q8_0.gguf`).
+pub const PINNED_VAEGIS_4B_Q8_0_SHA256: &str =
+    "bdf15a14dd96c18b162e3d96e0bfd2e94a961bf0bf150bd986093891767c89a5";
+
+/// Provenance verification status for a local GGUF LLM artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelProvenanceStatus {
+    /// Matches an official pinned SHA-256 digest from `vantbhp/VAegis-4B-Looped`.
+    OfficialVerified,
+    /// Valid `.gguf` artifact whose SHA-256 does not match an official VAegis release digest.
+    CustomUnverified,
+    /// Path missing, unreadable, or invalid.
+    MissingOrInvalid,
+}
+
+impl ModelProvenanceStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelProvenanceStatus::OfficialVerified => "official_verified",
+            ModelProvenanceStatus::CustomUnverified => "custom_unverified",
+            ModelProvenanceStatus::MissingOrInvalid => "missing",
+        }
+    }
+}
+
+/// Cryptographic provenance summary for a local GGUF LLM file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmModelProvenance {
+    pub status: ModelProvenanceStatus,
+    pub matched_official_name: Option<String>,
+    pub sha256: Option<String>,
+    pub badge_label: String,
+    pub note: String,
+}
+
+type GgufSha256CacheKey = (PathBuf, u64, u128);
+
+static GGUF_SHA256_CACHE: LazyLock<Mutex<HashMap<GgufSha256CacheKey, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Classifies a local `.gguf` LLM model against official pinned `VAegis-4B-Looped` SHA-256 digests.
+///
+/// Enforces the CVE-2026-15976 pickle ban and caches SHA-256 results in RAM keyed by
+/// `(canonical_path, size_bytes, mtime_nanos)` so repeated status/TUI/Desktop checks incur zero
+/// re-hashing overhead while still detecting any on-disk modification immediately.
+pub fn classify_llm_gguf_provenance(path: &Path) -> Result<LlmModelProvenance, WeightSecurityError> {
+    let format = validate_weight_extension(path)?;
+    if format != WeightFormat::Gguf {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string();
+        return Err(WeightSecurityError::UnsupportedFormat {
+            path: path.display().to_string(),
+            ext,
+        });
+    }
+
+    let meta = std::fs::metadata(path)?;
+    let size_bytes = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cache_key = (canonical, size_bytes, mtime_nanos);
+
+    let actual_sha = {
+        let cached = GGUF_SHA256_CACHE
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&cache_key).cloned());
+        match cached {
+            Some(digest) => digest,
+            None => {
+                let (digest, _) = compute_file_sha256(path)?;
+                if let Ok(mut map) = GGUF_SHA256_CACHE.lock() {
+                    if map.len() >= 32 {
+                        map.clear();
+                    }
+                    map.insert(cache_key, digest.clone());
+                }
+                digest
+            }
+        }
+    };
+
+    if actual_sha == PINNED_VAEGIS_4B_Q4_K_M_SHA256 {
+        Ok(LlmModelProvenance {
+            status: ModelProvenanceStatus::OfficialVerified,
+            matched_official_name: Some("VAegis-4B-Looped-Q4_K_M".to_string()),
+            sha256: Some(actual_sha),
+            badge_label: "OFFICIAL VAEGIS-4B ✓".to_string(),
+            note: "Verified official vantbhp/VAegis-4B-Looped (Q4_K_M) SHA-256 digest.".to_string(),
+        })
+    } else if actual_sha == PINNED_VAEGIS_4B_Q8_0_SHA256 {
+        Ok(LlmModelProvenance {
+            status: ModelProvenanceStatus::OfficialVerified,
+            matched_official_name: Some("VAegis-4B-Looped-Q8_0".to_string()),
+            sha256: Some(actual_sha),
+            badge_label: "OFFICIAL VAEGIS-4B ✓".to_string(),
+            note: "Verified official vantbhp/VAegis-4B-Looped (Q8_0) SHA-256 digest.".to_string(),
+        })
+    } else {
+        Ok(LlmModelProvenance {
+            status: ModelProvenanceStatus::CustomUnverified,
+            matched_official_name: None,
+            sha256: Some(actual_sha),
+            badge_label: "CUSTOM / UNVERIFIED MODEL".to_string(),
+            note: "Third-party or modified GGUF (SHA-256 does not match official vantbhp/VAegis-4B-Looped). Set `require_verified_models = true` in config.toml to enforce official models only.".to_string(),
+        })
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum WeightSecurityError {
@@ -402,11 +526,15 @@ pub fn build_launcher_plan_with_profile(
     let effective_ctx = match perf_profile {
         InferencePerfProfile::LowRam => allocation.max_ctx.min(4096),
         InferencePerfProfile::Balanced | InferencePerfProfile::MaxSpeed => {
-            if matches!(allocation.accelerator, AcceleratorKind::Metal { .. })
-                && allocation.max_ctx == 4096
+            if matches!(
+                allocation.accelerator,
+                AcceleratorKind::Metal { .. } | AcceleratorKind::Cuda { .. }
+            ) && allocation.max_ctx <= 8192
             {
-                // Q8_0 KV halves attention cache memory vs F16, safely supporting 8192 ctx on 16GB Metal.
-                8192
+                // Single-slot (--parallel 1) with Q8_0 KV halves attention cache memory vs F16,
+                // safely providing a full 16,384-token context window for multi-turn EN/VI chat
+                // without per-slot splitting or mid-sentence truncation.
+                16384
             } else {
                 allocation.max_ctx
             }
@@ -446,7 +574,7 @@ pub fn build_launcher_plan_with_profile(
         "--cache-type-v".to_string(),
         kv_type,
         "--parallel".to_string(),
-        "2".to_string(),
+        "1".to_string(),
         "--cont-batching".to_string(),
         "--cache-reuse".to_string(),
         "256".to_string(),
@@ -712,6 +840,9 @@ mod tests {
         );
         assert!(balanced.args.contains(&"--flash-attn".to_string()));
         assert!(balanced.args.contains(&"q8_0".to_string()));
+        assert!(balanced.args.contains(&"--parallel".to_string()));
+        assert!(balanced.args.contains(&"1".to_string()));
+        assert!(balanced.args.contains(&"16384".to_string()));
         assert!(balanced.args.contains(&"--cont-batching".to_string()));
         assert!(balanced.args.contains(&"--cache-reuse".to_string()));
         assert!(balanced.args.contains(&"--no-webui".to_string()));
@@ -743,5 +874,22 @@ mod tests {
         let blocked = probe_local_llm_health("https://example.com");
         assert!(!blocked.reachable);
         assert_eq!(blocked.engine_kind, "blocked");
+    }
+
+    #[test]
+    fn gguf_provenance_flags_custom_unverified_and_blocks_pickle() {
+        let dir = tempdir().unwrap();
+        let custom_gguf = dir.path().join("custom-third-party.gguf");
+        std::fs::write(&custom_gguf, b"GGUF_CUSTOM_BYTES").unwrap();
+        let prov = classify_llm_gguf_provenance(&custom_gguf).expect("classify custom gguf");
+        assert_eq!(prov.status, ModelProvenanceStatus::CustomUnverified);
+        assert_eq!(prov.badge_label, "CUSTOM / UNVERIFIED MODEL");
+        assert!(prov.matched_official_name.is_none());
+        assert_eq!(prov.sha256.as_deref().map(str::len), Some(64));
+
+        let bad_pkl = dir.path().join("malicious.pkl");
+        std::fs::write(&bad_pkl, b"pickle").unwrap();
+        let err = classify_llm_gguf_provenance(&bad_pkl).unwrap_err();
+        assert!(matches!(err, WeightSecurityError::ForbiddenPickleFormat { .. }));
     }
 }

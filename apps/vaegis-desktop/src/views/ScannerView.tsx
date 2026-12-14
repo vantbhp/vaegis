@@ -14,6 +14,7 @@ import {
   FolderOpen,
   FolderSearch,
   Lock,
+  MessageSquare,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -38,6 +39,7 @@ import type {
   ExportReportFormat,
   FileContextWindowDto,
   LlmExplainChunkEvent,
+  LocalChatAttachedContextDto,
   LocalLlmExplainResponse,
   ScanDirectoryResponse,
   VerifiedAlertDto,
@@ -53,6 +55,10 @@ export interface ScannerViewProps {
   initialScanPath?: string | null;
   demoScanTrigger?: number;
   onConsumedInitialPath?: () => void;
+  onAskInChat?: (
+    ctx: LocalChatAttachedContextDto,
+    starterPrompt?: string
+  ) => void;
 }
 
 const SEVERITY_FILTERS: SeverityFilter[] = [
@@ -151,6 +157,7 @@ export function ScannerView({
   initialScanPath,
   demoScanTrigger = 0,
   onConsumedInitialPath,
+  onAskInChat,
 }: ScannerViewProps) {
   const { t, formatNumber } = useI18n();
   const [targetPath, setTargetPath] = useState<string>("");
@@ -1286,6 +1293,40 @@ export function ScannerView({
                             : t("scanner.explainLocal4b")}
                         </span>
                       </button>
+
+                      {onAskInChat && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={() => {
+                            const ruleRef =
+                              selectedAlert.cwe ??
+                              selectedAlert.cve ??
+                              selectedAlert.ruleId;
+                            const anchor = `${selectedAlert.filePath}:${selectedAlert.lineStart}`;
+                            onAskInChat(
+                              {
+                                sourceKind: selectedAlert.sourceKind,
+                                title: selectedAlert.title,
+                                referenceId: ruleRef,
+                                fileOrAnchor: anchor,
+                                snippet:
+                                  selectedAlert.exactQuote ||
+                                  selectedAlert.snippet ||
+                                  selectedAlert.remediationSummary ||
+                                  "",
+                              },
+                              t("chat.askScannerPrompt", {
+                                rule: ruleRef,
+                                anchor,
+                              })
+                            );
+                          }}
+                        >
+                          <MessageSquare size={12} />
+                          <span>{t("scanner.askInChat")}</span>
+                        </button>
+                      )}
 
                       {selectedAlert.fingerprint &&
                         (selectedAlert.falsePositive ? (

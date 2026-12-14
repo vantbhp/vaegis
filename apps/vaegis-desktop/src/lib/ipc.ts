@@ -18,6 +18,9 @@ import type {
   IdeMcpAuditResponse,
   ImportModelResponse,
   LocalBenchmarkResponse,
+  LocalChatSendRequest,
+  LocalChatSessionStatusDto,
+  LocalChatTurnResponse,
   LocalLlmExplainResponse,
   LocalLlmStatusResponse,
   McpInstallPreviewDto,
@@ -477,4 +480,30 @@ export async function setBackgroundWatch(
     targetHostId: args.targetHostId ?? undefined,
     minimizeToTray: args.minimizeToTray,
   });
+}
+
+export async function sendLocalChatMessage(
+  request: LocalChatSendRequest
+): Promise<LocalChatTurnResponse> {
+  return invokeTauri<LocalChatTurnResponse>("send_local_chat_message", {
+    request,
+  });
+}
+
+export async function cancelLocalChat(): Promise<boolean> {
+  return invokeTauri<boolean>("cancel_local_chat", {});
+}
+
+export async function resetLocalChatSession(): Promise<LocalChatSessionStatusDto> {
+  return invokeTauri<LocalChatSessionStatusDto>(
+    "reset_local_chat_session",
+    {}
+  );
+}
+
+export async function getLocalChatSessionStatus(): Promise<LocalChatSessionStatusDto> {
+  return invokeTauri<LocalChatSessionStatusDto>(
+    "get_local_chat_session_status",
+    {}
+  );
 }

@@ -78,6 +78,10 @@ pub fn run() {
             commands::run_fleet_harness_cmd,
             commands::get_suppressions,
             commands::toggle_suppression,
+            commands::send_local_chat_message,
+            commands::cancel_local_chat,
+            commands::reset_local_chat_session,
+            commands::get_local_chat_session_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building VAegis Community Desktop")

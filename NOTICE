@@ -80,3 +80,15 @@ decision-support aids provided "AS IS" without warranty. They do not constitute
 legal advice, formal compliance certification, or autonomous remediation
 authority. Qualified human security and legal personnel must review and validate
 all findings before taking action.
+
+================================================================================
+TRADEMARK & RESPONSIBLE DEFENSIVE USE NOTICE (APACHE-2.0 SECTION 6)
+================================================================================
+
+The Apache License, Version 2.0 does NOT grant permission to use the "VAegis"
+name, "V-AEGIS" wordmark, shield emblem, or "v-aegis.com" branding on modified
+derivatives, uncensored/abliterated model fine-tunes, or third-party forks
+except as required for reasonable and customary attribution of origin. Official
+VAegis Community releases are cryptographically verifiable via Ed25519, Sigstore
+Cosign OIDC (`github.com/vantbhp/vaegis`), SLSA build provenance, and pinned
+SHA-256 model digests documented in SECURITY.md.

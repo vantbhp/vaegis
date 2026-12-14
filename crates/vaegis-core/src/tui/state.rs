@@ -12,9 +12,13 @@ use crate::fleet::{
     discover_ssh_config_hosts, load_fleet_inventory, save_fleet_inventory_atomic,
     upsert_fleet_host, FleetHostEntry, FleetReport, DEFAULT_FLEET_CONCURRENCY,
 };
-use crate::guard_deterministic::{DeterministicScanner, ScanOptions};
+use crate::guard_deterministic::{DeterministicScanner, ScanOptions, SecretRedactor};
 use crate::guard_onnx::{AiGuardConfig, AiGuardEngine, GuardEngineMode};
 use crate::hw_probe::{compute_fit_plan, HardwareFitPlan};
+use crate::local_chat::{
+    AttachedSecurityContext, ChatGuardSummary, ChatRagCitation, ChatRole, ChatTurnMetrics,
+    EphemeralChatSession, DEFAULT_LOCAL_LLM_ENDPOINT,
+};
 use crate::models::{
     AlertSourceKind, ComplianceTag, EvidenceSnippet, QuarantineDetail, RedactionHitSummary,
     RemediationDiff, ScanSummary, Severity, TelemetrySnapshot, Tier, UiState, VerificationStatus,
@@ -40,6 +44,8 @@ use ratatui::widgets::ListState;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const GUARD_THRESHOLD_PRESETS: [f32; 4] = [0.50, 0.65, 0.85, 0.95];
@@ -52,11 +58,12 @@ pub(crate) const BASELINE_TTL_PRESETS: [BaselineTtl; 4] = [
     BaselineTtl::Permanent,
 ];
 
-/// Top-level workbench operating mode (`1` = Live Watch/Inspect, `2` = Static Audit).
+/// Top-level workbench operating mode (`1` = Live Watch/Inspect, `2` = Static Audit, `3` = 4B Chat).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiMode {
     Live,
     Static,
+    Chat,
 }
 
 impl TuiMode {
@@ -64,7 +71,152 @@ impl TuiMode {
         match self {
             TuiMode::Live => "LIVE",
             TuiMode::Static => "STATIC",
+            TuiMode::Chat => "CHAT",
         }
+    }
+}
+
+fn wipe_ram_string(s: &mut String) {
+    // SAFETY: Overwriting UTF-8 bytes with ASCII NUL ('\0') maintains valid UTF-8 invariant.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
+/// Single rendered turn in the strictly RAM-only `3:CHAT` transcript.
+#[derive(Debug, Clone)]
+pub struct TuiChatDisplayEntry {
+    pub role: ChatRole,
+    pub content: String,
+    pub guard_warning: Option<String>,
+    pub guard_blocked: bool,
+    pub citations: Vec<ChatRagCitation>,
+    pub metrics_line: Option<String>,
+}
+
+impl TuiChatDisplayEntry {
+    fn wipe_ram(&mut self) {
+        wipe_ram_string(&mut self.content);
+        if let Some(ref mut w) = self.guard_warning {
+            wipe_ram_string(w);
+        }
+        self.guard_warning = None;
+        for c in &mut self.citations {
+            wipe_ram_string(&mut c.id);
+            wipe_ram_string(&mut c.title);
+            wipe_ram_string(&mut c.source);
+            wipe_ram_string(&mut c.snippet);
+        }
+        self.citations.clear();
+        if let Some(ref mut m) = self.metrics_line {
+            wipe_ram_string(m);
+        }
+        self.metrics_line = None;
+    }
+}
+
+/// Strictly ephemeral (RAM-only) state for the `3:CHAT` air-gapped VAegis-4B workbench.
+pub struct TuiChatState {
+    pub session: EphemeralChatSession,
+    pub display_entries: Vec<TuiChatDisplayEntry>,
+    pub input_buffer: String,
+    pub input_focused: bool,
+    pub is_streaming: bool,
+    pub streaming_buffer: String,
+    pub streaming_ttft_ms: Option<f64>,
+    pub streaming_tps: Option<f64>,
+    pub scroll_offset: u16,
+    pub last_max_scroll: u16,
+    pub follow_tail: bool,
+    pub use_rag: bool,
+    pub redact_secrets: bool,
+    pub strict_guard: bool,
+    pub last_guard: Option<ChatGuardSummary>,
+    pub last_citations: Vec<ChatRagCitation>,
+    pub last_metrics: Option<ChatTurnMetrics>,
+    pub llm_online: Option<bool>,
+    pub llm_status_note: String,
+    pub model_provenance_badge: String,
+    pub model_is_official: Option<bool>,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub chat_send_requested: Option<String>,
+    pub llm_health_check_requested: bool,
+    pub(crate) wiped_while_streaming: bool,
+}
+
+impl TuiChatState {
+    pub fn new_for_profile(profile: InferencePerfProfile) -> Self {
+        Self {
+            session: EphemeralChatSession::new_for_profile(profile),
+            display_entries: Vec::new(),
+            input_buffer: String::new(),
+            input_focused: true,
+            is_streaming: false,
+            streaming_buffer: String::new(),
+            streaming_ttft_ms: None,
+            streaming_tps: None,
+            scroll_offset: 0,
+            last_max_scroll: 0,
+            follow_tail: true,
+            use_rag: true,
+            redact_secrets: true,
+            strict_guard: false,
+            last_guard: None,
+            last_citations: Vec::new(),
+            last_metrics: None,
+            llm_online: None,
+            llm_status_note: "Not checked yet (loopback 127.0.0.1:8080)".to_string(),
+            model_provenance_badge: "VERIFYING...".to_string(),
+            model_is_official: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            chat_send_requested: None,
+            llm_health_check_requested: false,
+            wiped_while_streaming: false,
+        }
+    }
+
+    /// Wipes all ephemeral chat history, attached context, buffers, and display entries in RAM.
+    pub fn wipe_ram(&mut self) {
+        if self.is_streaming {
+            self.cancel_flag.store(true, Ordering::Relaxed);
+            self.is_streaming = false;
+            self.wiped_while_streaming = true;
+        }
+        self.session.clear();
+        for entry in &mut self.display_entries {
+            entry.wipe_ram();
+        }
+        self.display_entries.clear();
+        wipe_ram_string(&mut self.input_buffer);
+        wipe_ram_string(&mut self.streaming_buffer);
+        self.streaming_ttft_ms = None;
+        self.streaming_tps = None;
+        self.scroll_offset = 0;
+        self.last_max_scroll = 0;
+        self.follow_tail = true;
+        self.last_guard = None;
+        self.last_citations.clear();
+        self.last_metrics = None;
+        if let Some(ref mut pending) = self.chat_send_requested {
+            wipe_ram_string(pending);
+        }
+        self.chat_send_requested = None;
+    }
+}
+
+impl Default for TuiChatState {
+    fn default() -> Self {
+        Self::new_for_profile(InferencePerfProfile::Balanced)
+    }
+}
+
+impl Drop for TuiChatState {
+    fn drop(&mut self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        self.wipe_ram();
     }
 }
 
@@ -884,6 +1036,7 @@ pub struct TuiApp {
     pub live_watch_update_pending: bool,
     pub live_poll_requested: bool,
     pub native_clipboard_enabled: bool,
+    pub chat: TuiChatState,
     pub(crate) preloaded_doctor_report: Option<DoctorReport>,
     pub(crate) scan_options_dirty: bool,
     pub(crate) pending_osc52: Option<String>,
@@ -980,6 +1133,7 @@ impl TuiApp {
             live_watch_update_pending: false,
             live_poll_requested: false,
             native_clipboard_enabled: false,
+            chat: TuiChatState::default(),
             preloaded_doctor_report: None,
             scan_options_dirty: false,
             pending_osc52: None,
@@ -1063,6 +1217,7 @@ impl TuiApp {
         audit_log_path: Option<PathBuf>,
     ) -> Self {
         self.no_color = config.no_color;
+        self.sync_chat_profile_limit(&config.perf_profile);
         self.config = config;
         self.config_path = config_path;
         self.audit_log_path = audit_log_path;
@@ -1071,9 +1226,29 @@ impl TuiApp {
 
     pub fn with_settings(mut self, config: VaegisConfig, config_path: Option<PathBuf>) -> Self {
         self.no_color = config.no_color;
+        self.sync_chat_profile_limit(&config.perf_profile);
         self.config = config;
         self.config_path = config_path;
         self
+    }
+
+    fn sync_chat_profile_limit(&mut self, perf_profile: &str) {
+        let limit = match InferencePerfProfile::parse_str(perf_profile) {
+            InferencePerfProfile::LowRam => 4096,
+            InferencePerfProfile::Balanced | InferencePerfProfile::MaxSpeed => 8192,
+        };
+        self.chat.session.set_context_limit_tokens(limit);
+    }
+
+    /// Resolves the effective loopback LLM endpoint (`config.llm_upstream` or `127.0.0.1:8080`).
+    pub fn effective_llm_endpoint(&self) -> String {
+        self.config
+            .llm_upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_LOCAL_LLM_ENDPOINT)
+            .to_string()
     }
 
     pub fn with_models_dir(mut self, path: impl Into<PathBuf>) -> Self {
@@ -1615,6 +1790,152 @@ impl TuiApp {
                 self.guard_fallback_reason = fallback_reason;
                 self.status_message = Some(status_note);
             }
+            WorkerEvent::LlmHealthChecked {
+                online,
+                detail,
+                model_provenance_badge,
+                model_is_official,
+            } => {
+                self.chat.llm_online = Some(online);
+                self.chat.llm_status_note = detail;
+                self.chat.model_provenance_badge = model_provenance_badge;
+                self.chat.model_is_official = model_is_official;
+            }
+            WorkerEvent::ChatChunk {
+                delta,
+                ttft_ms,
+                decode_tok_per_sec,
+            } => {
+                if self.chat.is_streaming {
+                    self.chat.streaming_buffer.push_str(&delta);
+                    if ttft_ms.is_some() {
+                        self.chat.streaming_ttft_ms = ttft_ms;
+                    }
+                    if decode_tok_per_sec.is_some() {
+                        self.chat.streaming_tps = decode_tok_per_sec;
+                    }
+                    self.chat.llm_online = Some(true);
+                }
+            }
+            WorkerEvent::ChatComplete {
+                result,
+                updated_session,
+            } => {
+                if self.chat.wiped_while_streaming {
+                    self.chat.wiped_while_streaming = false;
+                    return;
+                }
+                self.chat.is_streaming = false;
+                wipe_ram_string(&mut self.chat.streaming_buffer);
+                self.chat.streaming_ttft_ms = None;
+                self.chat.streaming_tps = None;
+                self.chat.session = *updated_session;
+                self.chat.llm_online = Some(result.available);
+                if !result.available {
+                    self.chat.llm_status_note =
+                        "Offline — start local server with `vaegis llm start`".to_string();
+                } else {
+                    self.chat.llm_status_note = format!(
+                        "Online ({})",
+                        result.metrics.model.as_deref().unwrap_or("VAegis-4B")
+                    );
+                }
+
+                let guard_warning = if result.guard.flagged {
+                    Some(result.guard.note.clone())
+                } else {
+                    None
+                };
+                let ttft_str = result
+                    .metrics
+                    .ttft_ms
+                    .map(|v| format!("TTFT {:.0}ms", v))
+                    .unwrap_or_else(|| "TTFT n/a".to_string());
+                let tps_str = result
+                    .metrics
+                    .decode_tok_per_sec
+                    .map(|v| format!("{:.1} tok/s", v))
+                    .unwrap_or_else(|| "0.0 tok/s".to_string());
+                let cancel_suffix = if result.metrics.cancelled {
+                    " · CANCELLED"
+                } else if result.metrics.finish_reason.as_deref() == Some("length") {
+                    " · TRUNCATED (max_tokens — gửi \"tiếp tục\" để viết tiếp)"
+                } else {
+                    ""
+                };
+                let trimmed_suffix = if result.metrics.context_usage.trimmed_messages > 0 {
+                    format!(
+                        " · trimmed {} old msgs",
+                        result.metrics.context_usage.trimmed_messages
+                    )
+                } else {
+                    String::new()
+                };
+                let metrics_line = format!(
+                    "[{} | {} | Redactions: {}]{}{}",
+                    ttft_str,
+                    tps_str,
+                    result.metrics.redactions_applied,
+                    cancel_suffix,
+                    trimmed_suffix
+                );
+
+                let content = if result.assistant_reply.trim().is_empty() && result.metrics.cancelled
+                {
+                    "(generation cancelled by operator)".to_string()
+                } else {
+                    result.assistant_reply.clone()
+                };
+
+                self.chat.display_entries.push(TuiChatDisplayEntry {
+                    role: ChatRole::Assistant,
+                    content,
+                    guard_warning,
+                    guard_blocked: result.guard.blocked,
+                    citations: result.rag_citations.clone(),
+                    metrics_line: Some(metrics_line),
+                });
+                self.chat.follow_tail = true;
+
+                let blocked = result.guard.blocked;
+                let available = result.available;
+                let cancelled = result.metrics.cancelled;
+                self.chat.last_guard = Some(result.guard);
+                self.chat.last_citations = result.rag_citations;
+                self.chat.last_metrics = Some(result.metrics);
+
+                self.status_message = Some(if blocked {
+                    "Blocked by AI Guard (Strict Mode) — press [Ctrl+G] to allow isolated analysis"
+                        .to_string()
+                } else if !available {
+                    "Local 4B LLM offline — run `vaegis llm start` (loopback only, NET TX: 0 B)"
+                        .to_string()
+                } else if cancelled {
+                    "VAegis-4B stream cancelled cleanly (RAM-only, NET TX: 0 B)".to_string()
+                } else {
+                    "VAegis-4B reply complete (RAM-only, NET TX: 0 B)".to_string()
+                });
+            }
+            WorkerEvent::ChatError { error } => {
+                if self.chat.wiped_while_streaming {
+                    self.chat.wiped_while_streaming = false;
+                    return;
+                }
+                self.chat.is_streaming = false;
+                wipe_ram_string(&mut self.chat.streaming_buffer);
+                self.chat.streaming_ttft_ms = None;
+                self.chat.streaming_tps = None;
+                self.chat.display_entries.push(TuiChatDisplayEntry {
+                    role: ChatRole::Assistant,
+                    content: format!("[CHAT ERROR] {error}"),
+                    guard_warning: None,
+                    guard_blocked: false,
+                    citations: Vec::new(),
+                    metrics_line: None,
+                });
+                self.chat.follow_tail = true;
+                self.status_message = Some(format!("Chat error: {error}"));
+            }
         }
     }
 
@@ -1653,13 +1974,15 @@ impl TuiApp {
         match self.mode {
             TuiMode::Live => &self.live_items,
             TuiMode::Static => &self.static_items,
+            TuiMode::Chat => &[],
         }
     }
 
-    fn active_items_mut(&mut self) -> &mut Vec<TuiItem> {
+    fn active_items_mut(&mut self) -> Option<&mut Vec<TuiItem>> {
         match self.mode {
-            TuiMode::Live => &mut self.live_items,
-            TuiMode::Static => &mut self.static_items,
+            TuiMode::Live => Some(&mut self.live_items),
+            TuiMode::Static => Some(&mut self.static_items),
+            TuiMode::Chat => None,
         }
     }
 
@@ -2245,7 +2568,10 @@ impl TuiApp {
             Err(err) => format!("audit warning: {}", err),
         };
 
-        if let Some(target_item) = self.active_items_mut().get_mut(indices_idx) {
+        if let Some(target_item) = self
+            .active_items_mut()
+            .and_then(|items| items.get_mut(indices_idx))
+        {
             target_item.muted_in_baseline = true;
             target_item.false_positive = true;
             if let Some(ref mut raw) = target_item.raw_alert {
@@ -2269,13 +2595,480 @@ impl TuiApp {
         self.set_modal(ActiveModal::None);
     }
 
-    /// Processes a full `KeyEvent` including `Ctrl+C` quit and `Shift+Tab` reverse pane focus.
-    pub fn handle_key_event(&mut self, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
-        {
-            self.should_quit = true;
+    /// Switches to `[3:CHAT]` mode, focuses the input box, and triggers an async 4B `/health` check.
+    pub fn enter_chat_mode(&mut self) {
+        self.mode = TuiMode::Chat;
+        self.chat.input_focused = true;
+        self.chat.llm_health_check_requested = true;
+        self.status_message = Some(
+            "Switched to [3:CHAT] Air-Gapped VAegis-4B (RAM-only, NET TX: 0 B) — [Enter] Send | [Esc] Scroll/Unfocus"
+                .to_string(),
+        );
+    }
+
+    /// Attaches the currently selected `1:LIVE` or `2:STATIC` item as redacted security context,
+    /// switches to `[3:CHAT]`, focuses the input bar, and pre-fills a concise starter prompt (`A`).
+    pub fn ask_4b_about_selected_item(&mut self) {
+        let Some(item) = self.selected_item().cloned() else {
+            self.status_message = Some("No finding selected to ask VAegis-4B".to_string());
             return;
+        };
+
+        let mut ref_parts: Vec<String> = Vec::new();
+        if !item.id.trim().is_empty() {
+            ref_parts.push(item.id.clone());
+        }
+        if !item.cwe_id.trim().is_empty() {
+            ref_parts.push(item.cwe_id.clone());
+        }
+        if let Some(ref cve) = item.cve_id {
+            if !cve.trim().is_empty() {
+                ref_parts.push(cve.clone());
+            }
+        }
+        if let Some(ref mitre) = item.mitre_attack {
+            if !mitre.trim().is_empty() {
+                ref_parts.push(mitre.clone());
+            }
+        }
+        let reference_id = if ref_parts.is_empty() {
+            None
+        } else {
+            Some(ref_parts.join(" | "))
+        };
+
+        let file_or_anchor = if item.is_live {
+            let mut anchor_parts = Vec::new();
+            if let Some(ref sock) = item.ip_or_socket {
+                anchor_parts.push(sock.clone());
+            }
+            if let Some(ref dom) = item.domain {
+                anchor_parts.push(dom.clone());
+            }
+            if let Some(pid) = item.pid {
+                anchor_parts.push(format!("pid:{pid}"));
+            }
+            if anchor_parts.is_empty() {
+                Some(item.file_path.clone())
+            } else {
+                Some(anchor_parts.join(" · "))
+            }
+        } else {
+            Some(format!("{}:{}-{}", item.file_path, item.line_start, item.line_end))
+        };
+
+        let mut snippet_parts: Vec<String> = Vec::new();
+        if !item.code_lines.is_empty() {
+            snippet_parts.push(item.code_lines.join("\n"));
+        } else if let Some(ref q) = item.exact_quote {
+            if !q.trim().is_empty() {
+                snippet_parts.push(q.clone());
+            }
+        }
+        if !item.why_it_matters.trim().is_empty() {
+            snippet_parts.push(format!("Context: {}", item.why_it_matters.trim()));
+        }
+        if !item.unified_diff.trim().is_empty() {
+            snippet_parts.push(format!("Proposed Diff:\n{}", item.unified_diff.trim()));
+        } else if let Some(ref cmd) = item.suggested_containment_cmd {
+            if !cmd.trim().is_empty() {
+                snippet_parts.push(format!("Suggested Containment:\n{}", cmd.trim()));
+            }
+        }
+
+        let ctx = AttachedSecurityContext {
+            source_kind: item.source_kind.badge().to_string(),
+            title: item.title.clone(),
+            reference_id,
+            file_or_anchor,
+            snippet: snippet_parts.join("\n\n"),
+        };
+
+        let redactions = self
+            .chat
+            .session
+            .set_attached_context(ctx, self.chat.redact_secrets);
+        self.mode = TuiMode::Chat;
+        self.chat.input_focused = true;
+        self.chat.input_buffer =
+            "Explain root cause, exploit risk, and minimal safe fix for this finding.".to_string();
+        self.chat.llm_health_check_requested = true;
+        self.status_message = Some(format!(
+            "Attached {} to [3:CHAT] ({} secret(s) redacted) — press [Enter] to ask VAegis-4B",
+            item.id, redactions
+        ));
+    }
+
+    /// Submits the current `input_buffer` as a guarded local 4B chat turn.
+    pub fn submit_chat_input(&mut self) {
+        if self.chat.is_streaming {
+            self.status_message =
+                Some("VAegis-4B is streaming — press [Esc] to cancel first".to_string());
+            return;
+        }
+        let raw = self.chat.input_buffer.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let display_user = if self.chat.redact_secrets {
+            SecretRedactor::new().redact(&raw).0
+        } else {
+            raw.clone()
+        };
+
+        self.chat.display_entries.push(TuiChatDisplayEntry {
+            role: ChatRole::User,
+            content: display_user,
+            guard_warning: None,
+            guard_blocked: false,
+            citations: Vec::new(),
+            metrics_line: None,
+        });
+        wipe_ram_string(&mut self.chat.input_buffer);
+        self.chat.cancel_flag = Arc::new(AtomicBool::new(false));
+        self.chat.is_streaming = true;
+        self.chat.wiped_while_streaming = false;
+        wipe_ram_string(&mut self.chat.streaming_buffer);
+        self.chat.streaming_ttft_ms = None;
+        self.chat.streaming_tps = None;
+        self.chat.follow_tail = true;
+        self.chat.chat_send_requested = Some(raw);
+        self.status_message = Some(
+            "Streaming guarded turn from local loopback VAegis-4B (RAM-only, NET TX: 0 B)..."
+                .to_string(),
+        );
+    }
+
+    /// Cancels an active 4B generation stream via its `AtomicBool` cancel flag.
+    pub fn cancel_chat_stream(&mut self) {
+        self.chat.cancel_flag.store(true, Ordering::Relaxed);
+        self.chat.is_streaming = false;
+        self.status_message = Some("Cancelled active VAegis-4B stream".to_string());
+    }
+
+    /// Wipes all ephemeral RAM chat turns, display transcript, and attached context (`Ctrl+L`).
+    pub fn wipe_chat_ram(&mut self) {
+        self.chat.wipe_ram();
+        self.status_message = Some(
+            "Wiped 3:CHAT RAM session, transcript, and attached context (0 bytes persisted)"
+                .to_string(),
+        );
+    }
+
+    /// Toggles Offline Tantivy BM25 RAG grounding (`Ctrl+R`).
+    pub fn toggle_chat_rag(&mut self) {
+        self.chat.use_rag = !self.chat.use_rag;
+        self.status_message = Some(format!(
+            "3:CHAT Offline RAG (MITRE + VN 2026): {}",
+            if self.chat.use_rag { "ON" } else { "OFF" }
+        ));
+    }
+
+    /// Toggles deterministic Secret Redaction for chat turns (`Ctrl+P`).
+    pub fn toggle_chat_redaction(&mut self) {
+        self.chat.redact_secrets = !self.chat.redact_secrets;
+        self.status_message = Some(format!(
+            "3:CHAT Secret Redaction: {}",
+            if self.chat.redact_secrets { "ON" } else { "OFF" }
+        ));
+    }
+
+    /// Toggles Strict Guard mode (`STRICT BLOCK` vs `ISOLATE <untrusted_artifact>`, `Ctrl+G`).
+    pub fn toggle_chat_strict_guard(&mut self) {
+        self.chat.strict_guard = !self.chat.strict_guard;
+        self.status_message = Some(format!(
+            "3:CHAT Prompt Guard policy: {}",
+            if self.chat.strict_guard {
+                "STRICT BLOCK"
+            } else {
+                "ISOLATE <untrusted_artifact>"
+            }
+        ));
+    }
+
+    /// Detaches any attached finding context from the ephemeral RAM chat session (`Ctrl+X`).
+    pub fn detach_chat_context(&mut self) {
+        if self.chat.session.attached_context().is_some() {
+            self.chat.session.clear_attached_context();
+            self.status_message =
+                Some("Detached finding context from 3:CHAT RAM session".to_string());
+        } else {
+            self.status_message = Some("No attached finding context to detach".to_string());
+        }
+    }
+
+    fn switch_to_live_mode(&mut self) {
+        self.mode = TuiMode::Live;
+        self.selected_index = 0;
+        self.reasoning_scroll = 0;
+        self.detail_scroll = 0;
+        self.expanded_context = None;
+        if !self.live_items.is_empty()
+            || !self.static_items.is_empty()
+            || self.latest_harness_report.is_some()
+        {
+            self.ui_state = UiState::Populated;
+        }
+        self.sync_list_state();
+        let sock_n = self
+            .latest_harness_report
+            .as_ref()
+            .and_then(|r| r.sockets.as_ref())
+            .map(|s| s.total_observed)
+            .unwrap_or(0);
+        let proc_n = self
+            .latest_harness_report
+            .as_ref()
+            .and_then(|r| r.processes.as_ref())
+            .map(|p| p.total_observed)
+            .unwrap_or(0);
+        self.status_message = Some(format!(
+            "Switched to [1:LIVE] Host/Network ({} events | {} sockets | {} procs — [h] Host/SSH & Watch)",
+            self.live_items.len(),
+            sock_n,
+            proc_n
+        ));
+    }
+
+    fn switch_to_static_mode(&mut self) {
+        self.mode = TuiMode::Static;
+        self.selected_index = 0;
+        self.reasoning_scroll = 0;
+        self.detail_scroll = 0;
+        self.expanded_context = None;
+        if !self.live_items.is_empty() || !self.static_items.is_empty() {
+            self.ui_state = UiState::Populated;
+        }
+        self.sync_list_state();
+        self.status_message = Some(format!(
+            "Switched to [2:STATIC] Audit mode ({} findings)",
+            self.static_items.len()
+        ));
+    }
+
+    fn handle_chat_key(&mut self, code: KeyCode) {
+        if self.chat.input_focused {
+            match code {
+                KeyCode::Esc => {
+                    if self.chat.is_streaming {
+                        self.cancel_chat_stream();
+                    } else {
+                        self.chat.input_focused = false;
+                        self.status_message = Some(
+                            "Chat input unfocused — [j/k] scroll, [i/Enter] type, [1/2] Live/Static, [q] quit"
+                                .to_string(),
+                        );
+                    }
+                }
+                KeyCode::Enter => {
+                    self.submit_chat_input();
+                }
+                KeyCode::Backspace => {
+                    self.chat.input_buffer.pop();
+                }
+                KeyCode::Up => {
+                    self.chat.follow_tail = false;
+                    self.chat.scroll_offset = self.chat.scroll_offset.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    self.chat.scroll_offset = self
+                        .chat
+                        .scroll_offset
+                        .saturating_add(1)
+                        .min(self.chat.last_max_scroll);
+                    if self.chat.scroll_offset >= self.chat.last_max_scroll {
+                        self.chat.follow_tail = true;
+                    }
+                }
+                KeyCode::PageUp => {
+                    self.chat.follow_tail = false;
+                    self.chat.scroll_offset = self.chat.scroll_offset.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    self.chat.scroll_offset = self
+                        .chat
+                        .scroll_offset
+                        .saturating_add(8)
+                        .min(self.chat.last_max_scroll);
+                    if self.chat.scroll_offset >= self.chat.last_max_scroll {
+                        self.chat.follow_tail = true;
+                    }
+                }
+                KeyCode::Char(c)
+                    if !c.is_control() && self.chat.input_buffer.chars().count() < 4000 =>
+                {
+                    self.chat.input_buffer.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Unfocused 3:CHAT navigation & shortcuts
+        match code {
+            KeyCode::Char('q') => {
+                self.chat.cancel_flag.store(true, Ordering::Relaxed);
+                self.should_quit = true;
+            }
+            KeyCode::Char('i') | KeyCode::Enter => {
+                self.chat.input_focused = true;
+                self.status_message = Some(
+                    "Chat input focused — type message and press [Enter] to send, [Esc] to scroll"
+                        .to_string(),
+                );
+            }
+            KeyCode::Esc => {
+                if self.chat.is_streaming {
+                    self.cancel_chat_stream();
+                } else {
+                    self.status_message = Some(
+                        "Press [i] to type, [1/2] Live/Static, [Ctrl+L] wipe RAM, or [q] to quit"
+                            .to_string(),
+                    );
+                }
+            }
+            KeyCode::Char('1') => self.switch_to_live_mode(),
+            KeyCode::Char('2') => self.switch_to_static_mode(),
+            KeyCode::Char('3') => {
+                self.chat.input_focused = true;
+                self.chat.llm_health_check_requested = true;
+            }
+            KeyCode::Char('F') => self.open_fleet_matrix(),
+            KeyCode::Char('h') => self.open_host_watch_modal(),
+            KeyCode::Char('g') => {
+                self.set_modal(ActiveModal::QuarantineInspector {
+                    selected_idx: 0,
+                    scroll: 0,
+                });
+            }
+            KeyCode::Char('r') => {
+                self.set_modal(ActiveModal::RedactionSummary { scroll: 0 });
+            }
+            KeyCode::Char('d') => self.open_doctor_overlay(),
+            KeyCode::Char('s') => self.set_modal(ActiveModal::Settings),
+            KeyCode::Char('?') => self.set_modal(ActiveModal::Help),
+            KeyCode::Char('R') => {
+                self.chat.llm_health_check_requested = true;
+                self.status_message = Some(format!(
+                    "Probing local loopback 4B LLM health at {}...",
+                    self.effective_llm_endpoint()
+                ));
+            }
+            KeyCode::Char('c') => {
+                if let Some(last_assistant) = self
+                    .chat
+                    .display_entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.role == ChatRole::Assistant && !e.content.trim().is_empty())
+                {
+                    let payload = last_assistant.content.clone();
+                    let outcome = copy_to_clipboard(&payload, self.native_clipboard_enabled);
+                    self.pending_osc52 = Some(outcome.osc52_sequence);
+                    self.last_copied_patch = Some(payload);
+                    self.status_message = Some(format!(
+                        "Copied latest VAegis-4B reply via {} (read-only)",
+                        outcome.backend_label
+                    ));
+                } else {
+                    self.status_message = Some("No VAegis-4B reply yet to copy".to_string());
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.chat.scroll_offset = self
+                    .chat
+                    .scroll_offset
+                    .saturating_add(1)
+                    .min(self.chat.last_max_scroll);
+                if self.chat.scroll_offset >= self.chat.last_max_scroll {
+                    self.chat.follow_tail = true;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.chat.follow_tail = false;
+                self.chat.scroll_offset = self.chat.scroll_offset.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                self.chat.scroll_offset = self
+                    .chat
+                    .scroll_offset
+                    .saturating_add(10)
+                    .min(self.chat.last_max_scroll);
+                if self.chat.scroll_offset >= self.chat.last_max_scroll {
+                    self.chat.follow_tail = true;
+                }
+            }
+            KeyCode::PageUp => {
+                self.chat.follow_tail = false;
+                self.chat.scroll_offset = self.chat.scroll_offset.saturating_sub(10);
+            }
+            KeyCode::Home => {
+                self.chat.follow_tail = false;
+                self.chat.scroll_offset = 0;
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.chat.scroll_offset = self.chat.last_max_scroll;
+                self.chat.follow_tail = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Processes a full `KeyEvent` including `Ctrl+C` quit, `3:CHAT` Ctrl shortcuts, and `Shift+Tab`.
+    pub fn handle_key_event(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    if self.mode == TuiMode::Chat && self.chat.is_streaming {
+                        self.cancel_chat_stream();
+                    } else {
+                        self.chat.cancel_flag.store(true, Ordering::Relaxed);
+                        self.should_quit = true;
+                    }
+                    return;
+                }
+                KeyCode::Char('l') | KeyCode::Char('L')
+                    if self.mode == TuiMode::Chat
+                        && self.active_modal == ActiveModal::None
+                        && !self.filter_input_active =>
+                {
+                    self.wipe_chat_ram();
+                    return;
+                }
+                KeyCode::Char('r') | KeyCode::Char('R')
+                    if self.mode == TuiMode::Chat
+                        && self.active_modal == ActiveModal::None
+                        && !self.filter_input_active =>
+                {
+                    self.toggle_chat_rag();
+                    return;
+                }
+                KeyCode::Char('p') | KeyCode::Char('P')
+                    if self.mode == TuiMode::Chat
+                        && self.active_modal == ActiveModal::None
+                        && !self.filter_input_active =>
+                {
+                    self.toggle_chat_redaction();
+                    return;
+                }
+                KeyCode::Char('g') | KeyCode::Char('G')
+                    if self.mode == TuiMode::Chat
+                        && self.active_modal == ActiveModal::None
+                        && !self.filter_input_active =>
+                {
+                    self.toggle_chat_strict_guard();
+                    return;
+                }
+                KeyCode::Char('x') | KeyCode::Char('X')
+                    if self.mode == TuiMode::Chat
+                        && self.active_modal == ActiveModal::None
+                        && !self.filter_input_active =>
+                {
+                    self.detach_chat_context();
+                    return;
+                }
+                _ => {}
+            }
         }
         if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT) {
             self.handle_key(KeyCode::BackTab);
@@ -2286,7 +3079,30 @@ impl TuiApp {
 
     /// Processes mouse wheel scrolling and 3-pane left-click focus/selection.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.active_modal != ActiveModal::None || self.ui_state != UiState::Populated {
+        if self.active_modal != ActiveModal::None {
+            return;
+        }
+        if self.mode == TuiMode::Chat {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    self.chat.scroll_offset = self
+                        .chat
+                        .scroll_offset
+                        .saturating_add(3)
+                        .min(self.chat.last_max_scroll);
+                    if self.chat.scroll_offset >= self.chat.last_max_scroll {
+                        self.chat.follow_tail = true;
+                    }
+                }
+                MouseEventKind::ScrollUp => {
+                    self.chat.follow_tail = false;
+                    self.chat.scroll_offset = self.chat.scroll_offset.saturating_sub(3);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.ui_state != UiState::Populated {
             return;
         }
         let col = mouse.column;
@@ -2413,9 +3229,16 @@ impl TuiApp {
             return;
         }
 
+        // 2b. Air-gapped 3:CHAT workbench input/navigation
+        if self.mode == TuiMode::Chat {
+            self.handle_chat_key(code);
+            return;
+        }
+
         // 3. Standard workbench keybindings (Founder Decision #2 — zero collisions)
         match code {
             KeyCode::Char('q') => {
+                self.chat.cancel_flag.store(true, Ordering::Relaxed);
                 self.should_quit = true;
             }
             KeyCode::Esc => {
@@ -2443,51 +3266,16 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('1') => {
-                self.mode = TuiMode::Live;
-                self.selected_index = 0;
-                self.reasoning_scroll = 0;
-                self.detail_scroll = 0;
-                self.expanded_context = None;
-                if !self.live_items.is_empty()
-                    || !self.static_items.is_empty()
-                    || self.latest_harness_report.is_some()
-                {
-                    self.ui_state = UiState::Populated;
-                }
-                self.sync_list_state();
-                let sock_n = self
-                    .latest_harness_report
-                    .as_ref()
-                    .and_then(|r| r.sockets.as_ref())
-                    .map(|s| s.total_observed)
-                    .unwrap_or(0);
-                let proc_n = self
-                    .latest_harness_report
-                    .as_ref()
-                    .and_then(|r| r.processes.as_ref())
-                    .map(|p| p.total_observed)
-                    .unwrap_or(0);
-                self.status_message = Some(format!(
-                    "Switched to [1:LIVE] Host/Network ({} events | {} sockets | {} procs — [h] Host/SSH & Watch)",
-                    self.live_items.len(),
-                    sock_n,
-                    proc_n
-                ));
+                self.switch_to_live_mode();
             }
             KeyCode::Char('2') => {
-                self.mode = TuiMode::Static;
-                self.selected_index = 0;
-                self.reasoning_scroll = 0;
-                self.detail_scroll = 0;
-                self.expanded_context = None;
-                if !self.live_items.is_empty() || !self.static_items.is_empty() {
-                    self.ui_state = UiState::Populated;
-                }
-                self.sync_list_state();
-                self.status_message = Some(format!(
-                    "Switched to [2:STATIC] Audit mode ({} findings)",
-                    self.static_items.len()
-                ));
+                self.switch_to_static_mode();
+            }
+            KeyCode::Char('3') => {
+                self.enter_chat_mode();
+            }
+            KeyCode::Char('A') => {
+                self.ask_4b_about_selected_item();
             }
             KeyCode::Tab => {
                 self.active_pane = self.active_pane.next();
@@ -3632,6 +4420,8 @@ impl TuiApp {
                     current_idx - 1
                 };
                 self.config.perf_profile = VALID_PERF_PROFILES[next_idx].to_string();
+                let profile_str = self.config.perf_profile.clone();
+                self.sync_chat_profile_limit(&profile_str);
                 self.settings_dirty = true;
                 let label = match InferencePerfProfile::parse_str(&self.config.perf_profile) {
                     InferencePerfProfile::Balanced => "Balanced (FA+Q8 KV)",

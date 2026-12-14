@@ -3,6 +3,7 @@ import {
   BookOpen,
   Cpu,
   HardDrive,
+  MessageSquare,
   Network,
   Plug,
   ScanSearch,
@@ -29,6 +30,7 @@ export const NAV_ITEMS: NavItemConfig[] = [
   { id: "harness", labelKey: "nav.harness", shortcutKey: "5", icon: Network },
   { id: "knowledge", labelKey: "nav.knowledge", shortcutKey: "6", icon: BookOpen },
   { id: "system", labelKey: "nav.system", shortcutKey: "7", icon: Cpu },
+  { id: "chat", labelKey: "nav.chat", shortcutKey: "8", icon: MessageSquare },
 ];
 
 function formatNavShortcut(shortcutKey: string, osFamily: OsFamily): string {

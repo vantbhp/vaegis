@@ -3,8 +3,14 @@ import { CommandPalette } from "./components/CommandPalette";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { getSystemTelemetry, pickScanDirectory } from "./lib/ipc";
-import type { NavTab, SystemTelemetryResponse, ViewStatus } from "./lib/types";
+import type {
+  LocalChatAttachedContextDto,
+  NavTab,
+  SystemTelemetryResponse,
+  ViewStatus,
+} from "./lib/types";
 import { ApplianceView } from "./views/ApplianceView";
+import { ChatView } from "./views/ChatView";
 import { GuardView } from "./views/GuardView";
 import { HarnessView } from "./views/HarnessView";
 import { KnowledgeView } from "./views/KnowledgeView";
@@ -45,6 +51,7 @@ const SHORTCUT_TAB_MAP: Record<string, NavTab> = {
   "5": "harness",
   "6": "knowledge",
   "7": "system",
+  "8": "chat",
 };
 
 export function App() {
@@ -54,6 +61,11 @@ export function App() {
   const [demoScanTrigger, setDemoScanTrigger] = useState<number>(0);
   const [inspectLocalTrigger, setInspectLocalTrigger] = useState<number>(0);
   const [verifyVaultTrigger, setVerifyVaultTrigger] = useState<number>(0);
+  const [pendingChatContext, setPendingChatContext] =
+    useState<LocalChatAttachedContextDto | null>(null);
+  const [pendingChatPrompt, setPendingChatPrompt] = useState<string | null>(
+    null
+  );
   const [telemetry, setTelemetry] = useState<SystemTelemetryResponse | null>(
     null
   );
@@ -139,6 +151,20 @@ export function App() {
     setPendingScanPath(null);
   }, []);
 
+  const handleAskInChat = useCallback(
+    (ctx: LocalChatAttachedContextDto, starterPrompt?: string) => {
+      setPendingChatContext(ctx);
+      setPendingChatPrompt(starterPrompt ?? null);
+      setActiveTab("chat");
+    },
+    []
+  );
+
+  const handleConsumedPendingChat = useCallback(() => {
+    setPendingChatContext(null);
+    setPendingChatPrompt(null);
+  }, []);
+
   const handleTelemetryUpdated = useCallback(
     (next: SystemTelemetryResponse) => {
       setTelemetry(next);
@@ -200,6 +226,7 @@ export function App() {
                 initialScanPath={pendingScanPath}
                 demoScanTrigger={demoScanTrigger}
                 onConsumedInitialPath={handleConsumedInitialPath}
+                onAskInChat={handleAskInChat}
               />
             </div>
 
@@ -227,7 +254,10 @@ export function App() {
               }
               hidden={activeTab !== "harness"}
             >
-              <HarnessView inspectLocalTrigger={inspectLocalTrigger} />
+              <HarnessView
+                inspectLocalTrigger={inspectLocalTrigger}
+                onAskInChat={handleAskInChat}
+              />
             </div>
 
             <div
@@ -249,6 +279,20 @@ export function App() {
                 telemetry={telemetry}
                 verifyVaultTrigger={verifyVaultTrigger}
                 onTelemetryUpdated={handleTelemetryUpdated}
+              />
+            </div>
+
+            <div
+              className={
+                activeTab === "chat" ? "tab-panel" : "tab-panel-hidden"
+              }
+              hidden={activeTab !== "chat"}
+            >
+              <ChatView
+                isActive={activeTab === "chat"}
+                pendingContext={pendingChatContext}
+                pendingPrompt={pendingChatPrompt}
+                onConsumedPending={handleConsumedPendingChat}
               />
             </div>
           </div>

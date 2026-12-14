@@ -12,6 +12,8 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing_subscriber::EnvFilter;
 use vaegis_core::tui::TuiMode;
@@ -20,24 +22,27 @@ use vaegis_core::{
     audit_dependencies, audit_iac_directory, audit_iac_file,
     audit_mcp_and_agent_configs_with_policy, build_launcher_plan_with_profile, canonical_rule_id,
     check_kev_catalog_freshness, check_outdated_online, compute_file_sha256, compute_fit_plan,
-    default_platform_paths, detect_performance_cores, discover_local_models,
-    discover_ssh_config_hosts, doctor_check, export_cyclonedx_sbom, export_report_html,
-    export_sarif_with_blind_spots, generate_vps_ro_setup_script, generate_watch_systemd_unit,
-    get_config_value, is_strict_loopback_http_url, load_baseline, load_effective_config,
-    load_effective_config_with_env, load_fleet_inventory, probe_local_llm_health,
-    read_audit_entries, remove_fleet_host, run_fleet_harness, run_harness, run_interactive_tui,
-    save_baseline_atomic, save_config, save_fleet_inventory_atomic, select_profile, serve_proxy,
-    set_config_value, sha256_hex, sort_alerts_by_priority, test_ssh_connection,
-    update_advisory_snapshot_online, upsert_fleet_host, validate_webhook_url,
-    validate_weight_extension, verify_audit_chain, verify_weight_artifact, AiGuardConfig,
-    AiGuardEngine, AlertTier, AuditEventInput, AuditLogEntry, BaselineEntry, BaselineStore,
-    DepsAuditReport, DeterministicScanner, DoctorReport, FitPill, FleetHostEntry, FleetHostStatus,
-    FleetReport, GuardEngineMode, GuardError, HardwareFitPlan, HarnessConfig, HarnessReport,
-    HarnessVerificationStatus, InferencePerfProfile, KevFreshnessStatus, LoadedConfig,
-    LocalLlmHealth, PlatformPaths, ProxyConfig, ScanOptions, ScanSummary,
-    SecretRedactor, Severity, TelemetrySnapshot, Tier, TuiApp, VaegisConfig, VerifiedAlert,
-    WeightFormat, WeightSecurityError, DEFAULT_FLEET_CONCURRENCY, FORBIDDEN_PICKLE_EXTENSIONS,
-    GENESIS_PREV_HASH, PINNED_GUARD_ONNX_FILENAME, PINNED_GUARD_ONNX_SHA256,
+    default_platform_paths, default_vn_compliance_docs, detect_performance_cores,
+    discover_local_models, discover_ssh_config_hosts, doctor_check, export_cyclonedx_sbom,
+    export_report_html, export_sarif_with_blind_spots, generate_vps_ro_setup_script,
+    generate_watch_systemd_unit, get_config_value, is_strict_loopback_http_url, load_baseline,
+    load_effective_config, load_effective_config_with_env, load_fleet_inventory,
+    probe_local_llm_health, read_audit_entries, remove_fleet_host, run_fleet_harness, run_harness,
+    run_interactive_tui, save_baseline_atomic, save_config, save_fleet_inventory_atomic,
+    select_profile, serve_proxy, set_config_value, sha256_hex, sort_alerts_by_priority,
+    stream_guarded_chat_turn, test_ssh_connection, update_advisory_snapshot_online,
+    upsert_fleet_host, validate_webhook_url, validate_weight_extension, verify_audit_chain,
+    verify_weight_artifact, AiGuardConfig, AiGuardEngine, AlertTier, AttachedSecurityContext,
+    AuditEventInput, AuditLogEntry, BaselineEntry, BaselineStore, ChatGuardSummary,
+    ChatRagCitation, ChatTurnMetrics, ChatTurnOptions, ChatTurnResult, DepsAuditReport,
+    DeterministicScanner, DoctorReport, EphemeralChatSession, FitPill, FleetHostEntry,
+    FleetHostStatus, FleetReport, GuardEngineMode, GuardError, HardwareFitPlan, HarnessConfig,
+    HarnessReport, HarnessVerificationStatus, InferencePerfProfile, KevFreshnessStatus,
+    LoadedConfig, LocalLlmHealth, OfflineRagIndex, PlatformPaths, ProxyConfig, ScanOptions,
+    ScanSummary, SecretRedactor, Severity, TelemetrySnapshot, Tier, TuiApp, VaegisConfig,
+    VerifiedAlert, WeightFormat, WeightSecurityError, DEFAULT_FLEET_CONCURRENCY,
+    DEFAULT_LOCAL_LLM_ENDPOINT, FORBIDDEN_PICKLE_EXTENSIONS, GENESIS_PREV_HASH,
+    MAX_CHAT_ATTACHMENT_BYTES, PINNED_GUARD_ONNX_FILENAME, PINNED_GUARD_ONNX_SHA256,
     PINNED_GUARD_TOKENIZER_SHA256, VALID_ACTOR_MODES, VALID_CONFIG_KEYS, VALID_PERF_PROFILES,
 };
 
@@ -460,6 +465,35 @@ enum Commands {
         #[command(subcommand)]
         action: LlmCommands,
     },
+    /// Air-gapped, RAM-only defensive security & compliance chat with local 4B LLM (NET TX: 0 B).
+    Chat {
+        /// Optional one-shot prompt (joined with spaces; omit on TTY for interactive REPL or pipe stdin).
+        prompt: Vec<String>,
+        /// Optional read-only file attachment (symlinks rejected, capped at 64 KiB, redacted in RAM).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Opt-in: auto-start local loopback llama-server (if not already running) and stop cleanly on exit.
+        #[arg(long = "auto-llm", default_value_t = false)]
+        auto_llm: bool,
+        /// Optional strict-loopback LLM endpoint override (defaults to config llm_upstream or http://127.0.0.1:8080).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Disable offline Tantivy BM25 RAG citations (MITRE ATT&CK & VN 2026 compliance).
+        #[arg(long = "no-rag", default_value_t = false)]
+        no_rag: bool,
+        /// Disable Layer-1 input/output secret & PII redaction.
+        #[arg(long = "no-redact", default_value_t = false)]
+        no_redact: bool,
+        /// Hard-block flagged prompt injections instead of warning + `<untrusted_artifact>` isolation.
+        #[arg(long = "strict-guard", default_value_t = false)]
+        strict_guard: bool,
+        /// Maximum output tokens per assistant turn (default: 2048).
+        #[arg(long = "max-tokens", default_value_t = 2048)]
+        max_tokens: u32,
+        /// Emit structured JSON output for one-shot or piped mode (available, assistant_reply, guard, rag_citations, metrics).
+        #[arg(long)]
+        json: bool,
+    },
     /// Run Basalt-style local inference benchmarks for CPU ONNX Guard and/or loopback 4B LLM (0 B external egress).
     Bench {
         /// Benchmark Layer-2 CPU Prompt Guard (cold load, warm p50/p95, ~2k-token multi-window, LRU cache hit).
@@ -844,6 +878,10 @@ struct LlmStartOutput {
     engine_kind: String,
     endpoint: String,
     model_path: Option<String>,
+    model_provenance: String,
+    model_provenance_badge: String,
+    model_sha256: Option<String>,
+    require_verified_models: bool,
     perf_profile: String,
     perf_profile_label: String,
     perf_threads: usize,
@@ -873,6 +911,10 @@ struct LlmStatusOutput {
     perf_profile: String,
     configured_llm_model: Option<String>,
     discovered_llm_model: Option<String>,
+    model_provenance: String,
+    model_provenance_badge: String,
+    model_sha256: Option<String>,
+    require_verified_models: bool,
     models_dir: String,
     net_tx_bytes: u64,
 }
@@ -1887,14 +1929,23 @@ async fn start_managed_local_llm(
     let existing = probe_local_llm_health(&endpoint);
     if existing.ready {
         let existing_pid = read_pid_file(&pid_path).ok().flatten().filter(|&p| is_process_alive(p));
+        let resolved_opt = resolve_effective_llm_model(explicit_model, cfg, eff_models_dir);
+        let (prov_status, prov_badge, prov_sha) = resolved_opt
+            .as_deref()
+            .and_then(|p| vaegis_core::classify_llm_gguf_provenance(p).ok())
+            .map(|pr| (pr.status.as_str().to_string(), pr.badge_label, pr.sha256))
+            .unwrap_or_else(|| ("missing".to_string(), "UNVERIFIED / EXTERNAL".to_string(), None));
         return Ok(ManagedLlmLaunchOutcome {
             output: LlmStartOutput {
                 status: "already_running".to_string(),
                 already_running: true,
                 engine_kind: existing.engine_kind,
                 endpoint,
-                model_path: resolve_effective_llm_model(explicit_model, cfg, eff_models_dir)
-                    .map(|p| p.display().to_string()),
+                model_path: resolved_opt.map(|p| p.display().to_string()),
+                model_provenance: prov_status,
+                model_provenance_badge: prov_badge,
+                model_sha256: prov_sha,
+                require_verified_models: cfg.require_verified_models,
                 perf_profile: profile.as_str().to_string(),
                 perf_profile_label: profile.display_label().to_string(),
                 perf_threads,
@@ -1915,14 +1966,23 @@ async fn start_managed_local_llm(
             let probe = probe_local_llm_health(&endpoint);
             if probe.ready {
                 let existing_pid = read_pid_file(&pid_path).ok().flatten().filter(|&p| is_process_alive(p));
+                let resolved_opt = resolve_effective_llm_model(explicit_model, cfg, eff_models_dir);
+                let (prov_status, prov_badge, prov_sha) = resolved_opt
+                    .as_deref()
+                    .and_then(|p| vaegis_core::classify_llm_gguf_provenance(p).ok())
+                    .map(|pr| (pr.status.as_str().to_string(), pr.badge_label, pr.sha256))
+                    .unwrap_or_else(|| ("missing".to_string(), "UNVERIFIED / EXTERNAL".to_string(), None));
                 return Ok(ManagedLlmLaunchOutcome {
                     output: LlmStartOutput {
                         status: "already_running".to_string(),
                         already_running: true,
                         engine_kind: probe.engine_kind,
                         endpoint,
-                        model_path: resolve_effective_llm_model(explicit_model, cfg, eff_models_dir)
-                            .map(|p| p.display().to_string()),
+                        model_path: resolved_opt.map(|p| p.display().to_string()),
+                        model_provenance: prov_status,
+                        model_provenance_badge: prov_badge,
+                        model_sha256: prov_sha,
+                        require_verified_models: cfg.require_verified_models,
                         perf_profile: profile.as_str().to_string(),
                         perf_profile_label: profile.display_label().to_string(),
                         perf_threads,
@@ -1962,6 +2022,19 @@ async fn start_managed_local_llm(
             "local LLM requires a '.gguf' model artifact, got '.{}' at '{}'",
             fmt.as_str(),
             gguf_path.display()
+        );
+    }
+
+    let provenance = vaegis_core::classify_llm_gguf_provenance(&gguf_path)
+        .with_context(|| format!("failed to verify SHA-256 provenance of '{}'", gguf_path.display()))?;
+    if cfg.require_verified_models
+        && provenance.status != vaegis_core::ModelProvenanceStatus::OfficialVerified
+    {
+        bail!(
+            "policy refusal (require_verified_models = true): '{}' is {} (sha256: {}). Only official vantbhp/VAegis-4B-Looped GGUF artifacts are permitted when require_verified_models is enabled.",
+            gguf_path.display(),
+            provenance.badge_label,
+            provenance.sha256.as_deref().unwrap_or("unknown")
         );
     }
 
@@ -2075,6 +2148,10 @@ async fn start_managed_local_llm(
             engine_kind: health.engine_kind,
             endpoint,
             model_path: Some(gguf_path.display().to_string()),
+            model_provenance: provenance.status.as_str().to_string(),
+            model_provenance_badge: provenance.badge_label,
+            model_sha256: provenance.sha256,
+            require_verified_models: cfg.require_verified_models,
             perf_profile: profile.as_str().to_string(),
             perf_profile_label: profile.display_label().to_string(),
             perf_threads,
@@ -2132,6 +2209,785 @@ fn stop_managed_local_llm(paths: &PlatformPaths, port_hint: Option<u16>) -> Resu
         detail,
         net_tx_bytes: 0,
     })
+}
+
+const CHAT_OFFLINE_HINT: &str = "Run 'vaegis llm start' or 'vaegis chat --auto-llm'";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChatCliJsonOutput {
+    available: bool,
+    assistant_reply: String,
+    guard: ChatGuardSummary,
+    rag_citations: Vec<ChatRagCitation>,
+    metrics: ChatTurnMetrics,
+    ram_only: bool,
+    net_tx_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attached_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+fn read_bounded_reader<R: Read>(reader: R, max_bytes: usize) -> Result<(String, bool)> {
+    let mut buf = Vec::new();
+    reader
+        .take((max_bytes.saturating_add(1)) as u64)
+        .read_to_end(&mut buf)?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    Ok((text, truncated))
+}
+
+fn load_chat_file_attachment(path: &Path) -> Result<(AttachedSecurityContext, usize, bool)> {
+    reject_symlink_path(path)?;
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect --file '{}'", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing symlink path for chat file attachment: '{}'",
+            path.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!("chat attachment is not a regular file: '{}'", path.display());
+    }
+    let file = File::open(path)
+        .with_context(|| format!("failed to open chat file attachment '{}'", path.display()))?;
+    let (content, truncated) = read_bounded_reader(file, MAX_CHAT_ATTACHMENT_BYTES)?;
+    let byte_len = content.len();
+    let title = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| path.display().to_string());
+    let ctx = AttachedSecurityContext {
+        source_kind: "FILE".to_string(),
+        title,
+        reference_id: None,
+        file_or_anchor: Some(path.display().to_string()),
+        snippet: content,
+    };
+    Ok((ctx, byte_len, truncated))
+}
+
+fn init_chat_rag_index(snapshot_dir: Option<&Path>) -> Option<OfflineRagIndex> {
+    if let Some(dir) = snapshot_dir {
+        if let Ok(idx) = OfflineRagIndex::open_or_build_from_snapshot(dir) {
+            return Some(idx);
+        }
+    }
+    OfflineRagIndex::build_in_ram(default_vn_compliance_docs()).ok()
+}
+
+fn format_chat_metrics_footer(result: &ChatTurnResult) -> String {
+    let ttft = result
+        .metrics
+        .ttft_ms
+        .map(|ms| format!("{ms:.1}ms"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let tps = result
+        .metrics
+        .decode_tok_per_sec
+        .map(|v| format!("{v:.1} tok/s"))
+        .unwrap_or_else(|| "n/a tok/s".to_string());
+    let ctx = &result.metrics.context_usage;
+    let cancel_tag = if result.metrics.cancelled {
+        " | CANCELLED"
+    } else if result.metrics.finish_reason.as_deref() == Some("length") {
+        " | TRUNCATED (max_tokens)"
+    } else {
+        ""
+    };
+    format!(
+        "[TTFT {ttft} | {tps} | CTX {}/{} ({}%) | Guard: {} | Redactions: {}{cancel_tag}]",
+        ctx.used_tokens,
+        ctx.limit_tokens,
+        ctx.percent_used,
+        result.guard.note,
+        result.metrics.redactions_applied
+    )
+}
+
+fn format_chat_rag_footer(citations: &[ChatRagCitation]) -> Option<String> {
+    if citations.is_empty() {
+        return None;
+    }
+    let ids: Vec<&str> = citations.iter().map(|c| c.id.as_str()).collect();
+    Some(format!("[RAG Citations: {}]", ids.join(", ")))
+}
+
+fn build_chat_json_output(
+    result: ChatTurnResult,
+    attached_source: Option<String>,
+    auto_llm: bool,
+) -> ChatCliJsonOutput {
+    let hint = if !result.available && !auto_llm {
+        Some(CHAT_OFFLINE_HINT.to_string())
+    } else {
+        None
+    };
+    ChatCliJsonOutput {
+        available: result.available,
+        assistant_reply: result.assistant_reply,
+        guard: result.guard,
+        rag_citations: result.rag_citations,
+        metrics: result.metrics,
+        ram_only: true,
+        net_tx_bytes: 0,
+        attached_source,
+        hint,
+    }
+}
+
+fn prepare_one_shot_prompt_and_context(
+    session: &mut EphemeralChatSession,
+    prompt_args: &[String],
+    piped_stdin: Option<&str>,
+    file_attachment: Option<&Path>,
+    redact_secrets: bool,
+) -> Result<(String, Option<String>)> {
+    if let Some(path) = file_attachment {
+        let (ctx, _bytes, _truncated) = load_chat_file_attachment(path)?;
+        session.set_attached_context(ctx, redact_secrets);
+    }
+
+    let arg_prompt = prompt_args.join(" ").trim().to_string();
+    let stdin_trimmed = piped_stdin.map(str::trim).unwrap_or("");
+
+    let user_prompt = if !arg_prompt.is_empty() {
+        if !stdin_trimmed.is_empty() {
+            if session.attached_context().is_none() {
+                let stdin_ctx = AttachedSecurityContext {
+                    source_kind: "STDIN".to_string(),
+                    title: "Piped stdin context".to_string(),
+                    reference_id: None,
+                    file_or_anchor: Some("stdin".to_string()),
+                    snippet: stdin_trimmed.to_string(),
+                };
+                session.set_attached_context(stdin_ctx, redact_secrets);
+                arg_prompt
+            } else {
+                format!("{arg_prompt}\n\n[Piped STDIN Context]\n{stdin_trimmed}")
+            }
+        } else {
+            arg_prompt
+        }
+    } else if !stdin_trimmed.is_empty() {
+        stdin_trimmed.to_string()
+    } else {
+        bail!(
+            "no prompt provided; pass a prompt argument, pipe stdin, or run on a TTY for interactive chat"
+        );
+    };
+
+    let attached_source = session
+        .attached_context()
+        .map(|ctx| format!("{}:{}", ctx.source_kind, ctx.title));
+    Ok((user_prompt, attached_source))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_one_shot_chat_result<W: Write, E: Write>(
+    result: &ChatTurnResult,
+    attached_source: Option<String>,
+    auto_llm: bool,
+    json_mode: bool,
+    printed_any: bool,
+    out_writer: &mut W,
+    err_writer: &mut E,
+) -> Result<u8> {
+    if json_mode {
+        let payload = build_chat_json_output(result.clone(), attached_source, auto_llm);
+        writeln!(out_writer, "{}", serde_json::to_string_pretty(&payload)?)?;
+        out_writer.flush()?;
+    } else if !result.available {
+        if printed_any {
+            writeln!(out_writer)?;
+            out_writer.flush()?;
+        }
+        writeln!(err_writer, "  [OFFLINE] {}", result.assistant_reply)?;
+        if !auto_llm {
+            writeln!(err_writer, "  [HINT] {CHAT_OFFLINE_HINT}")?;
+        }
+        err_writer.flush()?;
+    } else {
+        if printed_any {
+            writeln!(out_writer)?;
+            out_writer.flush()?;
+        } else if !result.assistant_reply.is_empty() {
+            writeln!(out_writer, "{}", result.assistant_reply)?;
+            out_writer.flush()?;
+        }
+        if result.guard.wrapped_untrusted {
+            writeln!(err_writer, "  [AI GUARD WARNING] {}", result.guard.note)?;
+        }
+        writeln!(err_writer, "{}", format_chat_metrics_footer(result))?;
+        if let Some(rag_line) = format_chat_rag_footer(&result.rag_citations) {
+            writeln!(err_writer, "{rag_line}")?;
+        }
+        err_writer.flush()?;
+    }
+
+    Ok(if result.available {
+        EXIT_OK
+    } else {
+        EXIT_ERROR
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn execute_one_shot_chat_sync<W: Write, E: Write>(
+    session: &mut EphemeralChatSession,
+    prompt_args: &[String],
+    piped_stdin: Option<&str>,
+    file_attachment: Option<&Path>,
+    options: &ChatTurnOptions,
+    guard_engine: Option<&AiGuardEngine>,
+    rag_index: Option<&OfflineRagIndex>,
+    cancel_flag: &AtomicBool,
+    auto_llm: bool,
+    json_mode: bool,
+    out_writer: &mut W,
+    err_writer: &mut E,
+) -> Result<(u8, ChatTurnResult)> {
+    let (user_prompt, attached_source) = prepare_one_shot_prompt_and_context(
+        session,
+        prompt_args,
+        piped_stdin,
+        file_attachment,
+        options.redact_secrets,
+    )?;
+
+    let mut printed_any = false;
+    let result = stream_guarded_chat_turn(
+        session,
+        &user_prompt,
+        options,
+        guard_engine,
+        rag_index,
+        cancel_flag,
+        |chunk| {
+            if !json_mode && !chunk.delta.is_empty() {
+                let _ = write!(out_writer, "{}", chunk.delta);
+                let _ = out_writer.flush();
+                printed_any = true;
+            }
+        },
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+
+    let exit_code = render_one_shot_chat_result(
+        &result,
+        attached_source,
+        auto_llm,
+        json_mode,
+        printed_any,
+        out_writer,
+        err_writer,
+    )?;
+
+    // Enforce ephemeral RAM-only cleanup immediately after one-shot completion.
+    session.clear();
+    Ok((exit_code, result))
+}
+
+async fn ensure_auto_llm_for_chat(
+    paths: &PlatformPaths,
+    eff_cfg: &VaegisConfig,
+    eff_models_dir: &Path,
+    target_endpoint: &str,
+    profile: InferencePerfProfile,
+) -> Result<(String, Option<AutoLlmCleanupGuard>)> {
+    let target_port = extract_loopback_port(target_endpoint)?;
+    let health = probe_local_llm_health(target_endpoint);
+    if health.ready {
+        eprintln!(
+            "  [AUTO-LLM] Reusing running loopback {} at {}",
+            health.engine_kind, target_endpoint
+        );
+        return Ok((target_endpoint.to_string(), None));
+    }
+
+    eprintln!(
+        "  [AUTO-LLM] Starting local loopback llama-server on 127.0.0.1:{target_port} (profile={})...",
+        profile.as_str()
+    );
+    let launch = start_managed_local_llm(
+        paths,
+        eff_cfg,
+        eff_models_dir,
+        None,
+        target_port,
+        profile,
+        false,
+    )
+    .await?;
+
+    let cleanup_guard = launch.spawned_pid.map(|pid| {
+        eprintln!(
+            "  [AUTO-LLM] Ready ({}) at {} (pid={pid}; will stop cleanly on exit)",
+            launch.output.engine_kind, launch.output.endpoint
+        );
+        AutoLlmCleanupGuard {
+            pid,
+            pid_path: paths.llm_pid_file_path(),
+            stopped: false,
+        }
+    });
+    Ok((launch.output.endpoint, cleanup_guard))
+}
+
+async fn run_cancellable_chat_turn(
+    mut session: EphemeralChatSession,
+    prompt: String,
+    options: ChatTurnOptions,
+    guard_engine: Option<Arc<AiGuardEngine>>,
+    rag_index: Option<Arc<OfflineRagIndex>>,
+    stream_to_stdout: bool,
+) -> Result<(EphemeralChatSession, std::result::Result<ChatTurnResult, String>, bool)> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel_flag);
+    let mut handle = tokio::task::spawn_blocking(move || {
+        let mut printed_any = false;
+        let res = stream_guarded_chat_turn(
+            &mut session,
+            &prompt,
+            &options,
+            guard_engine.as_deref(),
+            rag_index.as_deref(),
+            &cancel_worker,
+            |chunk| {
+                if stream_to_stdout && !chunk.delta.is_empty() {
+                    print!("{}", chunk.delta);
+                    let _ = io::stdout().flush();
+                    printed_any = true;
+                }
+            },
+        );
+        (session, res, printed_any)
+    });
+
+    let join_out = loop {
+        tokio::select! {
+            res = &mut handle => break res,
+            sig = tokio::signal::ctrl_c() => {
+                if sig.is_ok() {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+    .map_err(|e| anyhow!("chat worker task failed: {e}"))?;
+
+    Ok(join_out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatReplCommandOutcome {
+    Continue,
+    Exit,
+}
+
+fn parse_on_off_toggle(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Some(true),
+        "off" | "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_chat_slash_command<W: Write>(
+    line: &str,
+    session: &mut EphemeralChatSession,
+    options: &mut ChatTurnOptions,
+    rag_index: &mut Option<Arc<OfflineRagIndex>>,
+    snapshot_dir: Option<&Path>,
+    endpoint: &str,
+    profile: InferencePerfProfile,
+    guard_label: &str,
+    writer: &mut W,
+) -> Result<ChatReplCommandOutcome> {
+    let trimmed = line.trim();
+    let (cmd, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((c, r)) => (c.to_ascii_lowercase(), r.trim()),
+        None => (trimmed.to_ascii_lowercase(), ""),
+    };
+
+    match cmd.as_str() {
+        "/exit" | "/quit" => {
+            session.clear();
+            writeln!(writer, "[RAM session wiped] Exiting VAegis Security Chat.")?;
+            writer.flush()?;
+            return Ok(ChatReplCommandOutcome::Exit);
+        }
+        "/clear" => {
+            session.clear();
+            writeln!(
+                writer,
+                "[RAM session wiped] Cleared conversation turns and attached context."
+            )?;
+        }
+        "/help" => {
+            writeln!(writer, "Available slash commands:")?;
+            writeln!(
+                writer,
+                "  /file <path>      Attach a read-only file (<=64 KiB, symlinks rejected; '/file clear' detaches)"
+            )?;
+            writeln!(
+                writer,
+                "  /rag on|off       Toggle offline Tantivy BM25 RAG citations"
+            )?;
+            writeln!(
+                writer,
+                "  /redact on|off    Toggle Layer-1 input/output secret redaction"
+            )?;
+            writeln!(
+                writer,
+                "  /strict on|off    Toggle hard-block Strict Guard mode"
+            )?;
+            writeln!(
+                writer,
+                "  /status           Show endpoint health, Guard/RAG/Redact/Strict & RAM context usage"
+            )?;
+            writeln!(
+                writer,
+                "  /clear            Wipe conversation history & attached context from RAM"
+            )?;
+            writeln!(writer, "  /help             Show this command reference")?;
+            writeln!(writer, "  /exit, /quit      Wipe RAM session and exit")?;
+        }
+        "/rag" => {
+            if let Some(enabled) = parse_on_off_toggle(rest) {
+                options.use_rag = enabled;
+                if enabled && rag_index.is_none() {
+                    *rag_index = init_chat_rag_index(snapshot_dir).map(Arc::new);
+                }
+                let docs = rag_index.as_ref().map(|r| r.doc_count()).unwrap_or(0);
+                writeln!(
+                    writer,
+                    "[RAG: {} ({} offline docs)]",
+                    if options.use_rag { "ON" } else { "OFF" },
+                    docs
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "Usage: /rag on|off (currently {})",
+                    if options.use_rag { "ON" } else { "OFF" }
+                )?;
+            }
+        }
+        "/redact" => {
+            if let Some(enabled) = parse_on_off_toggle(rest) {
+                options.redact_secrets = enabled;
+                writeln!(
+                    writer,
+                    "[Secret Redaction: {}]",
+                    if options.redact_secrets { "ON" } else { "OFF" }
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "Usage: /redact on|off (currently {})",
+                    if options.redact_secrets { "ON" } else { "OFF" }
+                )?;
+            }
+        }
+        "/strict" => {
+            if let Some(enabled) = parse_on_off_toggle(rest) {
+                options.strict_guard = enabled;
+                writeln!(
+                    writer,
+                    "[Strict Guard: {}]",
+                    if options.strict_guard {
+                        "ON (hard-block flagged prompt injections)"
+                    } else {
+                        "OFF (warn + <untrusted_artifact> isolation)"
+                    }
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "Usage: /strict on|off (currently {})",
+                    if options.strict_guard { "ON" } else { "OFF" }
+                )?;
+            }
+        }
+        "/file" => {
+            if rest.is_empty() {
+                if let Some(ctx) = session.attached_context() {
+                    writeln!(
+                        writer,
+                        "Attached: [{}] {} (use '/file <path>' to replace or '/file clear' to detach)",
+                        ctx.source_kind, ctx.title
+                    )?;
+                } else {
+                    writeln!(writer, "Usage: /file <path> (or '/file clear')")?;
+                }
+            } else if rest.eq_ignore_ascii_case("clear") || rest.eq_ignore_ascii_case("off") {
+                session.clear_attached_context();
+                writeln!(writer, "[Attached context cleared from RAM]")?;
+            } else {
+                match load_chat_file_attachment(Path::new(rest)) {
+                    Ok((ctx, byte_len, truncated)) => {
+                        let title = ctx.title.clone();
+                        let redactions = session.set_attached_context(ctx, options.redact_secrets);
+                        let trunc_note = if truncated {
+                            " [truncated to 64 KiB]"
+                        } else {
+                            ""
+                        };
+                        writeln!(
+                            writer,
+                            "[Attached FILE: {title} ({byte_len} bytes{trunc_note}, redactions: {redactions})]"
+                        )?;
+                    }
+                    Err(err) => {
+                        writeln!(writer, "[FILE ERROR] {err:#}")?;
+                    }
+                }
+            }
+        }
+        "/status" => {
+            let health = probe_local_llm_health(endpoint);
+            let ep_state = if health.ready {
+                format!("ONLINE ({})", health.engine_kind)
+            } else if health.reachable {
+                format!("STARTING ({})", health.engine_kind)
+            } else {
+                "OFFLINE".to_string()
+            };
+            let usage = session.current_context_usage();
+            let rag_docs = rag_index.as_ref().map(|r| r.doc_count()).unwrap_or(0);
+            writeln!(writer, "Endpoint : {endpoint} [{ep_state}]")?;
+            writeln!(
+                writer,
+                "Profile  : {} | CTX: {}/{} ({}%) | Turns in RAM: {}",
+                profile.as_str(),
+                usage.used_tokens,
+                usage.limit_tokens,
+                usage.percent_used,
+                session.turn_count()
+            )?;
+            writeln!(
+                writer,
+                "Pipeline : Guard={guard_label} | RAG={} ({rag_docs} docs) | Redact={} | Strict={}",
+                if options.use_rag { "ON" } else { "OFF" },
+                if options.redact_secrets { "ON" } else { "OFF" },
+                if options.strict_guard { "ON" } else { "OFF" },
+            )?;
+            if let Some(ctx) = session.attached_context() {
+                writeln!(writer, "Attached : [{}] {}", ctx.source_kind, ctx.title)?;
+            } else {
+                writeln!(writer, "Attached : none")?;
+            }
+        }
+        _ => {
+            writeln!(
+                writer,
+                "Unknown command '{cmd}'. Type /help for available commands."
+            )?;
+        }
+    }
+    writer.flush()?;
+    Ok(ChatReplCommandOutcome::Continue)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_chat_repl_banner(
+    endpoint: &str,
+    profile: InferencePerfProfile,
+    session: &EphemeralChatSession,
+    guard_label: &str,
+    rag_enabled: bool,
+    rag_doc_count: usize,
+    redact_enabled: bool,
+    strict_guard: bool,
+    auto_llm: bool,
+) {
+    let health = probe_local_llm_health(endpoint);
+    let ep_status = if health.ready {
+        format!("ONLINE ({})", health.engine_kind)
+    } else if health.reachable {
+        format!("STARTING ({})", health.engine_kind)
+    } else {
+        "OFFLINE".to_string()
+    };
+    println!("VAEGIS // AIR-GAPPED SECURITY CHAT [RAM-ONLY | NET TX: 0 B | DOMAIN-LOCKED]");
+    println!(
+        "Endpoint: {endpoint} [{ep_status}] | Profile: {} (CTX {}) | Guard: {guard_label} | RAG: {} ({rag_doc_count} docs) | Redact: {} | Strict: {}",
+        profile.as_str(),
+        session.context_limit_tokens(),
+        if rag_enabled { "ON" } else { "OFF" },
+        if redact_enabled { "ON" } else { "OFF" },
+        if strict_guard { "ON" } else { "OFF" },
+    );
+    if let Some(ctx) = session.attached_context() {
+        println!("Attached: [{}] {}", ctx.source_kind, ctx.title);
+    }
+    println!(
+        "Commands: /file <path> | /rag on|off | /redact on|off | /strict on|off | /status | /clear | /help | /exit"
+    );
+    if !health.ready && !auto_llm {
+        println!("  [OFFLINE] Local 4B LLM not reachable at {endpoint}. {CHAT_OFFLINE_HINT}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_chat_repl(
+    mut session: EphemeralChatSession,
+    mut options: ChatTurnOptions,
+    guard_engine: Arc<AiGuardEngine>,
+    mut rag_index: Option<Arc<OfflineRagIndex>>,
+    snapshot_dir: Option<PathBuf>,
+    endpoint: String,
+    profile: InferencePerfProfile,
+    auto_llm: bool,
+) -> Result<u8> {
+    let guard_label = guard_engine.mode().short_label().to_string();
+    let rag_docs = rag_index.as_ref().map(|r| r.doc_count()).unwrap_or(0);
+    print_chat_repl_banner(
+        &endpoint,
+        profile,
+        &session,
+        &guard_label,
+        options.use_rag,
+        rag_docs,
+        options.redact_secrets,
+        options.strict_guard,
+        auto_llm,
+    );
+
+    // Background std::thread stdin reader so Ctrl+C at idle prompt exits cleanly without
+    // blocking tokio runtime shutdown.
+    let (line_tx, line_rx) = mpsc::channel::<Option<String>>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut locked = stdin.lock();
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            match locked.read_line(&mut buf) {
+                Ok(0) => {
+                    let _ = line_tx.send(None);
+                    break;
+                }
+                Ok(_) => {
+                    if line_tx.send(Some(buf.clone())).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = line_tx.send(None);
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut stdout = io::stdout();
+    loop {
+        print!("\nvaegis> ");
+        let _ = stdout.flush();
+
+        let next_line = loop {
+            match line_rx.try_recv() {
+                Ok(maybe_line) => break Some(maybe_line),
+                Err(mpsc::TryRecvError::Disconnected) => break Some(None),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            tokio::select! {
+                sig = tokio::signal::ctrl_c() => {
+                    if sig.is_ok() {
+                        println!("\n[RAM session wiped] Interrupted — exiting VAegis Security Chat.");
+                        break None;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        };
+
+        let Some(maybe_line) = next_line else {
+            break;
+        };
+        let Some(raw_line) = maybe_line else {
+            println!("\n[RAM session wiped] EOF — exiting VAegis Security Chat.");
+            break;
+        };
+
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('/') {
+            match handle_chat_slash_command(
+                trimmed,
+                &mut session,
+                &mut options,
+                &mut rag_index,
+                snapshot_dir.as_deref(),
+                &endpoint,
+                profile,
+                &guard_label,
+                &mut stdout,
+            )? {
+                ChatReplCommandOutcome::Continue => continue,
+                ChatReplCommandOutcome::Exit => break,
+            }
+        }
+
+        let (returned_session, turn_res, printed_any) = run_cancellable_chat_turn(
+            session,
+            trimmed.to_string(),
+            options.clone(),
+            Some(Arc::clone(&guard_engine)),
+            rag_index.clone(),
+            true,
+        )
+        .await?;
+        session = returned_session;
+
+        match turn_res {
+            Ok(result) => {
+                if !result.available {
+                    if printed_any {
+                        println!();
+                    }
+                    println!("  [OFFLINE] {}", result.assistant_reply);
+                    if !auto_llm {
+                        println!("  [HINT] {CHAT_OFFLINE_HINT}");
+                    }
+                } else {
+                    if printed_any {
+                        println!();
+                    } else if !result.assistant_reply.is_empty() {
+                        println!("{}", result.assistant_reply);
+                    }
+                    if result.guard.wrapped_untrusted {
+                        println!("  [AI GUARD WARNING] {}", result.guard.note);
+                    }
+                    println!("{}", format_chat_metrics_footer(&result));
+                    if let Some(rag_line) = format_chat_rag_footer(&result.rag_citations) {
+                        println!("{rag_line}");
+                    }
+                }
+            }
+            Err(err) => {
+                if printed_any {
+                    println!();
+                }
+                eprintln!("  [CHAT ERROR] {err}");
+            }
+        }
+    }
+
+    session.clear();
+    Ok(EXIT_OK)
 }
 
 fn percentile_ms(sorted: &[f64], pct: f64) -> f64 {
@@ -5006,6 +5862,163 @@ async fn run_cli() -> Result<u8> {
             Ok(EXIT_OK)
         }
 
+        Commands::Chat {
+            prompt,
+            file,
+            auto_llm,
+            endpoint,
+            no_rag,
+            no_redact,
+            strict_guard,
+            max_tokens,
+            json,
+        } => {
+            let loaded_cfg = load_effective_config(&user_cfg_path, cwd.as_deref())?;
+            let eff_cfg = &loaded_cfg.config;
+            let eff_models_dir = effective_models_dir(eff_cfg, &paths);
+            let profile = InferencePerfProfile::parse_str(&eff_cfg.perf_profile);
+
+            let mut eff_endpoint = endpoint
+                .or_else(|| eff_cfg.llm_upstream.clone())
+                .unwrap_or_else(|| DEFAULT_LOCAL_LLM_ENDPOINT.to_string());
+            if !is_strict_loopback_http_url(&eff_endpoint) {
+                bail!(
+                    "air-gapped policy violation: --endpoint '{}' must target strict loopback (127.0.0.1, ::1, or localhost)",
+                    eff_endpoint
+                );
+            }
+
+            let stdin_is_tty = io::stdin().is_terminal();
+            let has_prompt_arg = !prompt.join(" ").trim().is_empty();
+            let enter_repl = !has_prompt_arg && stdin_is_tty;
+            if enter_repl && json {
+                bail!("--json requires a prompt argument or piped stdin (cannot be used in interactive TTY REPL mode)");
+            }
+
+            // Read bounded piped stdin (<= 64 KiB) before any interactive work.
+            let piped_stdin = if !stdin_is_tty {
+                let (text, truncated) = read_bounded_reader(io::stdin().lock(), MAX_CHAT_ATTACHMENT_BYTES)?;
+                if truncated {
+                    eprintln!(
+                        "  [STDIN] Piped input truncated safely to {} bytes.",
+                        MAX_CHAT_ATTACHMENT_BYTES
+                    );
+                }
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(text)
+                }
+            } else {
+                None
+            };
+
+            let guard_model_path = resolve_effective_guard_model(None, eff_cfg, &eff_models_dir);
+            let guard_engine = Arc::new(build_pinned_guard_engine(
+                guard_model_path,
+                eff_cfg.guard_threshold,
+            )?);
+
+            let snapshot_dir = resolve_snapshot_dir(None, &paths.snapshot_dir);
+            let rag_index = if !no_rag {
+                init_chat_rag_index(snapshot_dir.as_deref()).map(Arc::new)
+            } else {
+                None
+            };
+
+            let mut auto_llm_guard: Option<AutoLlmCleanupGuard> = None;
+            if auto_llm {
+                let (started_ep, guard) = ensure_auto_llm_for_chat(
+                    &paths,
+                    eff_cfg,
+                    &eff_models_dir,
+                    &eff_endpoint,
+                    profile,
+                )
+                .await?;
+                eff_endpoint = started_ep;
+                auto_llm_guard = guard;
+            }
+
+            let options = ChatTurnOptions {
+                endpoint: Some(eff_endpoint.clone()),
+                redact_secrets: !no_redact,
+                use_rag: !no_rag,
+                strict_guard,
+                max_tokens: max_tokens.max(1),
+                ..ChatTurnOptions::default()
+            };
+
+            let mut session = EphemeralChatSession::new_for_profile(profile);
+
+            let run_res: Result<u8> = if enter_repl {
+                if let Some(ref path) = file {
+                    let (ctx, byte_len, truncated) = load_chat_file_attachment(path)?;
+                    let title = ctx.title.clone();
+                    let redactions = session.set_attached_context(ctx, options.redact_secrets);
+                    let trunc_note = if truncated {
+                        " [truncated to 64 KiB]"
+                    } else {
+                        ""
+                    };
+                    eprintln!(
+                        "  [FILE] Attached {title} ({byte_len} bytes{trunc_note}, redactions: {redactions})"
+                    );
+                }
+                run_chat_repl(
+                    session,
+                    options,
+                    guard_engine,
+                    rag_index,
+                    snapshot_dir,
+                    eff_endpoint,
+                    profile,
+                    auto_llm,
+                )
+                .await
+            } else {
+                let (user_prompt, attached_source) = prepare_one_shot_prompt_and_context(
+                    &mut session,
+                    &prompt,
+                    piped_stdin.as_deref(),
+                    file.as_deref(),
+                    options.redact_secrets,
+                )?;
+                let (mut returned_session, turn_res, printed_any) = run_cancellable_chat_turn(
+                    session,
+                    user_prompt,
+                    options,
+                    Some(guard_engine),
+                    rag_index,
+                    !json,
+                )
+                .await?;
+                returned_session.clear();
+                let result = turn_res.map_err(|e| anyhow!("{e}"))?;
+                let mut out_handle = io::stdout();
+                let mut err_handle = io::stderr();
+                render_one_shot_chat_result(
+                    &result,
+                    attached_source,
+                    auto_llm,
+                    json,
+                    printed_any,
+                    &mut out_handle,
+                    &mut err_handle,
+                )
+            };
+
+            if let Some(mut guard) = auto_llm_guard {
+                eprintln!(
+                    "  [AUTO-LLM] Stopping managed local llama-server (pid={})...",
+                    guard.pid
+                );
+                guard.stop_now();
+            }
+
+            run_res
+        }
+
         Commands::Llm { action } => match action {
             LlmCommands::Start {
                 model,
@@ -5069,6 +6082,15 @@ async fn run_cli() -> Result<u8> {
                         println!("Model      : {m}");
                     }
                     println!(
+                        "ModelAuth  : {} (sha256: {} | require_verified={})",
+                        out.model_provenance_badge,
+                        out.model_sha256
+                            .as_deref()
+                            .map(|s| &s[..s.len().min(16)])
+                            .unwrap_or("n/a"),
+                        out.require_verified_models
+                    );
+                    println!(
                         "Profile    : {} — {}",
                         out.perf_profile, out.perf_profile_label
                     );
@@ -5127,8 +6149,14 @@ async fn run_cli() -> Result<u8> {
                 let pid = read_pid_file(&pid_path)?;
                 let pid_alive = pid.map(is_process_alive).unwrap_or(false);
                 let health = probe_local_llm_health(&eff_endpoint);
-                let discovered = discover_local_llm_model(None, &eff_models_dir)
-                    .map(|p| p.display().to_string());
+                let discovered_path = discover_local_llm_model(None, &eff_models_dir);
+                let discovered = discovered_path.as_ref().map(|p| p.display().to_string());
+                let active_for_prov = resolve_effective_llm_model(None, eff_cfg, &eff_models_dir);
+                let (prov_status, prov_badge, prov_sha) = active_for_prov
+                    .as_deref()
+                    .and_then(|p| vaegis_core::classify_llm_gguf_provenance(p).ok())
+                    .map(|pr| (pr.status.as_str().to_string(), pr.badge_label, pr.sha256))
+                    .unwrap_or_else(|| ("missing".to_string(), "NO LOCAL GGUF".to_string(), None));
 
                 let out = LlmStatusOutput {
                     pid,
@@ -5139,6 +6167,10 @@ async fn run_cli() -> Result<u8> {
                     perf_profile: eff_cfg.perf_profile.clone(),
                     configured_llm_model: eff_cfg.llm_model.clone(),
                     discovered_llm_model: discovered,
+                    model_provenance: prov_status,
+                    model_provenance_badge: prov_badge,
+                    model_sha256: prov_sha,
+                    require_verified_models: eff_cfg.require_verified_models,
                     models_dir: eff_models_dir.display().to_string(),
                     net_tx_bytes: 0,
                 };
@@ -5177,6 +6209,15 @@ async fn run_cli() -> Result<u8> {
                     println!(
                         "Discovered : {}",
                         out.discovered_llm_model.as_deref().unwrap_or("(none)")
+                    );
+                    println!(
+                        "ModelAuth  : {} (sha256: {} | require_verified={})",
+                        out.model_provenance_badge,
+                        out.model_sha256
+                            .as_deref()
+                            .map(|s| &s[..s.len().min(16)])
+                            .unwrap_or("n/a"),
+                        out.require_verified_models
                     );
                 }
                 Ok(EXIT_OK)
@@ -7973,5 +9014,480 @@ mod tests {
         let pid_path = dir.path().join("llm_server.pid");
         write_pid_file_atomic(&pid_path, 42424).unwrap();
         assert_eq!(read_pid_file(&pid_path).unwrap(), Some(42424));
+    }
+
+    #[test]
+    fn cli_chat_parses_all_flags_and_defaults() {
+        let parsed_default = Cli::try_parse_from(["vaegis", "chat"]).expect("parse chat default");
+        match parsed_default.command {
+            Commands::Chat {
+                prompt,
+                file,
+                auto_llm,
+                endpoint,
+                no_rag,
+                no_redact,
+                strict_guard,
+                max_tokens,
+                json,
+            } => {
+                assert!(prompt.is_empty());
+                assert!(file.is_none());
+                assert!(!auto_llm);
+                assert!(endpoint.is_none());
+                assert!(!no_rag);
+                assert!(!no_redact);
+                assert!(!strict_guard);
+                assert_eq!(max_tokens, 2048);
+                assert!(!json);
+            }
+            other => panic!("expected Commands::Chat, got {other:?}"),
+        }
+
+        let parsed_flags = Cli::try_parse_from([
+            "vaegis",
+            "chat",
+            "--auto-llm",
+            "--file",
+            "src/auth.rs",
+            "--endpoint",
+            "http://127.0.0.1:8085",
+            "--no-rag",
+            "--no-redact",
+            "--strict-guard",
+            "--max-tokens",
+            "256",
+            "--json",
+            "Review",
+            "CWE-89",
+            "patch",
+        ])
+        .expect("parse chat with all flags");
+
+        match parsed_flags.command {
+            Commands::Chat {
+                prompt,
+                file,
+                auto_llm,
+                endpoint,
+                no_rag,
+                no_redact,
+                strict_guard,
+                max_tokens,
+                json,
+            } => {
+                assert_eq!(prompt, vec!["Review", "CWE-89", "patch"]);
+                assert_eq!(file, Some(PathBuf::from("src/auth.rs")));
+                assert!(auto_llm);
+                assert_eq!(endpoint.as_deref(), Some("http://127.0.0.1:8085"));
+                assert!(no_rag);
+                assert!(no_redact);
+                assert!(strict_guard);
+                assert_eq!(max_tokens, 256);
+                assert!(json);
+            }
+            other => panic!("expected Commands::Chat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_file_attachment_rejects_symlinks_and_truncates_over_64kib() {
+        let dir = tempdir().unwrap();
+        let big_file = dir.path().join("oversized.log");
+        let payload = "A".repeat(MAX_CHAT_ATTACHMENT_BYTES + 2048);
+        fs::write(&big_file, &payload).unwrap();
+
+        let (ctx, bytes, truncated) = load_chat_file_attachment(&big_file).unwrap();
+        assert!(truncated);
+        assert_eq!(bytes, MAX_CHAT_ATTACHMENT_BYTES);
+        assert_eq!(ctx.source_kind, "FILE");
+        assert_eq!(ctx.title, "oversized.log");
+        assert!(ctx.snippet.len() <= MAX_CHAT_ATTACHMENT_BYTES);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_path = dir.path().join("symlinked.log");
+            symlink(&big_file, &link_path).unwrap();
+            let err = load_chat_file_attachment(&link_path).unwrap_err();
+            assert!(err.to_string().contains("symlink"));
+        }
+    }
+
+    fn spawn_mock_loopback_sse_server(
+        chunks: Vec<String>,
+    ) -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock SSE");
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = mpsc::channel::<String>();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&raw[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(hend), Some(clen)) = (header_end, content_len) {
+                            if raw.len() >= hend + clen {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let body = match header_end {
+                Some(hend) => String::from_utf8_lossy(&raw[hend..]).into_owned(),
+                None => String::from_utf8_lossy(&raw).into_owned(),
+            };
+            let _ = req_tx.send(body);
+
+            let resp_headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp_headers.as_bytes());
+            for event in chunks {
+                let _ = stream.write_all(event.as_bytes());
+                let _ = stream.flush();
+            }
+            let _ = stream.write_all(b"data: [DONE]\n\n");
+            let _ = stream.flush();
+        });
+
+        (format!("http://{}", addr), req_rx, handle)
+    }
+
+    #[test]
+    fn chat_one_shot_streams_redacts_secrets_keeps_ram_only_and_emits_valid_json() {
+        let synthetic_token = concat!("ghp_", "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8");
+        let guard_engine = build_pinned_guard_engine(None, 0.65).unwrap();
+        let rag_index = init_chat_rag_index(None).expect("in-ram RAG index");
+
+        // 1) Text streaming mode with piped stdin diff + synthetic secret redaction
+        let (endpoint_text, req_rx_text, server_text) = spawn_mock_loopback_sse_server(vec![
+            "data: {\"model\":\"VAegis-4B-Looped\",\"choices\":[{\"delta\":{\"content\":\"Use parameterized \"}}]}\n\n".to_string(),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"queries for CWE-89.\"}}],\"timings\":{\"predicted_per_second\":64.5,\"prompt_per_second\":410.0}}\n\n".to_string(),
+        ]);
+
+        let mut session = EphemeralChatSession::new_for_profile(InferencePerfProfile::Balanced);
+        let opts_text = ChatTurnOptions {
+            endpoint: Some(endpoint_text),
+            redact_secrets: true,
+            use_rag: true,
+            strict_guard: false,
+            max_tokens: 256,
+            ..ChatTurnOptions::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let piped_diff = format!("+ let token = \"{synthetic_token}\";\n+ db.query(raw_sql);");
+        let prompt_args = vec!["Review".to_string(), "CWE-89".to_string()];
+
+        let (exit_code, result) = execute_one_shot_chat_sync(
+            &mut session,
+            &prompt_args,
+            Some(&piped_diff),
+            None,
+            &opts_text,
+            Some(&guard_engine),
+            Some(&rag_index),
+            &cancel,
+            false,
+            false,
+            &mut out_buf,
+            &mut err_buf,
+        )
+        .unwrap();
+
+        server_text.join().unwrap();
+        let captured_wire = req_rx_text.recv().unwrap();
+
+        assert_eq!(exit_code, EXIT_OK);
+        assert!(result.available);
+        assert_eq!(
+            String::from_utf8(out_buf).unwrap().trim(),
+            "Use parameterized queries for CWE-89."
+        );
+        let err_str = String::from_utf8(err_buf).unwrap();
+        assert!(err_str.contains("TTFT"));
+        assert!(err_str.contains("tok/s"));
+        assert!(err_str.contains("Guard:"));
+        assert!(
+            !captured_wire.contains(synthetic_token),
+            "raw secret must be redacted before loopback wire transmission"
+        );
+        assert!(
+            captured_wire.contains("[Attached STDIN Context]"),
+            "piped stdin should be attached as STDIN context"
+        );
+        // RAM-only session wiped immediately after one-shot completion
+        assert_eq!(session.turn_count(), 0);
+        assert!(session.attached_context().is_none());
+
+        // 2) Structured JSON mode verifying required top-level schema keys
+        let (endpoint_json, req_rx_json, server_json) = spawn_mock_loopback_sse_server(vec![
+            "data: {\"model\":\"VAegis-4B-Looped\",\"choices\":[{\"delta\":{\"content\":\"Sanitize inputs per 91/2025/QH15.\"}}],\"timings\":{\"predicted_per_second\":58.2}}\n\n".to_string(),
+        ]);
+        let mut session_json = EphemeralChatSession::new_for_profile(InferencePerfProfile::LowRam);
+        let opts_json = ChatTurnOptions {
+            endpoint: Some(endpoint_json),
+            redact_secrets: true,
+            use_rag: true,
+            strict_guard: false,
+            max_tokens: 256,
+            ..ChatTurnOptions::default()
+        };
+        let mut json_out = Vec::new();
+        let mut json_err = Vec::new();
+        let prompt_with_secret = vec![format!("Audit token {synthetic_token} for CWE-89")];
+
+        let (exit_json, res_json) = execute_one_shot_chat_sync(
+            &mut session_json,
+            &prompt_with_secret,
+            None,
+            None,
+            &opts_json,
+            Some(&guard_engine),
+            Some(&rag_index),
+            &cancel,
+            false,
+            true,
+            &mut json_out,
+            &mut json_err,
+        )
+        .unwrap();
+
+        server_json.join().unwrap();
+        let wire_json = req_rx_json.recv().unwrap();
+        assert!(!wire_json.contains(synthetic_token));
+        assert_eq!(exit_json, EXIT_OK);
+        assert!(res_json.metrics.redactions_applied >= 1);
+        assert!(json_err.is_empty());
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_out).expect("valid JSON output");
+        assert_eq!(parsed["available"], true);
+        assert_eq!(
+            parsed["assistant_reply"],
+            "Sanitize inputs per 91/2025/QH15."
+        );
+        assert!(parsed["guard"].is_object());
+        assert!(parsed["rag_citations"].is_array());
+        assert!(parsed["metrics"].is_object());
+        assert_eq!(parsed["ram_only"], true);
+        assert_eq!(parsed["net_tx_bytes"], 0);
+        assert!(parsed["metrics"]["redactions_applied"].as_u64().unwrap() >= 1);
+        assert_eq!(session_json.turn_count(), 0);
+
+        // 3) Offline loopback endpoint emits structured JSON with actionable hint + non-zero exit
+        let unused_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = unused_listener.local_addr().unwrap().port();
+        drop(unused_listener);
+
+        let mut session_offline =
+            EphemeralChatSession::new_for_profile(InferencePerfProfile::Balanced);
+        let opts_offline = ChatTurnOptions {
+            endpoint: Some(format!("http://127.0.0.1:{closed_port}")),
+            redact_secrets: true,
+            use_rag: false,
+            strict_guard: false,
+            max_tokens: 128,
+            ..ChatTurnOptions::default()
+        };
+        let mut off_out = Vec::new();
+        let mut off_err = Vec::new();
+        let (exit_off, res_off) = execute_one_shot_chat_sync(
+            &mut session_offline,
+            &["Explain CWE-89".to_string()],
+            None,
+            None,
+            &opts_offline,
+            Some(&guard_engine),
+            None,
+            &cancel,
+            false,
+            true,
+            &mut off_out,
+            &mut off_err,
+        )
+        .unwrap();
+        assert_eq!(exit_off, EXIT_ERROR);
+        assert!(!res_off.available);
+        let parsed_off: serde_json::Value = serde_json::from_slice(&off_out).unwrap();
+        assert_eq!(parsed_off["available"], false);
+        let hint = parsed_off["hint"].as_str().unwrap_or("");
+        assert!(hint.contains("vaegis llm start"));
+        assert!(hint.contains("vaegis chat --auto-llm"));
+    }
+
+    #[test]
+    fn chat_slash_commands_toggle_pipeline_attach_file_and_wipe_ram() {
+        let dir = tempdir().unwrap();
+        let sample = dir.path().join("handler.rs");
+        fs::write(&sample, "fn handle() { /* read-only snippet */ }\n").unwrap();
+
+        let mut session = EphemeralChatSession::new_for_profile(InferencePerfProfile::Balanced);
+        session.push_exchange("user turn".to_string(), "assistant turn".to_string());
+        let mut options = ChatTurnOptions::default();
+        let mut rag_index: Option<Arc<OfflineRagIndex>> = None;
+        let mut out = Vec::new();
+
+        // /rag off -> /rag on (lazy builds in-RAM RAG index)
+        assert_eq!(
+            handle_chat_slash_command(
+                "/rag off",
+                &mut session,
+                &mut options,
+                &mut rag_index,
+                None,
+                DEFAULT_LOCAL_LLM_ENDPOINT,
+                InferencePerfProfile::Balanced,
+                "REGEX",
+                &mut out,
+            )
+            .unwrap(),
+            ChatReplCommandOutcome::Continue
+        );
+        assert!(!options.use_rag);
+
+        handle_chat_slash_command(
+            "/rag on",
+            &mut session,
+            &mut options,
+            &mut rag_index,
+            None,
+            DEFAULT_LOCAL_LLM_ENDPOINT,
+            InferencePerfProfile::Balanced,
+            "REGEX",
+            &mut out,
+        )
+        .unwrap();
+        assert!(options.use_rag);
+        assert!(rag_index.is_some());
+
+        // /redact off & /strict on
+        handle_chat_slash_command(
+            "/redact off",
+            &mut session,
+            &mut options,
+            &mut rag_index,
+            None,
+            DEFAULT_LOCAL_LLM_ENDPOINT,
+            InferencePerfProfile::Balanced,
+            "REGEX",
+            &mut out,
+        )
+        .unwrap();
+        assert!(!options.redact_secrets);
+
+        handle_chat_slash_command(
+            "/strict on",
+            &mut session,
+            &mut options,
+            &mut rag_index,
+            None,
+            DEFAULT_LOCAL_LLM_ENDPOINT,
+            InferencePerfProfile::Balanced,
+            "REGEX",
+            &mut out,
+        )
+        .unwrap();
+        assert!(options.strict_guard);
+
+        // /file <path>
+        handle_chat_slash_command(
+            &format!("/file {}", sample.display()),
+            &mut session,
+            &mut options,
+            &mut rag_index,
+            None,
+            DEFAULT_LOCAL_LLM_ENDPOINT,
+            InferencePerfProfile::Balanced,
+            "REGEX",
+            &mut out,
+        )
+        .unwrap();
+        assert!(session.attached_context().is_some());
+        assert_eq!(session.attached_context().unwrap().source_kind, "FILE");
+
+        // /clear wipes turns + attached context from RAM
+        handle_chat_slash_command(
+            "/clear",
+            &mut session,
+            &mut options,
+            &mut rag_index,
+            None,
+            DEFAULT_LOCAL_LLM_ENDPOINT,
+            InferencePerfProfile::Balanced,
+            "REGEX",
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(session.turn_count(), 0);
+        assert!(session.attached_context().is_none());
+
+        // /help & /status
+        handle_chat_slash_command(
+            "/help",
+            &mut session,
+            &mut options,
+            &mut rag_index,
+            None,
+            DEFAULT_LOCAL_LLM_ENDPOINT,
+            InferencePerfProfile::Balanced,
+            "REGEX",
+            &mut out,
+        )
+        .unwrap();
+        handle_chat_slash_command(
+            "/status",
+            &mut session,
+            &mut options,
+            &mut rag_index,
+            None,
+            DEFAULT_LOCAL_LLM_ENDPOINT,
+            InferencePerfProfile::Balanced,
+            "REGEX",
+            &mut out,
+        )
+        .unwrap();
+
+        // /exit returns Exit
+        assert_eq!(
+            handle_chat_slash_command(
+                "/exit",
+                &mut session,
+                &mut options,
+                &mut rag_index,
+                None,
+                DEFAULT_LOCAL_LLM_ENDPOINT,
+                InferencePerfProfile::Balanced,
+                "REGEX",
+                &mut out,
+            )
+            .unwrap(),
+            ChatReplCommandOutcome::Exit
+        );
     }
 }

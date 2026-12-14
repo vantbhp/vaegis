@@ -11,6 +11,7 @@ import {
   FileSearch,
   Globe,
   HardDrive,
+  MessageSquare,
   Network,
   Play,
   PlugZap,
@@ -49,6 +50,7 @@ import type {
   HarnessReport,
   HarnessSeverity,
   HarnessTemplatesResponse,
+  LocalChatAttachedContextDto,
   SavedHostProfile,
   SshConnectivityResult,
   ViewStatus,
@@ -90,6 +92,10 @@ function formatCompactUptime(secs: number): string {
 
 export interface HarnessViewProps {
   inspectLocalTrigger?: number;
+  onAskInChat?: (
+    ctx: LocalChatAttachedContextDto,
+    starterPrompt?: string
+  ) => void;
 }
 
 const DEFAULT_ROW_LIMIT = 60;
@@ -123,7 +129,10 @@ function buildHarnessExportFilename(format: HarnessExportFormat): string {
   return `vaegis-harness-report-${ts}.${format}`;
 }
 
-export function HarnessView({ inspectLocalTrigger = 0 }: HarnessViewProps) {
+export function HarnessView({
+  inspectLocalTrigger = 0,
+  onAskInChat,
+}: HarnessViewProps) {
   const { t, formatNumber } = useI18n();
   const [mode, setMode] = useState<HarnessMode>("local");
 
@@ -2036,27 +2045,79 @@ export function HarnessView({ inspectLocalTrigger = 0 }: HarnessViewProps) {
                             <span className="field-label">
                               {t("harness.containmentLabel")}
                             </span>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-xs"
-                              onClick={() =>
-                                void handleCopy(
-                                  `cmd-${finding.id}`,
-                                  finding.suggested_containment_cmd
-                                )
-                              }
-                            >
-                              {copiedId === `cmd-${finding.id}` ? (
-                                <Check size={12} />
-                              ) : (
-                                <Copy size={12} />
+                            <div className="row-wrap">
+                              {onAskInChat && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-xs"
+                                  onClick={() => {
+                                    const anchorParts: string[] = [];
+                                    if (finding.anchor.pid != null) {
+                                      anchorParts.push(
+                                        `pid:${finding.anchor.pid}`
+                                      );
+                                    }
+                                    if (finding.anchor.ip_or_socket) {
+                                      anchorParts.push(
+                                        finding.anchor.ip_or_socket
+                                      );
+                                    }
+                                    if (finding.anchor.domain) {
+                                      anchorParts.push(finding.anchor.domain);
+                                    }
+                                    const snippetParts = [
+                                      finding.evidence_quote,
+                                    ];
+                                    if (finding.suggested_containment_cmd) {
+                                      snippetParts.push(
+                                        `Suggested HITL containment: ${finding.suggested_containment_cmd}`
+                                      );
+                                    }
+                                    onAskInChat(
+                                      {
+                                        sourceKind: "live",
+                                        title: finding.title,
+                                        referenceId:
+                                          finding.mitre_attack ??
+                                          finding.category,
+                                        fileOrAnchor:
+                                          anchorParts.length > 0
+                                            ? anchorParts.join(" · ")
+                                            : finding.id,
+                                        snippet: snippetParts.join("\n"),
+                                      },
+                                      t("chat.askHarnessPrompt", {
+                                        id: finding.id,
+                                      })
+                                    );
+                                  }}
+                                >
+                                  <MessageSquare size={12} />
+                                  <span>{t("harness.askInChat")}</span>
+                                </button>
                               )}
-                              <span>
-                                {copiedId === `cmd-${finding.id}`
-                                  ? t("cta.copied")
-                                  : t("cta.copy")}
-                              </span>
-                            </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs"
+                                onClick={() =>
+                                  void handleCopy(
+                                    `cmd-${finding.id}`,
+                                    finding.suggested_containment_cmd
+                                  )
+                                }
+                              >
+                                {copiedId === `cmd-${finding.id}` ? (
+                                  <Check size={12} />
+                                ) : (
+                                  <Copy size={12} />
+                                )}
+                                <span>
+                                  {copiedId === `cmd-${finding.id}`
+                                    ? t("cta.copied")
+                                    : t("cta.copy")}
+                                </span>
+                              </button>
+                            </div>
                           </div>
                           <code className="harness-cmd-box">
                             {finding.suggested_containment_cmd}

@@ -10,6 +10,7 @@ pub mod guard_deterministic;
 pub mod guard_onnx;
 pub mod hw_probe;
 pub mod iac_audit;
+pub mod local_chat;
 pub mod mcp_audit;
 pub mod models;
 pub mod network_harness;
@@ -66,6 +67,12 @@ pub use hw_probe::{
 pub use iac_audit::{
     audit_iac_directory, audit_iac_file, IacAuditError, IacAuditReport, IAC_RULE_COUNT,
 };
+pub use local_chat::{
+    estimate_tokens, stream_guarded_chat_turn, AttachedSecurityContext, ChatGuardSummary,
+    ChatMessage, ChatRagCitation, ChatRole, ChatStreamChunk, ChatTurnMetrics, ChatTurnOptions,
+    ChatTurnResult, ContextUsage, EphemeralChatSession, WireChatMessage, DEFAULT_CHAT_MAX_TOKENS,
+    DEFAULT_LOCAL_LLM_ENDPOINT, MAX_CHAT_ATTACHMENT_BYTES, SECURITY_CHAT_SYSTEM_PROMPT,
+};
 pub use mcp_audit::{
     apply_install_vaegis_mcp, audit_mcp_and_agent_configs,
     audit_mcp_and_agent_configs_with_policy, discover_ide_mcp_configs_for,
@@ -109,9 +116,11 @@ pub use rag_offline::{
     RagHit,
 };
 pub use runtime::{
-    build_launcher_plan, build_launcher_plan_with_profile, compute_file_sha256, doctor_check,
-    probe_local_llm_health, validate_weight_extension, verify_weight_artifact, DoctorReport,
-    InferencePerfProfile, LauncherBackend, LauncherPlan, LocalLlmHealth, ToolAvailability,
+    build_launcher_plan, build_launcher_plan_with_profile, classify_llm_gguf_provenance,
+    compute_file_sha256, doctor_check, probe_local_llm_health, validate_weight_extension,
+    verify_weight_artifact, DoctorReport, InferencePerfProfile, LauncherBackend, LauncherPlan,
+    LlmModelProvenance, LocalLlmHealth, ModelProvenanceStatus, ToolAvailability,
     VerifiedWeightArtifact, WeightFormat, WeightSecurityError, FORBIDDEN_PICKLE_EXTENSIONS,
+    PINNED_VAEGIS_4B_Q4_K_M_SHA256, PINNED_VAEGIS_4B_Q8_0_SHA256,
 };
 pub use tui::{run_interactive_tui, ActivePane, QuickFilter, TuiApp};

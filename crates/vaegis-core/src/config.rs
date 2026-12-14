@@ -31,6 +31,7 @@ pub const VALID_CONFIG_KEYS: &[&str] = &[
     "llm_model",
     "llm_upstream",
     "perf_profile",
+    "require_verified_models",
     "skip_tests",
     "respect_gitignore",
     "exclude_globs",
@@ -204,6 +205,8 @@ pub struct VaegisConfig {
     pub llm_model: Option<String>,
     pub llm_upstream: Option<String>,
     pub perf_profile: String,
+    #[serde(default)]
+    pub require_verified_models: bool,
     pub skip_tests: bool,
     pub respect_gitignore: bool,
     pub exclude_globs: Vec<String>,
@@ -225,6 +228,7 @@ impl Default for VaegisConfig {
             llm_model: None,
             llm_upstream: None,
             perf_profile: "balanced".to_string(),
+            require_verified_models: false,
             skip_tests: true,
             respect_gitignore: true,
             exclude_globs: Vec::new(),
@@ -254,6 +258,7 @@ struct PartialVaegisConfig {
     llm_model: Option<String>,
     llm_upstream: Option<String>,
     perf_profile: Option<String>,
+    require_verified_models: Option<bool>,
     skip_tests: Option<bool>,
     respect_gitignore: Option<bool>,
     exclude_globs: Option<Vec<String>>,
@@ -323,6 +328,9 @@ fn apply_partial(cfg: &mut VaegisConfig, partial: PartialVaegisConfig) {
     }
     if let Some(strict) = partial.ssh_strict_host_key {
         cfg.ssh_strict_host_key = strict;
+    }
+    if let Some(req_verified) = partial.require_verified_models {
+        cfg.require_verified_models = req_verified;
     }
     if let Some(known_hosts) = partial.ssh_known_hosts {
         cfg.ssh_known_hosts = normalize_optional_string(Some(known_hosts));
@@ -577,6 +585,10 @@ where
         cfg.ssh_strict_host_key = parse_bool_value("ssh_strict_host_key", &val)?;
         sources_loaded.push("env:VAEGIS_SSH_STRICT_HOST_KEY".to_string());
     }
+    if let Some(val) = non_empty("VAEGIS_REQUIRE_VERIFIED_MODELS") {
+        cfg.require_verified_models = parse_bool_value("require_verified_models", &val)?;
+        sources_loaded.push("env:VAEGIS_REQUIRE_VERIFIED_MODELS".to_string());
+    }
     if let Some(val) = non_empty("VAEGIS_SSH_KNOWN_HOSTS") {
         cfg.ssh_known_hosts = Some(val);
         sources_loaded.push("env:VAEGIS_SSH_KNOWN_HOSTS".to_string());
@@ -706,6 +718,7 @@ pub fn get_config_value(cfg: &VaegisConfig, key: &str) -> Result<String, ConfigE
         "llm_model" => Ok(cfg.llm_model.clone().unwrap_or_default()),
         "llm_upstream" => Ok(cfg.llm_upstream.clone().unwrap_or_default()),
         "perf_profile" => Ok(cfg.perf_profile.clone()),
+        "require_verified_models" => Ok(cfg.require_verified_models.to_string()),
         "skip_tests" => Ok(cfg.skip_tests.to_string()),
         "respect_gitignore" => Ok(cfg.respect_gitignore.to_string()),
         "exclude_globs" => Ok(cfg.exclude_globs.join(",")),
@@ -782,6 +795,10 @@ pub fn set_config_value(cfg: &mut VaegisConfig, key: &str, value: &str) -> Resul
         "ssh_strict_host_key" => {
             candidate.ssh_strict_host_key = parse_bool_value("ssh_strict_host_key", value)?;
         }
+        "require_verified_models" => {
+            candidate.require_verified_models =
+                parse_bool_value("require_verified_models", value)?;
+        }
         "ssh_known_hosts" => {
             candidate.ssh_known_hosts = parse_optional_setting(value);
         }
@@ -819,6 +836,7 @@ mod tests {
             llm_model: Some("/opt/vaegis/models/VAegis-4B-Looped-Q4_K_M.gguf".to_string()),
             llm_upstream: Some("http://127.0.0.1:8080".to_string()),
             perf_profile: "max_speed".to_string(),
+            require_verified_models: true,
             skip_tests: false,
             respect_gitignore: false,
             exclude_globs: vec!["**/vendor/**".to_string(), "*.min.js".to_string()],
@@ -1017,7 +1035,7 @@ skip_tests = false
 
     #[test]
     fn get_set_reset_all_valid_keys_and_reject_unknown_keys() {
-        assert_eq!(VALID_CONFIG_KEYS.len(), 14);
+        assert_eq!(VALID_CONFIG_KEYS.len(), 15);
 
         let mut cfg = VaegisConfig::default();
         set_config_value(&mut cfg, "locale", "vi").unwrap();
@@ -1081,6 +1099,12 @@ skip_tests = false
         set_config_value(&mut cfg, "ssh_strict_host_key", "1").unwrap();
         assert_eq!(
             get_config_value(&cfg, "ssh_strict_host_key").unwrap(),
+            "true"
+        );
+
+        set_config_value(&mut cfg, "require_verified_models", "true").unwrap();
+        assert_eq!(
+            get_config_value(&cfg, "require_verified_models").unwrap(),
             "true"
         );
 

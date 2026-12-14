@@ -11,6 +11,7 @@
 
 use crate::fleet::FleetHostStatus;
 use crate::guard_onnx::GuardEngineMode;
+use crate::local_chat::ChatRole;
 use crate::models::{AlertSourceKind, Severity, UiState, VerificationStatus};
 use crate::network_harness::{HarnessReport, HostTelemetryResult};
 use crate::tui::state::{
@@ -149,73 +150,77 @@ impl TuiApp {
 
         self.render_header(frame, root_chunks[0]);
 
-        match &self.ui_state.clone() {
-            UiState::Loading(msg) => {
-                let loading = Paragraph::new(vec![
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        format!("  Loading: {}", msg),
-                        self.style_fg_bold(Color::Cyan),
-                    )),
-                    Line::from(
-                        "  Air-gapped read-only pipeline initializing (0 bytes external egress)...",
-                    ),
-                ])
-                .block(
-                    Block::default()
-                        .title(" STATUS: LOADING ")
-                        .borders(Borders::ALL)
-                        .border_style(self.style_fg(Color::Cyan)),
-                )
-                .wrap(Wrap { trim: false });
-                frame.render_widget(loading, root_chunks[1]);
-            }
-            UiState::Empty => {
-                let empty = Paragraph::new(vec![
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        "  0 Verified Alerts",
-                        self.style_fg_bold(COLOR_EMERALD),
-                    )),
-                    Line::from("  Target workspace passed deterministic Layer-1 & Guard checks."),
-                    Line::from(
-                        "  Press [R] to rescan, [1/2] Live/Static, [d] Doctor, [?] Help, or [q] to quit.",
-                    ),
-                ])
-                .block(
-                    Block::default()
-                        .title(" ALERT FEED (EMPTY) ")
-                        .borders(Borders::ALL)
-                        .border_style(self.style_fg(COLOR_EMERALD)),
-                )
-                .wrap(Wrap { trim: false });
-                frame.render_widget(empty, root_chunks[1]);
-            }
-            UiState::Error(err_msg) => {
-                let err_box = Paragraph::new(vec![
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        format!("  Error: {}", err_msg),
-                        self.style_fg_bold(Color::Red),
-                    )),
-                    Line::from(
-                        "  Verify target path permissions or snapshot integrity, then press [R] to retry.",
-                    ),
-                ])
-                .block(
-                    Block::default()
-                        .title(" STATUS: ERROR ")
-                        .borders(Borders::ALL)
-                        .border_style(self.style_fg(Color::Red)),
-                )
-                .wrap(Wrap { trim: false });
-                frame.render_widget(err_box, root_chunks[1]);
-            }
-            UiState::Populated => {
-                if area.width >= 110 {
-                    self.render_wide_layout(frame, root_chunks[1]);
-                } else {
-                    self.render_compact_layout(frame, root_chunks[1]);
+        if self.mode == TuiMode::Chat {
+            self.render_chat_workbench(frame, root_chunks[1]);
+        } else {
+            match &self.ui_state.clone() {
+                UiState::Loading(msg) => {
+                    let loading = Paragraph::new(vec![
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            format!("  Loading: {}", msg),
+                            self.style_fg_bold(Color::Cyan),
+                        )),
+                        Line::from(
+                            "  Air-gapped read-only pipeline initializing (0 bytes external egress)...",
+                        ),
+                    ])
+                    .block(
+                        Block::default()
+                            .title(" STATUS: LOADING ")
+                            .borders(Borders::ALL)
+                            .border_style(self.style_fg(Color::Cyan)),
+                    )
+                    .wrap(Wrap { trim: false });
+                    frame.render_widget(loading, root_chunks[1]);
+                }
+                UiState::Empty => {
+                    let empty = Paragraph::new(vec![
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            "  0 Verified Alerts",
+                            self.style_fg_bold(COLOR_EMERALD),
+                        )),
+                        Line::from("  Target workspace passed deterministic Layer-1 & Guard checks."),
+                        Line::from(
+                            "  Press [R] to rescan, [1/2/3] Live/Static/Chat, [d] Doctor, [?] Help, or [q] to quit.",
+                        ),
+                    ])
+                    .block(
+                        Block::default()
+                            .title(" ALERT FEED (EMPTY) ")
+                            .borders(Borders::ALL)
+                            .border_style(self.style_fg(COLOR_EMERALD)),
+                    )
+                    .wrap(Wrap { trim: false });
+                    frame.render_widget(empty, root_chunks[1]);
+                }
+                UiState::Error(err_msg) => {
+                    let err_box = Paragraph::new(vec![
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            format!("  Error: {}", err_msg),
+                            self.style_fg_bold(Color::Red),
+                        )),
+                        Line::from(
+                            "  Verify target path permissions or snapshot integrity, then press [R] to retry.",
+                        ),
+                    ])
+                    .block(
+                        Block::default()
+                            .title(" STATUS: ERROR ")
+                            .borders(Borders::ALL)
+                            .border_style(self.style_fg(Color::Red)),
+                    )
+                    .wrap(Wrap { trim: false });
+                    frame.render_widget(err_box, root_chunks[1]);
+                }
+                UiState::Populated => {
+                    if area.width >= 110 {
+                        self.render_wide_layout(frame, root_chunks[1]);
+                    } else {
+                        self.render_compact_layout(frame, root_chunks[1]);
+                    }
                 }
             }
         }
@@ -228,7 +233,7 @@ impl TuiApp {
     }
 
     /// 1-line header bar:
-    /// `VAEGIS [READ-ONLY] │ MODE: [1:LIVE(n) / 2:STATIC(m)] │ AIR-GAP: 0 B │ GUARD: ... │ [FROZEN: +N]`
+    /// `VAEGIS [READ-ONLY] │ MODE: [1:LIVE(n) / 2:STATIC(m) / 3:CHAT] │ AIR-GAP: 0 B │ GUARD: ... │ [FROZEN: +N]`
     fn render_header(&self, frame: &mut Frame, area: Rect) {
         let verified = self.active_verified_count();
         let unverified = self.unverified_count();
@@ -246,6 +251,7 @@ impl TuiApp {
 
         let live_tab = format!("1:LIVE({})", self.live_items.len());
         let static_tab = format!("2:STATIC({})", self.static_items.len());
+        let chat_tab = "3:CHAT";
         let live_style = if self.mode == TuiMode::Live {
             self.style_header(COLOR_EMERALD, true)
         } else {
@@ -253,6 +259,11 @@ impl TuiApp {
         };
         let static_style = if self.mode == TuiMode::Static {
             self.style_header(Color::Cyan, true)
+        } else {
+            self.style_header(COLOR_SLATE_MUTED, false)
+        };
+        let chat_style = if self.mode == TuiMode::Chat {
+            self.style_header(COLOR_MAGENTA, true)
         } else {
             self.style_header(COLOR_SLATE_MUTED, false)
         };
@@ -264,6 +275,8 @@ impl TuiApp {
             Span::styled(live_tab.clone(), live_style),
             Span::styled(" / ", self.style_header(COLOR_BORDER_DIM, false)),
             Span::styled(static_tab.clone(), static_style),
+            Span::styled(" / ", self.style_header(COLOR_BORDER_DIM, false)),
+            Span::styled(chat_tab, chat_style),
             Span::styled("]", self.style_header(COLOR_SLATE_MUTED, false)),
             Span::styled(" │ ", self.style_header(COLOR_BORDER_DIM, false)),
             Span::styled(
@@ -290,6 +303,8 @@ impl TuiApp {
             + live_tab.chars().count()
             + " / ".chars().count()
             + static_tab.chars().count()
+            + " / ".chars().count()
+            + chat_tab.chars().count()
             + "] │ AIR-GAP: ".chars().count()
             + self.telemetry.net_tx_bytes.to_string().len()
             + " B │ GUARD: ".chars().count()
@@ -2064,18 +2079,386 @@ impl TuiApp {
         }
     }
 
+    /// Air-Gapped Security Chat workbench (`3:CHAT`) — strictly loopback & ephemeral RAM-only.
+    fn render_chat_workbench(&mut self, frame: &mut Frame, area: Rect) {
+        let status_height: u16 = if area.width >= 118 { 1 } else { 2 };
+        let has_attached = self.chat.session.attached_context().is_some();
+        let attached_height: u16 = if has_attached {
+            if area.width >= 100 { 1 } else { 2 }
+        } else {
+            0
+        };
+        let input_height: u16 = if area.height >= 16 { 4 } else { 3 };
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(status_height),
+                Constraint::Length(attached_height),
+                Constraint::Min(4),
+                Constraint::Length(input_height),
+            ])
+            .split(area);
+
+        // 1. Status bar strip
+        let ctx_usage = self.chat.session.current_context_usage();
+        let (engine_label, engine_color) = match self.chat.llm_online {
+            Some(true) => ("ONLINE", COLOR_EMERALD),
+            Some(false) => ("OFFLINE", COLOR_AMBER),
+            None => ("PROBING", Color::Cyan),
+        };
+        let guard_short = match self.guard_mode {
+            GuardEngineMode::OnnxCpu => "ONNX",
+            GuardEngineMode::DeterministicRegex => "REGEX",
+        };
+        let ctx_color = if ctx_usage.percent_used >= 85 {
+            COLOR_AMBER
+        } else {
+            Color::Cyan
+        };
+        let status_spans = vec![
+            Span::styled(" 4B ENGINE: ", self.style_fg(COLOR_SLATE_MUTED)),
+            Span::styled(engine_label, self.style_fg_bold(engine_color)),
+            Span::styled(" · CTX: ", self.style_fg(COLOR_SLATE_MUTED)),
+            Span::styled(
+                format!(
+                    "{}/{} ({}%)",
+                    ctx_usage.used_tokens, ctx_usage.limit_tokens, ctx_usage.percent_used
+                ),
+                self.style_fg_bold(ctx_color),
+            ),
+            Span::styled(" · GUARD: ", self.style_fg(COLOR_SLATE_MUTED)),
+            Span::styled(guard_short, self.style_fg_bold(Color::Cyan)),
+            Span::styled(" · RAG: ", self.style_fg(COLOR_SLATE_MUTED)),
+            Span::styled(
+                if self.chat.use_rag { "ON" } else { "OFF" },
+                self.style_fg_bold(if self.chat.use_rag {
+                    COLOR_EMERALD
+                } else {
+                    COLOR_SLATE_MUTED
+                }),
+            ),
+            Span::styled(" · REDACT: ", self.style_fg(COLOR_SLATE_MUTED)),
+            Span::styled(
+                if self.chat.redact_secrets { "ON" } else { "OFF" },
+                self.style_fg_bold(if self.chat.redact_secrets {
+                    COLOR_EMERALD
+                } else {
+                    COLOR_AMBER
+                }),
+            ),
+            Span::styled(" · STRICT: ", self.style_fg(COLOR_SLATE_MUTED)),
+            Span::styled(
+                if self.chat.strict_guard { "ON" } else { "OFF" },
+                self.style_fg_bold(if self.chat.strict_guard {
+                    COLOR_AMBER
+                } else {
+                    COLOR_SLATE_MUTED
+                }),
+            ),
+            Span::styled(" · ", self.style_fg(COLOR_BORDER_DIM)),
+            Span::styled("RAM-ONLY", self.style_fg_bold(COLOR_MAGENTA)),
+            Span::styled(" · ", self.style_fg(COLOR_BORDER_DIM)),
+            Span::styled(
+                format!("NET TX: {} B", self.telemetry.net_tx_bytes),
+                self.style_fg_bold(COLOR_EMERALD),
+            ),
+        ];
+        let status_strip = Paragraph::new(Line::from(status_spans)).wrap(Wrap { trim: false });
+        frame.render_widget(status_strip, chunks[0]);
+
+        // 2. Optional slim Attached Context banner
+        if let Some(ctx) = self.chat.session.attached_context() {
+            let mut meta_parts: Vec<String> = Vec::new();
+            if let Some(ref rid) = ctx.reference_id {
+                if !rid.trim().is_empty() {
+                    meta_parts.push(rid.clone());
+                }
+            }
+            if let Some(ref anchor) = ctx.file_or_anchor {
+                if !anchor.trim().is_empty() {
+                    meta_parts.push(anchor.clone());
+                }
+            }
+            let meta_suffix = if meta_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", meta_parts.join(" · "))
+            };
+            let banner_line = Line::from(vec![
+                Span::styled(" [ATTACHED] ", self.style_fg_bold(COLOR_AMBER)),
+                Span::styled(
+                    format!("[{}] ", ctx.source_kind),
+                    self.style_fg_bold(Color::Cyan),
+                ),
+                Span::styled(ctx.title.clone(), self.style_emphasis()),
+                Span::styled(meta_suffix, self.style_fg(COLOR_SLATE_MUTED)),
+                Span::styled("  (Ctrl+X detach)", self.style_fg(COLOR_EMERALD)),
+            ]);
+            let banner = Paragraph::new(banner_line).wrap(Wrap { trim: false });
+            frame.render_widget(banner, chunks[1]);
+        }
+
+        // 3. Main scrollable transcript pane
+        let transcript_border = if !self.chat.input_focused {
+            COLOR_BORDER_ACTIVE
+        } else {
+            COLOR_BORDER_DIM
+        };
+        let prov_title_tag = match self.chat.model_is_official {
+            Some(true) => " · OFFICIAL VAEGIS-4B ✓",
+            Some(false) => " · CUSTOM / UNVERIFIED MODEL",
+            None => "",
+        };
+        let transcript_title = if self.chat.is_streaming {
+            format!(" 3:CHAT — VAEGIS-4B SECURITY CHAT [STREAMING...]{prov_title_tag} ")
+        } else {
+            format!(" 3:CHAT — VAEGIS-4B SECURITY CHAT (RAM-ONLY){prov_title_tag} ")
+        };
+        let transcript_block = Block::default()
+            .title(transcript_title)
+            .borders(Borders::ALL)
+            .border_style(self.style_fg(transcript_border));
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if self.chat.display_entries.is_empty() && !self.chat.is_streaming {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  VAegis-4B-Looped — Air-Gapped Defensive Security & Compliance Chat",
+                self.style_fg_bold(Color::Cyan),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  Ephemeral RAM-only session (0 bytes written to disk, 0 bytes non-loopback egress).",
+                self.style_fg(COLOR_EMERALD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  Domain Scope:",
+                self.style_emphasis(),
+            )));
+            lines.push(Line::from(
+                "  • SAST / CWE / CVE / SBOM / IaC / MCP Agent vulnerability triage & minimal unified diffs",
+            ));
+            lines.push(Line::from(
+                "  • Host / SSH / network forensics, defensive incident containment, crypto & auth hardening",
+            ));
+            lines.push(Line::from(
+                "  • Vietnam 2026 compliance: 116/2025/QH15, 91/2025/QH15, 71/2025/QH15, 134/2025/QH15, TT09 & TT50",
+            ));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  Workflow Tip: Press [1] or [2], select any finding, and press [A] (\"Ask 4B\") to attach redacted context.",
+                self.style_fg(Color::Cyan),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  Controls: [Enter] Send · [Esc] Cancel/Scroll · [Ctrl+L] Wipe RAM · [Ctrl+R] RAG · [Ctrl+P] Redact · [Ctrl+G] Strict",
+                self.style_fg(COLOR_SLATE_MUTED),
+            )));
+            if self.chat.llm_online != Some(true) {
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled("  [4B LOCAL SERVER] ", self.style_fg_bold(COLOR_AMBER)),
+                    Span::styled(
+                        format!(
+                            "{} — run `vaegis llm start` (or press [R] when unfocused to re-check)",
+                            self.chat.llm_status_note
+                        ),
+                        self.style_fg(COLOR_AMBER),
+                    ),
+                ]));
+            }
+        } else {
+            for entry in &self.chat.display_entries {
+                match entry.role {
+                    ChatRole::User => {
+                        let mut first = true;
+                        for raw_line in entry.content.lines() {
+                            if first {
+                                lines.push(Line::from(vec![
+                                    Span::styled(" YOU ▸ ", self.style_fg_bold(Color::Cyan)),
+                                    Span::styled(raw_line.to_string(), self.style_emphasis()),
+                                ]));
+                                first = false;
+                            } else {
+                                lines.push(Line::from(format!("       {raw_line}")));
+                            }
+                        }
+                        if first {
+                            lines.push(Line::from(Span::styled(
+                                " YOU ▸ ",
+                                self.style_fg_bold(Color::Cyan),
+                            )));
+                        }
+                    }
+                    ChatRole::Assistant | ChatRole::System => {
+                        lines.push(Line::from(Span::styled(
+                            " VAEGIS-4B ▸",
+                            self.style_fg_bold(COLOR_EMERALD),
+                        )));
+                        if let Some(ref warn) = entry.guard_warning {
+                            let (badge, color) = if entry.guard_blocked {
+                                (" [GUARD BLOCKED] ", Color::Red)
+                            } else {
+                                (" [GUARD WARNING] ", COLOR_AMBER)
+                            };
+                            lines.push(Line::from(vec![
+                                Span::styled(badge, self.style_fg_bold(color)),
+                                Span::styled(warn.clone(), self.style_fg(color)),
+                            ]));
+                        }
+                        for raw_line in entry.content.lines() {
+                            lines.push(Line::from(format!("  {raw_line}")));
+                        }
+                        if !entry.citations.is_empty() {
+                            let cites = entry
+                                .citations
+                                .iter()
+                                .map(|c| format!("[{}] {}", c.id, c.title))
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            lines.push(Line::from(vec![
+                                Span::styled("  RAG: ", self.style_fg_bold(Color::Cyan)),
+                                Span::styled(cites, self.style_fg(COLOR_SLATE_MUTED)),
+                            ]));
+                        }
+                        if let Some(ref metrics) = entry.metrics_line {
+                            lines.push(Line::from(Span::styled(
+                                format!("  {metrics}"),
+                                self.style_fg(COLOR_SLATE_MUTED),
+                            )));
+                        }
+                    }
+                }
+                lines.push(Line::from(""));
+            }
+
+            if self.chat.is_streaming {
+                let mut hdr = vec![Span::styled(
+                    " VAEGIS-4B ▸ ",
+                    self.style_fg_bold(COLOR_EMERALD),
+                )];
+                let live_meta = match (self.chat.streaming_ttft_ms, self.chat.streaming_tps) {
+                    (Some(ttft), Some(tps)) => {
+                        format!("[STREAMING · TTFT {:.0}ms · {:.1} tok/s]", ttft, tps)
+                    }
+                    (Some(ttft), None) => format!("[STREAMING · TTFT {:.0}ms]", ttft),
+                    _ => "[STREAMING...]".to_string(),
+                };
+                hdr.push(Span::styled(live_meta, self.style_fg(COLOR_AMBER)));
+                lines.push(Line::from(hdr));
+
+                if self.chat.streaming_buffer.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "  (prefilling prompt on local loopback 4B...)▌",
+                        self.style_fg(COLOR_SLATE_MUTED),
+                    )));
+                } else {
+                    let stream_lines: Vec<&str> = self.chat.streaming_buffer.split('\n').collect();
+                    let last_idx = stream_lines.len().saturating_sub(1);
+                    for (idx, sline) in stream_lines.iter().enumerate() {
+                        if idx == last_idx {
+                            lines.push(Line::from(vec![
+                                Span::raw(format!("  {sline}")),
+                                Span::styled("▌", self.style_fg_bold(Color::Cyan)),
+                            ]));
+                        } else {
+                            lines.push(Line::from(format!("  {sline}")));
+                        }
+                    }
+                }
+            }
+        }
+
+        let inner_width = chunks[2].width.saturating_sub(2).max(1) as usize;
+        let inner_height = chunks[2].height.saturating_sub(2).max(1) as usize;
+        let total_visual_lines: usize = lines
+            .iter()
+            .map(|line| {
+                let w = line.width();
+                if w == 0 {
+                    1
+                } else {
+                    w.div_ceil(inner_width)
+                }
+            })
+            .sum();
+        let max_scroll = total_visual_lines.saturating_sub(inner_height) as u16;
+        self.chat.last_max_scroll = max_scroll;
+        if self.chat.follow_tail || self.chat.scroll_offset > max_scroll {
+            self.chat.scroll_offset = max_scroll;
+        }
+
+        let transcript = Paragraph::new(lines)
+            .block(transcript_block)
+            .scroll((self.chat.scroll_offset, 0))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(transcript, chunks[2]);
+
+        if total_visual_lines > inner_height {
+            let mut sb_state = ScrollbarState::new(total_visual_lines)
+                .position(self.chat.scroll_offset as usize);
+            let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .style(self.style_fg(COLOR_SLATE_MUTED));
+            frame.render_stateful_widget(sb, chunks[2], &mut sb_state);
+        }
+
+        // 4. Bottom input composer box
+        let input_border = if self.chat.input_focused {
+            COLOR_BORDER_ACTIVE
+        } else {
+            COLOR_BORDER_DIM
+        };
+        let input_title = if self.chat.input_focused {
+            " [INPUT — Enter: Send | Esc: Cancel/Scroll | Ctrl+L: Wipe RAM | Ctrl+R: RAG | Ctrl+G: Strict] "
+        } else {
+            " [INPUT (scroll mode) — i/Enter: Focus | j/k: Scroll | 1/2: Live/Static | q: Quit] "
+        };
+        let input_line = if self.chat.input_buffer.is_empty() && !self.chat.input_focused {
+            Line::from(Span::styled(
+                " Press [i] or [Enter] to focus input and ask VAegis-4B...",
+                self.style_fg(COLOR_SLATE_MUTED),
+            ))
+        } else {
+            let cursor = if self.chat.input_focused { "_" } else { "" };
+            Line::from(vec![
+                Span::styled(" > ", self.style_fg_bold(Color::Cyan)),
+                Span::styled(
+                    format!("{}{}", self.chat.input_buffer, cursor),
+                    self.style_emphasis(),
+                ),
+            ])
+        };
+        let input_box = Paragraph::new(input_line)
+            .block(
+                Block::default()
+                    .title(input_title)
+                    .borders(Borders::ALL)
+                    .border_style(self.style_fg(input_border)),
+            )
+            .wrap(Wrap { trim: false });
+        frame.render_widget(input_box, chunks[3]);
+    }
+
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let width = area.width as usize;
-        let nav_bar = if width >= 150 {
-            "[1/2] Mode [F] Fleet [h] Host/SSH [v] View [Tab] Pane [Space] Freeze [/f] Filter [g] Guard [e] ±25L [r] Redact [t] Trace [c] Copy [m] Mute [x] Export [d] Doctor [R] Poll [s] Settings [?] Help [q] Quit"
+        let nav_bar = if self.mode == TuiMode::Chat {
+            if width >= 132 {
+                "[1/2/3] Mode [Enter] Send [Esc] Cancel/Scroll [i] Focus [Ctrl+L] Wipe RAM [Ctrl+R] RAG [Ctrl+P] Redact [Ctrl+G] Strict [Ctrl+X] Detach [?] Help [q] Quit"
+            } else if width >= 92 {
+                "[1/2/3] Mode [Enter] Send [Esc] Scroll [Ctrl+L] Wipe [Ctrl+R] RAG [Ctrl+G] Strict [?] Help [q] Quit"
+            } else {
+                "[1/2/3] [i] Type [Esc] Scroll [Ctrl+L] Wipe [?] Help [q] Quit"
+            }
+        } else if width >= 156 {
+            "[1/2/3] Mode [A] Ask 4B [F] Fleet [h] Host/SSH [v] View [Tab] Pane [Space] Freeze [/f] Filter [g] Guard [e] ±25L [r] Redact [t] Trace [c] Copy [m] Mute [x] Export [d] Doctor [R] Poll [s] Settings [?] Help [q] Quit"
         } else if width >= 120 {
-            "[1/2] Mode [F] Fleet [h] Host [v] View [Tab] Pane [Space] Freeze [/f] Filter [g] Guard [e] ±25L [t] Trace [m] Mute [x] Export [d] Doctor [s] Settings [?] Help [q] Quit"
+            "[1/2/3] Mode [A] Ask 4B [F] Fleet [h] Host [v] View [Tab] Pane [/f] Filter [g] Guard [e] ±25L [t] Trace [m] Mute [x] Export [d] Doctor [s] Settings [?] Help [q] Quit"
         } else if width >= 96 {
-            "[1/2] Mode [F] Fleet [h] Host [v] View [Tab] Pane [/f] Filter [g] Guard [e] ±25L [m] Mute [x] Export [d] Doctor [?] Help [q] Quit"
+            "[1/2/3] Mode [A] Ask 4B [F] Fleet [h] Host [v] View [Tab] Pane [/f] Filter [g] Guard [m] Mute [x] Export [d] Doctor [?] Help [q] Quit"
         } else if width >= 74 {
-            "[1/2] Mode [F] Fleet [h] Host [v] View [Tab] Pane [/f] Filter [g] Guard [s] Settings [?] Help [q] Quit"
+            "[1/2/3] Mode [A] Ask 4B [F] Fleet [h] Host [v] View [Tab] Pane [g] Guard [s] Settings [?] Help [q] Quit"
         } else {
-            "[1/2] [F] Fleet [h] Host [v] View [j/k] Nav [?] Help [q] Quit"
+            "[1/2/3] [A] 4B [F] Fleet [h] Host [j/k] Nav [?] Help [q] Quit"
         };
 
         let is_vi = self.config.locale == "vi";

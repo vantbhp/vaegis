@@ -18,11 +18,12 @@ pub mod worker;
 pub use clipboard::{copy_to_clipboard, format_osc52_clipboard, ClipboardOutcome};
 pub use state::{
     matches_structured_filter, ActiveModal, ActivePane, DoctorOverlayData, ExpandedContextState,
-    ExportFormat, QuickFilter, TuiApp, TuiItem, TuiMode,
+    ExportFormat, QuickFilter, TuiApp, TuiChatDisplayEntry, TuiChatState, TuiItem, TuiMode,
 };
 pub use worker::{LiveWatchConfig, TuiWorker, WorkerCommand, WorkerEvent};
 
 use crate::guard_deterministic::ScanOptions;
+use crate::local_chat::ChatTurnOptions;
 use anyhow::{bail, Result};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
@@ -34,6 +35,8 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn restore_terminal_state() {
@@ -160,9 +163,52 @@ pub fn run_interactive_tui(mut app: TuiApp) -> Result<()> {
                 }
             }
 
+            if app.chat.llm_health_check_requested {
+                app.chat.llm_health_check_requested = false;
+                let endpoint = app.effective_llm_endpoint();
+                let model_path = app
+                    .config
+                    .llm_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from);
+                let models_dir = app.effective_models_dir();
+                let _ = worker.send(WorkerCommand::CheckLlmHealth {
+                    endpoint,
+                    model_path,
+                    models_dir,
+                });
+            }
+
+            if let Some(user_input) = app.chat.chat_send_requested.take() {
+                let options = ChatTurnOptions {
+                    endpoint: Some(app.effective_llm_endpoint()),
+                    redact_secrets: app.chat.redact_secrets,
+                    use_rag: app.chat.use_rag,
+                    strict_guard: app.chat.strict_guard,
+                    ..ChatTurnOptions::default()
+                };
+                let dispatched = worker.send(WorkerCommand::SendChatTurn {
+                    session: app.chat.session.clone(),
+                    user_input,
+                    options,
+                    cancel: Arc::clone(&app.chat.cancel_flag),
+                });
+                if !dispatched {
+                    app.chat.is_streaming = false;
+                    app.status_message = Some("Chat worker channel unavailable".to_string());
+                }
+            }
+
             terminal.draw(|f| app.render(f))?;
 
-            if event::poll(Duration::from_millis(120))? {
+            let poll_timeout = if app.chat.is_streaming {
+                Duration::from_millis(30)
+            } else {
+                Duration::from_millis(120)
+            };
+            if event::poll(poll_timeout)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         app.handle_key_event(key);
@@ -187,8 +233,9 @@ pub fn run_interactive_tui(mut app: TuiApp) -> Result<()> {
         Ok(())
     })();
 
-    // Restore terminal immediately and detach background worker so pressing [q] exits in <10ms
-    // even if an SSH/Fleet poll or ONNX warmup is mid-flight.
+    // Restore terminal immediately, cancel any active 4B stream, and detach background worker so
+    // pressing [q] exits in <10ms even if an SSH/Fleet poll, ONNX warmup, or 4B stream is mid-flight.
+    app.chat.cancel_flag.store(true, Ordering::Relaxed);
     worker.signal_shutdown_detached();
     disable_raw_mode()?;
     execute!(
@@ -531,7 +578,7 @@ mod tests {
             .with_guard_mode(GuardEngineMode::OnnxCpu);
         let out_wide = app_wide.render_to_string(140, 40);
         assert!(out_wide.contains("VAEGIS [READ-ONLY]"));
-        assert!(out_wide.contains("MODE: [1:LIVE(0) / 2:STATIC(2)]"));
+        assert!(out_wide.contains("MODE: [1:LIVE(0) / 2:STATIC(2) / 3:CHAT]"));
         assert!(out_wide.contains("AIR-GAP: 0 B"));
         assert!(out_wide.contains("GUARD: ONNX CPU"));
         assert!(!out_wide.to_lowercase().contains("qwen"));
@@ -1547,5 +1594,356 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("REGEX fallback"));
+    }
+
+    #[test]
+    fn chat_mode_switch_typing_submit_esc_unfocus_and_quit_work() {
+        let mut app = TuiApp::new(Tier::Community, sample_alerts(), sample_telemetry());
+        assert_eq!(app.mode, TuiMode::Static);
+
+        // Press '3' to switch to 3:CHAT
+        app.handle_key(KeyCode::Char('3'));
+        assert_eq!(app.mode, TuiMode::Chat);
+        assert!(app.chat.input_focused);
+        assert!(app.chat.llm_health_check_requested);
+
+        // Typing characters including 'q', '1', '2' while focused MUST go into input_buffer without quitting/switching
+        for ch in "Explain SQLi q12".chars() {
+            app.handle_key(KeyCode::Char(ch));
+        }
+        assert!(!app.should_quit);
+        assert_eq!(app.mode, TuiMode::Chat);
+        assert_eq!(app.chat.input_buffer, "Explain SQLi q12");
+
+        // Backspace trims last char
+        app.handle_key(KeyCode::Backspace);
+        assert_eq!(app.chat.input_buffer, "Explain SQLi q1");
+
+        // Enter submits the prompt, clears input_buffer, sets streaming + chat_send_requested
+        app.handle_key(KeyCode::Enter);
+        assert!(app.chat.input_buffer.is_empty());
+        assert!(app.chat.is_streaming);
+        assert_eq!(
+            app.chat.chat_send_requested.as_deref(),
+            Some("Explain SQLi q1")
+        );
+        assert_eq!(app.chat.display_entries.len(), 1);
+        assert_eq!(
+            app.chat.display_entries[0].role,
+            crate::local_chat::ChatRole::User
+        );
+
+        // Esc while streaming cancels active stream first without unfocusing
+        app.handle_key(KeyCode::Esc);
+        assert!(app.chat.cancel_flag.load(Ordering::Relaxed));
+        assert!(!app.chat.is_streaming);
+        assert!(app.chat.input_focused);
+
+        // Second Esc unfocuses input box so navigation / mode switch / quit work
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.chat.input_focused);
+        assert!(!app.should_quit);
+
+        // 'i' re-focuses, Esc unfocuses, then 'q' quits cleanly
+        app.handle_key(KeyCode::Char('i'));
+        assert!(app.chat.input_focused);
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.chat.input_focused);
+        app.handle_key(KeyCode::Char('q'));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn uppercase_a_attaches_redacted_finding_context_and_ctrl_shortcuts_work() {
+        let mut alerts = sample_alerts();
+        alerts[0].evidence.code_lines.push(
+            "AWS_SECRET = \"AKIAIOSFODNN7EXAMPLE\"".to_string(),
+        );
+        let mut app = TuiApp::new(Tier::Enterprise, alerts, sample_telemetry())
+            .with_guard_mode(GuardEngineMode::OnnxCpu);
+
+        // Press 'A' in 2:STATIC mode to attach selected finding and jump to 3:CHAT
+        app.handle_key(KeyCode::Char('A'));
+        assert_eq!(app.mode, TuiMode::Chat);
+        assert!(app.chat.input_focused);
+        assert!(app.chat.input_buffer.contains("Explain root cause"));
+
+        let attached = app
+            .chat
+            .session
+            .attached_context()
+            .expect("selected finding must be attached");
+        assert_eq!(attached.source_kind, "SAST");
+        assert!(attached.file_or_anchor.as_deref().unwrap_or("").contains("src/payments.py"));
+        assert!(!attached.snippet.contains("AKIAIOSFODNN7EXAMPLE"));
+
+        // Ctrl+R / Ctrl+P / Ctrl+G toggle RAG / Redact / Strict even while input_focused == true
+        assert!(app.chat.use_rag);
+        assert!(app.chat.redact_secrets);
+        assert!(!app.chat.strict_guard);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(!app.chat.use_rag);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(!app.chat.redact_secrets);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.chat.strict_guard);
+
+        // Ctrl+X detaches attached context cleanly
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.chat.session.attached_context().is_none());
+
+        // Re-attach from 1:LIVE mode as well
+        app = app.with_harness_report(sample_harness_report());
+        app.handle_key(KeyCode::Esc); // unfocus
+        app.handle_key(KeyCode::Char('1'));
+        assert_eq!(app.mode, TuiMode::Live);
+        app.handle_key(KeyCode::Char('A'));
+        assert_eq!(app.mode, TuiMode::Chat);
+        let live_attached = app
+            .chat
+            .session
+            .attached_context()
+            .expect("live finding must be attached");
+        assert_eq!(live_attached.source_kind, "LIVE");
+        assert!(live_attached.title.contains("Outbound C2 Socket"));
+
+        // Submit a turn and verify Ctrl+L wipes RAM session + display entries + attached context
+        app.handle_key(KeyCode::Enter);
+        assert!(!app.chat.display_entries.is_empty());
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(app.chat.display_entries.is_empty());
+        assert!(app.chat.session.turns().is_empty());
+        assert!(app.chat.session.attached_context().is_none());
+        assert!(app.chat.input_buffer.is_empty());
+        assert!(!app.chat.is_streaming);
+    }
+
+    #[test]
+    fn renders_chat_workbench_wide_compact_and_no_color_without_panic() {
+        use crate::local_chat::{
+            ChatGuardSummary, ChatRagCitation, ChatTurnMetrics, ChatTurnResult, ContextUsage,
+        };
+        use crate::guard_onnx::ThreatCategory;
+
+        let mut app = TuiApp::new(Tier::Enterprise, sample_alerts(), sample_telemetry())
+            .with_guard_mode(GuardEngineMode::OnnxCpu);
+
+        // Attach finding via 'A' and simulate streaming + completion + guard warning + RAG citation
+        app.handle_key(KeyCode::Char('A'));
+        app.apply_worker_event(WorkerEvent::LlmHealthChecked {
+            online: true,
+            detail: "llama-server (HTTP 200 ready)".to_string(),
+            model_provenance_badge: "OFFICIAL VAEGIS-4B ✓".to_string(),
+            model_is_official: Some(true),
+        });
+        app.handle_key(KeyCode::Enter);
+        app.apply_worker_event(WorkerEvent::ChatChunk {
+            delta: "Use parameterized SQL queries".to_string(),
+            ttft_ms: Some(124.5),
+            decode_tok_per_sec: Some(46.2),
+        });
+
+        let streaming_wide = app.render_to_string(120, 36);
+        assert!(streaming_wide.contains("3:CHAT"));
+        assert!(streaming_wide.contains("4B ENGINE: ONLINE"));
+        assert!(streaming_wide.contains("CTX:"));
+        assert!(streaming_wide.contains("GUARD: ONNX"));
+        assert!(streaming_wide.contains("RAG: ON"));
+        assert!(streaming_wide.contains("REDACT: ON"));
+        assert!(streaming_wide.contains("STRICT: OFF"));
+        assert!(streaming_wide.contains("RAM-ONLY"));
+        assert!(streaming_wide.contains("NET TX: 0 B"));
+        assert!(streaming_wide.contains("[ATTACHED]"));
+        assert!(streaming_wide.contains("Use parameterized SQL queries"));
+        assert!(streaming_wide.contains("▌"));
+
+        let mut updated_session = app.chat.session.clone();
+        updated_session.push_exchange(
+            "Explain root cause, exploit risk, and minimal safe fix for this finding.".to_string(),
+            "Use parameterized queries to prevent CWE-89 SQL injection.".to_string(),
+        );
+        app.apply_worker_event(WorkerEvent::ChatComplete {
+            result: Box::new(ChatTurnResult {
+                available: true,
+                assistant_reply: "Use parameterized queries to prevent CWE-89 SQL injection."
+                    .to_string(),
+                guard: ChatGuardSummary {
+                    mode: GuardEngineMode::OnnxCpu,
+                    flagged: true,
+                    blocked: false,
+                    wrapped_untrusted: true,
+                    category: ThreatCategory::PromptInjection,
+                    score: 0.89,
+                    latency_ms: 4.1,
+                    note: "Flagged PromptInjection (score 0.89) — isolated inside <untrusted_artifact>"
+                        .to_string(),
+                },
+                rag_citations: vec![ChatRagCitation {
+                    id: "VN-PDPL-91-2025".to_string(),
+                    title: "Luật Bảo vệ dữ liệu cá nhân 91/2025/QH15".to_string(),
+                    source: "VN Law".to_string(),
+                    score: 9.2,
+                    snippet: "SQLi protection".to_string(),
+                }],
+                metrics: ChatTurnMetrics {
+                    endpoint: "http://127.0.0.1:8080".to_string(),
+                    model: Some("VAegis-4B-Looped".to_string()),
+                    ttft_ms: Some(124.5),
+                    prefill_tok_per_sec: Some(520.0),
+                    decode_tok_per_sec: Some(46.2),
+                    tokens_generated: 18,
+                    latency_ms: 510.0,
+                    redactions_applied: 1,
+                    cancelled: false,
+                    finish_reason: Some("stop".to_string()),
+                    context_usage: ContextUsage {
+                        used_tokens: 420,
+                        limit_tokens: 8192,
+                        percent_used: 5,
+                        trimmed_messages: 0,
+                    },
+                },
+            }),
+            updated_session: Box::new(updated_session),
+        });
+
+        let wide_done = app.render_to_string(120, 36);
+        assert!(wide_done.contains("[GUARD WARNING]"));
+        assert!(wide_done.contains("VN-PDPL-91-2025"));
+        assert!(wide_done.contains("TTFT 124ms | 46.2 tok/s | Redactions: 1"));
+
+        // Compact 90x30 renders cleanly without panic or truncation of core badges
+        let compact = app.render_to_string(90, 30);
+        assert!(compact.contains("4B ENGINE: ONLINE"));
+        assert!(compact.contains("RAM-ONLY"));
+        assert!(compact.contains("NET TX: 0 B"));
+
+        // Help modal documents 3:CHAT and Ask 4B ('A')
+        app.handle_key(KeyCode::Esc); // unfocus
+        app.handle_key(KeyCode::Char('?'));
+        let help = app.render_to_string(120, 32);
+        assert!(help.contains("3:CHAT"));
+        assert!(help.contains("Ask 4B about selected finding"));
+        app.handle_key(KeyCode::Esc);
+
+        // NO_COLOR invariant holds in 3:CHAT mode
+        app = app.with_no_color(true);
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                assert_eq!(buf[(x, y)].fg, Color::Reset);
+                assert_eq!(buf[(x, y)].bg, Color::Reset);
+            }
+        }
+    }
+
+    #[test]
+    fn worker_handles_llm_health_and_nonblocking_chat_stream_over_loopback() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        // Spin up a tiny loopback mock SSE server
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", addr.port());
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /health") {
+                    let body = r#"{"status":"ok"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let sse = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream\r\n",
+                        "Connection: close\r\n\r\n",
+                        "data: {\"model\":\"VAegis-4B-Looped\",\"choices\":[{\"delta\":{\"content\":\"Use prepared \"}}]}\n\n",
+                        "data: {\"model\":\"VAegis-4B-Looped\",\"choices\":[{\"delta\":{\"content\":\"statements.\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let _ = stream.write_all(sse.as_bytes());
+                }
+            }
+        });
+
+        let mut worker = TuiWorker::spawn(None);
+        assert!(worker.send(WorkerCommand::CheckLlmHealth {
+            endpoint: endpoint.clone(),
+            model_path: None,
+            models_dir: None,
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut health_ok = false;
+        while Instant::now() < deadline {
+            if let Some(WorkerEvent::LlmHealthChecked { online, .. }) = worker.try_recv() {
+                health_ok = online;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(health_ok, "CheckLlmHealth should detect loopback server ready");
+
+        let session = crate::local_chat::EphemeralChatSession::with_context_limit(4096);
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(worker.send(WorkerCommand::SendChatTurn {
+            session,
+            user_input: "How to fix CWE-89 SQL injection under Vietnam PDPL 91/2025?".to_string(),
+            options: ChatTurnOptions {
+                endpoint: Some(endpoint),
+                redact_secrets: true,
+                use_rag: true,
+                strict_guard: false,
+                ..ChatTurnOptions::default()
+            },
+            cancel,
+        }));
+
+        let mut chunks = String::new();
+        let mut completed: Option<Box<crate::local_chat::ChatTurnResult>> = None;
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 {
+            while let Some(evt) = worker.try_recv() {
+                match evt {
+                    WorkerEvent::ChatChunk { delta, .. } => chunks.push_str(&delta),
+                    WorkerEvent::ChatComplete { result, .. } => {
+                        completed = Some(result);
+                    }
+                    _ => {}
+                }
+            }
+            if completed.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        worker.shutdown();
+        let _ = server.join();
+
+        let res = completed.expect("worker must emit ChatComplete");
+        assert!(res.available);
+        assert_eq!(chunks, "Use prepared statements.");
+        assert_eq!(res.assistant_reply, "Use prepared statements.");
+        assert!(
+            !res.rag_citations.is_empty(),
+            "offline RAG index should attach relevant VN compliance / CWE citations"
+        );
     }
 }

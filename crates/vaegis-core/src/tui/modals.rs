@@ -1283,16 +1283,18 @@ impl TuiApp {
 
     /// `[?]` Complete keybindings overlay (Founder Decision #2 — zero collisions).
     fn render_help_overlay(&self, frame: &mut Frame, area: Rect) {
-        let popup_area = centered_rect(area, 78, 25);
+        let popup_area = centered_rect(area, 82, 27);
         let (overlay_style, block_style) = self.modal_styles();
 
         let lines = vec![
-            Line::from("  1 / 2           Switch mode: [1:LIVE] Watch/Inspect | [2:STATIC] Audit"),
+            Line::from("  1 / 2 / 3       Switch mode: [1:LIVE] | [2:STATIC] | [3:CHAT] Air-Gapped 4B"),
+            Line::from("  A               Ask 4B about selected finding (attaches redacted ctx -> 3:CHAT)"),
+            Line::from("  3:CHAT Ctrl     Ctrl+L Wipe RAM | Ctrl+R RAG | Ctrl+P Redact | Ctrl+G Strict | Ctrl+X Detach"),
             Line::from("  F / I / Enter   Multi-Host Fleet Matrix ([I] import ~/.ssh/config, [Enter] drill)"),
             Line::from("  h               Host / SSH Target & Live Watch control (Local <-> VPS)"),
             Line::from("  v               Cycle LIVE views: Alerts / Fleet / Flows&Telemetry / IPs / Procs"),
             Line::from("  Tab / Shift+Tab Cycle 3-pane focus (Feed -> Reasoning -> Evidence)"),
-            Line::from("  j / k / ↑ / ↓   Navigate feed or scroll focused detail pane"),
+            Line::from("  j / k / ↑ / ↓   Navigate feed or scroll focused detail / chat transcript"),
             Line::from("  PgUp/PgDn/End   Jump 10 rows/lines or jump to bottom (G)"),
             Line::from("  Space           Freeze / Resume Live Feed (queues events while frozen)"),
             Line::from("  /               Structured filter (sev:crit guard:quarantined src:deps)"),
@@ -1300,15 +1302,15 @@ impl TuiApp {
             Line::from("  g               Quarantine Inspector (score, signals, Alert Preserved)"),
             Line::from("  e               Expand / collapse ±25L redacted file context"),
             Line::from("  r               Redaction Summary (masked secret counts & previews)"),
-            Line::from("  R               Background Re-run / Rescan (read-only worker thread)"),
+            Line::from("  R               Background Re-run / Rescan (or probe 4B /health in 3:CHAT)"),
             Line::from("  t               Tool Trace Replay (tool name, args, latency, output)"),
-            Line::from("  c               Copy HITL playbook / diff (OSC 52 + native clipboard)"),
+            Line::from("  c               Copy HITL playbook / diff / 4B reply (OSC 52 + clipboard)"),
             Line::from("  m               Mute to Baseline with TTL (7d/30d/90d/Perm + audit)"),
             Line::from("  x               1-Key Export ([1] .md, [2] .sarif.json, [3] .html)"),
             Line::from("  d               Doctor Overlay (VRAM/RAM Fit Pill, Guard, Audit Chain)"),
             Line::from("  s               Settings, Models & Speed Profile (config.toml + Guard)"),
-            Line::from("  Esc             Close modal / collapse context / clear active filter"),
-            Line::from("  q / Ctrl+C      Quit VAegis TUI"),
+            Line::from("  Esc             Close modal / cancel 4B stream / unfocus chat / clear filter"),
+            Line::from("  q / Ctrl+C      Quit VAegis TUI (instant exit, wipes 3:CHAT RAM)"),
         ];
 
         let overlay = Paragraph::new(lines)

@@ -4,6 +4,26 @@ All notable changes to **VAegis Community** (`vantbhp/vaegis`) are documented in
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-14
+
+### Added
+
+- **Air-Gapped Ephemeral Security Chat (`crates/vaegis-core/src/local_chat.rs`, CLI, TUI & Desktop):**
+  - **Strictly Ephemeral RAM-Only Sessions:** Conversation history stays exclusively in process RAM and is zeroized on `clear()` and `Drop` (zero chat history files written to disk; audit trail records metadata hashes only).
+  - **Domain-Locked Defensive System Prompt:** Anchored at message index `0` for `llama-server` KV prefix caching (`--cache-reuse 256`), constraining `VAegis-4B-Looped` to VAegis usage, AppSec, SOC/Host/Network triage, and Vietnam 2026 compliance (Laws 116/2025, 91/2025, 71/2025, 134/2025/QH15 & NHNN Circulars 09/50) while politely declining off-topic prompts.
+  - **5-Layer Guarded Chat Pipeline:** Input/output deterministic `SecretRedactor` → CPU ONNX Prompt Guard (`0 GB VRAM`; defaults to clear warning + `<untrusted_artifact>` isolation wrapper for safe SOC payload inspection, with optional `--strict-guard` / UI toggle to hard-block) → Offline Tantivy BM25 RAG citations → strict loopback (`127.0.0.1`) SSE streaming with `<250 ms` `AtomicBool` cancellation.
+  - **CLI (`vaegis chat`):** Interactive streaming REPL (`/file`, `/rag`, `/redact`, `/strict`, `/status`, `/clear`, `/exit`, `Ctrl+C` stop), 1-shot & piped `stdin` review (`git diff | vaegis chat "..."`), opt-in `--auto-llm` cleanup guard, and `--json` output.
+  - **TUI (`3:CHAT` & `A` Ask 4B):** Dedicated `3:CHAT` workbench mode with non-blocking threaded streaming, `A` shortcut from `1:LIVE` / `2:STATIC` to attach any finding/alert as redacted context, `Ctrl+L` RAM wipe, and instant `q` quit.
+  - **Desktop (`VAegis.app` `Chat ⌘8`):** Full streaming `ChatView` (0 inline styles, strict CSP), integrated opt-in **Start 4B Engine** button, **Stop**, `% Context` meter, RAG / Auto-Redact / Strict Guard toggles, collapsible RAG citations, and 1-click **"Ask in 4B Chat"** buttons in Scanner and Harness.
+- **Official Model Provenance & Responsible Defensive Use (`runtime.rs`, `config.rs`, `SECURITY.md`, `NOTICE`):**
+  - **Cryptographic GGUF Verification (`OFFICIAL VAEGIS-4B ✓` vs `CUSTOM / UNVERIFIED MODEL`):** Pinned SHA-256 verification for official `vantbhp/VAegis-4B-Looped` GGUF artifacts (`Q4_K_M` & `Q8_0`) with RAM-cached `(path, size, mtime)` lookup and prominent provenance badges across CLI, TUI, and Desktop.
+  - **Enterprise Verified-Only Policy (`require_verified_models`):** New `config.toml` / `VAEGIS_REQUIRE_VERIFIED_MODELS` gate that hard-blocks launching unverified third-party or modified GGUF models when enabled.
+  - **Non-Agentic Boundary & Trademark Notice:** Documented the strictly Read-Only / non-agentic Community boundary and Apache-2.0 §6 Trademark notice in `SECURITY.md` and `NOTICE`.
+
+### Fixed
+
+- **Multi-Turn Context & Truncation Fix (`runtime.rs`, `local_chat.rs`, `commands.rs`):** Switched local `llama-server` launcher from `--parallel 2` (which split context per slot) to single-slot `--parallel 1` with full `16,384`-token `n_ctx_slot` under `Balanced` / `Max Speed` (`4096` full slot under `Low RAM`), upgraded `DEFAULT_CHAT_MAX_TOKENS` to `2048` with UTF-8/Vietnamese-aware token estimation and server `timings` synchronization, and added `"chat_template_kwargs": { "enable_thinking": false }` so thinking-capable templates stream directly to `delta.content` without mid-sentence truncation.
+
 ## [1.1.1] - 2026-12-14
 
 ### Added

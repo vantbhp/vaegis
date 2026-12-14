@@ -566,6 +566,22 @@ export function ModelsSystemView({
               )}
 
               <div className="row-wrap">
+                {llmStatus && llmStatus.modelProvenance !== "missing" && (
+                  <span
+                    className={`badge ${
+                      llmStatus.modelProvenance === "official_verified"
+                        ? "badge-safe"
+                        : "badge-warn"
+                    }`}
+                    title={
+                      llmStatus.modelSha256
+                        ? `SHA-256: ${llmStatus.modelSha256}`
+                        : undefined
+                    }
+                  >
+                    {llmStatus.modelProvenanceLabel}
+                  </span>
+                )}
                 {llmStatus?.managedByApp && llmStatus.running ? (
                   <button
                     type="button"

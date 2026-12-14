@@ -12,11 +12,18 @@ use crate::guard_onnx::{
     AiGuardConfig, AiGuardEngine, GuardEngineMode, PINNED_GUARD_ONNX_SHA256,
     PINNED_GUARD_TOKENIZER_SHA256,
 };
+use crate::local_chat::{
+    stream_guarded_chat_turn, ChatTurnOptions, ChatTurnResult, EphemeralChatSession,
+};
 use crate::models::{ScanSummary, Tier};
 use crate::network_harness::{run_harness, HarnessConfig, HarnessReport};
 use crate::paths::discover_local_models;
+use crate::rag_offline::{default_vn_compliance_docs, OfflineRagIndex};
+use crate::runtime::probe_local_llm_health;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use sysinfo::System;
@@ -63,6 +70,17 @@ pub enum WorkerCommand {
         models_dir: Option<PathBuf>,
         threshold: f32,
     },
+    CheckLlmHealth {
+        endpoint: String,
+        model_path: Option<PathBuf>,
+        models_dir: Option<PathBuf>,
+    },
+    SendChatTurn {
+        session: EphemeralChatSession,
+        user_input: String,
+        options: ChatTurnOptions,
+        cancel: Arc<AtomicBool>,
+    },
     RefreshTelemetry,
     Shutdown,
 }
@@ -96,6 +114,24 @@ pub enum WorkerEvent {
         latency_ms: Option<f32>,
         fallback_reason: Option<String>,
         status_note: String,
+    },
+    LlmHealthChecked {
+        online: bool,
+        detail: String,
+        model_provenance_badge: String,
+        model_is_official: Option<bool>,
+    },
+    ChatChunk {
+        delta: String,
+        ttft_ms: Option<f64>,
+        decode_tok_per_sec: Option<f64>,
+    },
+    ChatComplete {
+        result: Box<ChatTurnResult>,
+        updated_session: Box<EphemeralChatSession>,
+    },
+    ChatError {
+        error: String,
     },
 }
 
@@ -185,6 +221,8 @@ fn worker_loop(
     let mut sys: Option<System> = None;
     let mut last_telemetry = Instant::now();
     let mut last_live_poll = Instant::now();
+    let mut last_guard_engine: Option<Arc<AiGuardEngine>> = None;
+    let mut cached_rag_index: Option<Arc<OfflineRagIndex>> = None;
 
     loop {
         match cmd_rx.recv_timeout(POLL_SLICE) {
@@ -260,9 +298,115 @@ fn worker_loop(
                 models_dir,
                 threshold,
             }) => {
-                let outcome = reload_guard_engine(model_path, models_dir, threshold);
+                let (outcome, loaded_engine) = reload_guard_engine(model_path, models_dir, threshold);
+                last_guard_engine = loaded_engine;
                 if evt_tx.send(outcome).is_err() {
                     break;
+                }
+            }
+            Ok(WorkerCommand::CheckLlmHealth {
+                endpoint,
+                model_path,
+                models_dir,
+            }) => {
+                let tx = evt_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("vaegis-tui-llm-health".to_string())
+                    .spawn(move || {
+                        let health = probe_local_llm_health(&endpoint);
+                        let detail = if health.ready {
+                            format!("{} ({})", health.engine_kind, health.detail)
+                        } else {
+                            health.detail
+                        };
+                        let resolved_gguf = model_path
+                            .filter(|p| p.is_file())
+                            .or_else(|| {
+                                models_dir
+                                    .as_deref()
+                                    .and_then(|d| discover_local_models(d).preferred_llm_gguf)
+                            });
+                        let (badge, is_official) = match resolved_gguf
+                            .as_deref()
+                            .and_then(|p| crate::runtime::classify_llm_gguf_provenance(p).ok())
+                        {
+                            Some(prov) => (
+                                prov.badge_label,
+                                Some(
+                                    prov.status
+                                        == crate::runtime::ModelProvenanceStatus::OfficialVerified,
+                                ),
+                            ),
+                            None => ("NO GGUF".to_string(), None),
+                        };
+                        let _ = tx.send(WorkerEvent::LlmHealthChecked {
+                            online: health.ready,
+                            detail,
+                            model_provenance_badge: badge,
+                            model_is_official: is_official,
+                        });
+                    });
+            }
+            Ok(WorkerCommand::SendChatTurn {
+                mut session,
+                user_input,
+                options,
+                cancel,
+            }) => {
+                if options.use_rag && cached_rag_index.is_none() {
+                    if let Ok(index) = OfflineRagIndex::build_in_ram(default_vn_compliance_docs()) {
+                        cached_rag_index = Some(Arc::new(index));
+                    }
+                }
+                let guard_arc = last_guard_engine.clone();
+                let rag_arc = if options.use_rag {
+                    cached_rag_index.clone()
+                } else {
+                    None
+                };
+                let tx = evt_tx.clone();
+                let spawn_res = thread::Builder::new()
+                    .name("vaegis-tui-chat-stream".to_string())
+                    .spawn(move || {
+                        let chunk_tx = tx.clone();
+                        let outcome = stream_guarded_chat_turn(
+                            &mut session,
+                            &user_input,
+                            &options,
+                            guard_arc.as_deref(),
+                            rag_arc.as_deref(),
+                            &cancel,
+                            move |chunk| {
+                                if !chunk.done {
+                                    let _ = chunk_tx.send(WorkerEvent::ChatChunk {
+                                        delta: chunk.delta,
+                                        ttft_ms: chunk.ttft_ms,
+                                        decode_tok_per_sec: chunk.decode_tok_per_sec,
+                                    });
+                                }
+                            },
+                        );
+                        match outcome {
+                            Ok(result) => {
+                                let _ = tx.send(WorkerEvent::ChatComplete {
+                                    result: Box::new(result),
+                                    updated_session: Box::new(session),
+                                });
+                            }
+                            Err(error) => {
+                                let _ = tx.send(WorkerEvent::ChatError { error });
+                            }
+                        }
+                    });
+                if let Err(err) = spawn_res {
+                    if evt_tx
+                        .send(WorkerEvent::ChatError {
+                            error: format!("Failed to spawn chat stream worker: {err}"),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -301,7 +445,7 @@ fn reload_guard_engine(
     model_path: Option<PathBuf>,
     models_dir: Option<PathBuf>,
     threshold: f32,
-) -> WorkerEvent {
+) -> (WorkerEvent, Option<Arc<AiGuardEngine>>) {
     let effective_path = model_path
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| {
@@ -312,16 +456,19 @@ fn reload_guard_engine(
 
     let Some(path) = effective_path else {
         let reason = "no ONNX guard model configured or discovered".to_string();
-        return WorkerEvent::GuardEngineReloaded {
-            mode: GuardEngineMode::DeterministicRegex,
-            sha256_verified: false,
-            latency_ms: None,
-            fallback_reason: Some(reason),
-            status_note: format!(
-                "Guard reloaded: REGEX fallback (threshold {:.2}; no ONNX model found)",
-                threshold
-            ),
-        };
+        return (
+            WorkerEvent::GuardEngineReloaded {
+                mode: GuardEngineMode::DeterministicRegex,
+                sha256_verified: false,
+                latency_ms: None,
+                fallback_reason: Some(reason),
+                status_note: format!(
+                    "Guard reloaded: REGEX fallback (threshold {:.2}; no ONNX model found)",
+                    threshold
+                ),
+            },
+            None,
+        );
     };
 
     let cfg = AiGuardConfig {
@@ -353,24 +500,30 @@ fn reload_guard_engine(
                     threshold
                 )
             };
-            WorkerEvent::GuardEngineReloaded {
-                mode,
-                sha256_verified,
-                latency_ms: Some(latency_ms),
-                fallback_reason,
-                status_note,
-            }
+            (
+                WorkerEvent::GuardEngineReloaded {
+                    mode,
+                    sha256_verified,
+                    latency_ms: Some(latency_ms),
+                    fallback_reason,
+                    status_note,
+                },
+                Some(Arc::new(engine)),
+            )
         }
         Err(err) => {
             // Security invariant: NEVER silently ignore WeightSecurity / SHA-256 tamper failures.
             let reason = format!("SECURITY BLOCKED: {err}");
-            WorkerEvent::GuardEngineReloaded {
-                mode: GuardEngineMode::DeterministicRegex,
-                sha256_verified: false,
-                latency_ms: None,
-                fallback_reason: Some(reason),
-                status_note: format!("Guard reload BLOCKED (fail-closed): {err}"),
-            }
+            (
+                WorkerEvent::GuardEngineReloaded {
+                    mode: GuardEngineMode::DeterministicRegex,
+                    sha256_verified: false,
+                    latency_ms: None,
+                    fallback_reason: Some(reason),
+                    status_note: format!("Guard reload BLOCKED (fail-closed): {err}"),
+                },
+                None,
+            )
         }
     }
 }

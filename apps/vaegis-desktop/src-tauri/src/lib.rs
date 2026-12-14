@@ -27,6 +27,7 @@ pub fn run() {
                     let _ = window.hide();
                 } else {
                     tray::stop_background_watch_on_exit();
+                    commands::shutdown_managed_local_llm();
                 }
             }
         })
@@ -56,6 +57,11 @@ pub fn run() {
             commands::pick_model_file,
             commands::import_local_model_cmd,
             commands::explain_finding_local_llm,
+            commands::get_local_llm_status,
+            commands::start_local_llm,
+            commands::stop_local_llm,
+            commands::set_perf_profile,
+            commands::run_local_benchmark,
             commands::get_tray_watch_status,
             commands::set_background_watch,
             commands::run_host_harness,
@@ -73,6 +79,12 @@ pub fn run() {
             commands::get_suppressions,
             commands::toggle_suppression,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running VAegis Community Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building VAegis Community Desktop")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                tray::stop_background_watch_on_exit();
+                commands::shutdown_managed_local_llm();
+            }
+        });
 }

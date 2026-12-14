@@ -250,6 +250,65 @@ export interface LocalLlmExplainResponse {
   explanation: string;
   redactionsApplied: number;
   latencyMs: number;
+  ttftMs?: number | null;
+  tokensPerSec?: number | null;
+}
+
+export interface LlmExplainChunkEvent {
+  requestId: string;
+  delta: string;
+  done: boolean;
+  ttftMs: number | null;
+  tokensPerSec: number | null;
+}
+
+export type PerfProfile = "balanced" | "max_speed" | "low_ram";
+
+export interface LocalLlmStatusResponse {
+  running: boolean;
+  ready: boolean;
+  managedByApp: boolean;
+  engineKind: string;
+  endpoint: string;
+  activeModel: string | null;
+  perfProfile: PerfProfile | string;
+  perfCores: number;
+  llamaServerAvailable: boolean;
+  discoveredGgufs: string[];
+  discoveredGuardOnnx: string | null;
+  guardMode: string;
+  detail: string;
+}
+
+export interface GuardBenchmarkDto {
+  warmP50Ms: number;
+  warmP95Ms: number;
+  multiWindowMs: number;
+  lruHitMs: number;
+  mode: string;
+  sha256Verified: boolean;
+  samples: number;
+}
+
+export interface LlmBenchmarkDto {
+  reachable: boolean;
+  engineKind: string;
+  endpoint: string;
+  model: string | null;
+  ttftMs: number | null;
+  decodeTokPerSec: number | null;
+  prefillTokPerSec: number | null;
+  totalMs: number | null;
+  tokensGenerated: number;
+  detail: string;
+}
+
+export interface LocalBenchmarkResponse {
+  guard: GuardBenchmarkDto;
+  llm: LlmBenchmarkDto | null;
+  perfCores: number;
+  perfProfile: PerfProfile | string;
+  elapsedMs: number;
 }
 
 export interface TrayWatchStatusDto {

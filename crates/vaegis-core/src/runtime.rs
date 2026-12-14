@@ -1,10 +1,16 @@
-use crate::hw_probe::{probe_hardware, select_profile, AcceleratorKind, HardwareSnapshot, RuntimeAllocationPlan};
+use crate::hw_probe::{
+    detect_performance_cores, probe_hardware, select_profile, AcceleratorKind, HardwareSnapshot,
+    RuntimeAllocationPlan,
+};
+use crate::proxy::is_strict_loopback_http_url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write as IoWrite};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use thiserror::Error;
 
 /// Safe, non-code-executing model weight formats allowed by SPEC_LOOPED_CONTRACT L4.
@@ -156,7 +162,214 @@ pub struct LauncherPlan {
     pub notes: Vec<String>,
 }
 
-/// Constructs an air-gapped, read-only launcher plan matching the detected hardware profile.
+/// Local inference speed profile controlling KV cache quantization, Flash Attention,
+/// prefix prompt caching, and zero-RAM n-gram speculative decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InferencePerfProfile {
+    /// Flash Attention + Q8_0 KV cache + Prefix prompt cache + P-core threads (default).
+    #[default]
+    Balanced,
+    /// Everything in Balanced + lossless 0-RAM n-gram prompt-lookup speculative decoding.
+    MaxSpeed,
+    /// Q4_0 KV cache + capped 4096 context for memory-constrained laptops/VMs.
+    LowRam,
+}
+
+impl InferencePerfProfile {
+    pub fn parse_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "max_speed" | "max-speed" | "fast" | "speculative" => Self::MaxSpeed,
+            "low_ram" | "low-ram" | "compact" => Self::LowRam,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::MaxSpeed => "max_speed",
+            Self::LowRam => "low_ram",
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced (FA + Q8_0 KV + Prefix Cache)",
+            Self::MaxSpeed => "Max Speed (+ N-gram Speculative)",
+            Self::LowRam => "Low RAM (FA + Q4_0 KV)",
+        }
+    }
+
+    pub fn kv_cache_type(&self) -> &'static str {
+        match self {
+            Self::Balanced | Self::MaxSpeed => "q8_0",
+            Self::LowRam => "q4_0",
+        }
+    }
+
+    pub fn speculative_ngram_enabled(&self) -> bool {
+        matches!(self, Self::MaxSpeed)
+    }
+}
+
+/// Detected loopback local LLM server health (compatible with both `llama-server` and `Basalt`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalLlmHealth {
+    pub reachable: bool,
+    pub ready: bool,
+    pub engine_kind: String,
+    pub endpoint: String,
+    pub detail: String,
+}
+
+fn parse_loopback_host_port(base_url: &str) -> Option<(String, u16)> {
+    let without_scheme = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))?;
+    let authority = without_scheme.split('/').next()?;
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = rest[..end].to_string();
+        let after = &rest[end + 1..];
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(8080);
+        Some((host, port))
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        Some((h.to_string(), p.parse::<u16>().ok()?))
+    } else {
+        Some((authority.to_string(), 8080))
+    }
+}
+
+/// Probes a strict loopback local LLM endpoint's `/health` route (supports both `llama-server`
+/// `{"status":"ok"}` and `Basalt` `{"loaded":true}` with zero external egress).
+pub fn probe_local_llm_health(base_url: &str) -> LocalLlmHealth {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let base = trimmed
+        .strip_suffix("/v1/chat/completions")
+        .or_else(|| trimmed.strip_suffix("/v1"))
+        .unwrap_or(trimmed);
+    let health_url = format!("{base}/health");
+    if !is_strict_loopback_http_url(&health_url) {
+        return LocalLlmHealth {
+            reachable: false,
+            ready: false,
+            engine_kind: "blocked".to_string(),
+            endpoint: health_url,
+            detail: "Non-loopback LLM endpoint rejected by air-gap policy".to_string(),
+        };
+    }
+
+    let Some((host, port)) = parse_loopback_host_port(base) else {
+        return LocalLlmHealth {
+            reachable: false,
+            ready: false,
+            engine_kind: "error".to_string(),
+            endpoint: health_url,
+            detail: "Invalid loopback endpoint URL".to_string(),
+        };
+    };
+
+    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
+        return LocalLlmHealth {
+            reachable: false,
+            ready: false,
+            engine_kind: "offline".to_string(),
+            endpoint: health_url,
+            detail: format!("Failed to resolve loopback address '{host}:{port}'"),
+        };
+    };
+    let Some(addr) = addrs.into_iter().find(|a| a.ip().is_loopback()) else {
+        return LocalLlmHealth {
+            reachable: false,
+            ready: false,
+            engine_kind: "blocked".to_string(),
+            endpoint: health_url,
+            detail: "Resolved address is not loopback".to_string(),
+        };
+    };
+
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
+        return LocalLlmHealth {
+            reachable: false,
+            ready: false,
+            engine_kind: "offline".to_string(),
+            endpoint: health_url,
+            detail: format!("Loopback server offline at {host}:{port}"),
+        };
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return LocalLlmHealth {
+            reachable: false,
+            ready: false,
+            engine_kind: "offline".to_string(),
+            endpoint: health_url,
+            detail: "Failed to write /health probe".to_string(),
+        };
+    }
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let resp_text = String::from_utf8_lossy(&raw);
+    let status_code = resp_text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = resp_text
+        .split_once("\r\n\r\n")
+        .or_else(|| resp_text.split_once("\n\n"))
+        .map(|(_, b)| b.trim())
+        .unwrap_or("");
+    let json_val: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let is_basalt = json_val
+        .as_ref()
+        .and_then(|v| v.get("loaded"))
+        .and_then(|v| v.as_bool())
+        .is_some();
+    let basalt_ready = json_val
+        .as_ref()
+        .and_then(|v| v.get("loaded"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let llama_status = json_val
+        .as_ref()
+        .and_then(|v| v.get("status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let ready = (status_code == 200)
+        && (basalt_ready
+            || llama_status.eq_ignore_ascii_case("ok")
+            || (!body.to_ascii_lowercase().contains("loading") && !body.is_empty()));
+    let engine_kind = if is_basalt {
+        "basalt".to_string()
+    } else {
+        "llama-server".to_string()
+    };
+    LocalLlmHealth {
+        reachable: status_code > 0,
+        ready,
+        engine_kind,
+        endpoint: health_url,
+        detail: if ready {
+            format!("HTTP {status_code} ready")
+        } else {
+            format!("HTTP {status_code} loading")
+        },
+    }
+}
+
+/// Constructs an air-gapped, read-only launcher plan matching the detected hardware profile
+/// using the default `Balanced` local inference speed profile.
 pub fn build_launcher_plan(
     allocation: &RuntimeAllocationPlan,
     model_path: &Path,
@@ -164,9 +377,96 @@ pub fn build_launcher_plan(
     bind_port: u16,
     prefer_podman: bool,
 ) -> LauncherPlan {
+    build_launcher_plan_with_profile(
+        allocation,
+        model_path,
+        bind_host,
+        bind_port,
+        prefer_podman,
+        InferencePerfProfile::Balanced,
+    )
+}
+
+/// Constructs an air-gapped, Basalt-inspired tuned `llama-server` launcher plan for the requested
+/// hardware allocation and performance profile (`Balanced`, `MaxSpeed`, or `LowRam`).
+pub fn build_launcher_plan_with_profile(
+    allocation: &RuntimeAllocationPlan,
+    model_path: &Path,
+    bind_host: &str,
+    bind_port: u16,
+    prefer_podman: bool,
+    perf_profile: InferencePerfProfile,
+) -> LauncherPlan {
     let model_str = model_path.display().to_string();
     let port_str = bind_port.to_string();
-    let ctx_str = allocation.max_ctx.to_string();
+    let effective_ctx = match perf_profile {
+        InferencePerfProfile::LowRam => allocation.max_ctx.min(4096),
+        InferencePerfProfile::Balanced | InferencePerfProfile::MaxSpeed => {
+            if matches!(allocation.accelerator, AcceleratorKind::Metal { .. })
+                && allocation.max_ctx == 4096
+            {
+                // Q8_0 KV halves attention cache memory vs F16, safely supporting 8192 ctx on 16GB Metal.
+                8192
+            } else {
+                allocation.max_ctx
+            }
+        }
+    };
+    let ctx_str = effective_ctx.to_string();
+    let perf_threads = detect_performance_cores().clamp(2, 16).to_string();
+    let kv_type = perf_profile.kv_cache_type().to_string();
+    let ngl = match &allocation.accelerator {
+        AcceleratorKind::Cuda { .. } | AcceleratorKind::Metal { .. } => "99",
+        AcceleratorKind::CpuOnly => "0",
+    };
+
+    let mut args = vec![
+        "--host".to_string(),
+        bind_host.to_string(),
+        "--port".to_string(),
+        port_str,
+        "--model".to_string(),
+        model_str,
+        "--ctx-size".to_string(),
+        ctx_str,
+        "--n-gpu-layers".to_string(),
+        ngl.to_string(),
+        "--batch-size".to_string(),
+        "2048".to_string(),
+        "--ubatch-size".to_string(),
+        allocation.chunk_prefill_tokens.to_string(),
+        "--threads".to_string(),
+        perf_threads.clone(),
+        "--threads-batch".to_string(),
+        perf_threads,
+        "--flash-attn".to_string(),
+        "on".to_string(),
+        "--cache-type-k".to_string(),
+        kv_type.clone(),
+        "--cache-type-v".to_string(),
+        kv_type,
+        "--parallel".to_string(),
+        "2".to_string(),
+        "--cont-batching".to_string(),
+        "--cache-reuse".to_string(),
+        "256".to_string(),
+        "--slot-prompt-similarity".to_string(),
+        "0.50".to_string(),
+        "--no-webui".to_string(),
+    ];
+
+    if perf_profile.speculative_ngram_enabled() {
+        args.extend([
+            "--spec-type".to_string(),
+            "ngram-simple".to_string(),
+            "--spec-ngram-simple-size-n".to_string(),
+            "12".to_string(),
+            "--spec-ngram-simple-size-m".to_string(),
+            "48".to_string(),
+            "--spec-draft-n-max".to_string(),
+            "16".to_string(),
+        ]);
+    }
 
     match &allocation.accelerator {
         AcceleratorKind::Cuda { .. } => {
@@ -179,24 +479,12 @@ pub fn build_launcher_plan(
             LauncherPlan {
                 backend,
                 program: "llama-server".to_string(),
-                args: vec![
-                    "--host".to_string(),
-                    bind_host.to_string(),
-                    "--port".to_string(),
-                    port_str,
-                    "--model".to_string(),
-                    model_str,
-                    "--ctx-size".to_string(),
-                    ctx_str,
-                    "--n-gpu-layers".to_string(),
-                    "99".to_string(),
-                    "--ubatch-size".to_string(),
-                    allocation.chunk_prefill_tokens.to_string(),
-                ],
+                args,
                 air_gapped_enforced: true,
                 read_only_enforced: true,
                 notes: vec![
                     "CUDA GPU backend via llama-server bound strictly to loopback (zero external egress)".to_string(),
+                    format!("Speed profile: {} (compatible with Basalt loopback upstream)", perf_profile.display_label()),
                     format!("Static Pool profile: {}", allocation.display_profile_label()),
                     "AI Guard runs on CPU (0 GB VRAM)".to_string(),
                 ],
@@ -205,48 +493,24 @@ pub fn build_launcher_plan(
         AcceleratorKind::Metal { .. } => LauncherPlan {
             backend: LauncherBackend::MacOsMetalLlamaServer,
             program: "llama-server".to_string(),
-            args: vec![
-                "--host".to_string(),
-                bind_host.to_string(),
-                "--port".to_string(),
-                port_str,
-                "--model".to_string(),
-                model_str,
-                "--ctx-size".to_string(),
-                ctx_str,
-                "--n-gpu-layers".to_string(),
-                "99".to_string(),
-                "--ubatch-size".to_string(),
-                allocation.chunk_prefill_tokens.to_string(),
-            ],
+            args,
             air_gapped_enforced: true,
             read_only_enforced: true,
             notes: vec![
                 "macOS Apple Silicon Metal backend bound strictly to loopback".to_string(),
+                format!("Speed profile: {} (Flash Attention + {} KV + P-core threads)", perf_profile.display_label(), perf_profile.kv_cache_type()),
                 "AI Guard runs on CPU (0 GB VRAM)".to_string(),
             ],
         },
         AcceleratorKind::CpuOnly => LauncherPlan {
             backend: LauncherBackend::CpuFallback,
             program: "llama-server".to_string(),
-            args: vec![
-                "--host".to_string(),
-                bind_host.to_string(),
-                "--port".to_string(),
-                port_str,
-                "--model".to_string(),
-                model_str,
-                "--ctx-size".to_string(),
-                ctx_str,
-                "--n-gpu-layers".to_string(),
-                "0".to_string(),
-                "--ubatch-size".to_string(),
-                allocation.chunk_prefill_tokens.to_string(),
-            ],
+            args,
             air_gapped_enforced: true,
             read_only_enforced: true,
             notes: vec![
                 "Pure CPU fallback mode (no GPU detected); bound strictly to loopback".to_string(),
+                format!("Speed profile: {}", perf_profile.display_label()),
             ],
         },
     }
@@ -427,5 +691,57 @@ mod tests {
             .recommended_launcher
             .args
             .contains(&"models/VAegis-4B-Looped-Q4_K_M.gguf".to_string()));
+    }
+
+    #[test]
+    fn launcher_profiles_emit_flash_attn_kv_quant_prefix_cache_and_optional_ngram_spec() {
+        let alloc = select_profile(
+            0.0,
+            16.0,
+            AcceleratorKind::Metal {
+                device_name: "Apple M4".to_string(),
+            },
+        );
+        let balanced = build_launcher_plan_with_profile(
+            &alloc,
+            Path::new("models/VAegis-4B-Looped-Q4_K_M.gguf"),
+            "127.0.0.1",
+            8080,
+            false,
+            InferencePerfProfile::Balanced,
+        );
+        assert!(balanced.args.contains(&"--flash-attn".to_string()));
+        assert!(balanced.args.contains(&"q8_0".to_string()));
+        assert!(balanced.args.contains(&"--cont-batching".to_string()));
+        assert!(balanced.args.contains(&"--cache-reuse".to_string()));
+        assert!(balanced.args.contains(&"--no-webui".to_string()));
+        assert!(!balanced.args.contains(&"--spec-type".to_string()));
+
+        let max_speed = build_launcher_plan_with_profile(
+            &alloc,
+            Path::new("models/VAegis-4B-Looped-Q4_K_M.gguf"),
+            "127.0.0.1",
+            8080,
+            false,
+            InferencePerfProfile::MaxSpeed,
+        );
+        assert!(max_speed.args.contains(&"--spec-type".to_string()));
+        assert!(max_speed.args.contains(&"ngram-simple".to_string()));
+
+        let low_ram = build_launcher_plan_with_profile(
+            &alloc,
+            Path::new("models/VAegis-4B-Looped-Q4_K_M.gguf"),
+            "127.0.0.1",
+            8080,
+            false,
+            InferencePerfProfile::LowRam,
+        );
+        assert!(low_ram.args.contains(&"q4_0".to_string()));
+        assert!(low_ram.args.contains(&"4096".to_string()));
+
+        // Air-gap check: non-loopback health probe is rejected immediately without network I/O
+        let blocked = probe_local_llm_health("https://example.com");
+        assert!(!blocked.reachable);
+        assert_eq!(blocked.engine_kind, "blocked");
     }
 }

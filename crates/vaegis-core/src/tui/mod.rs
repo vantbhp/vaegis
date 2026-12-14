@@ -81,67 +81,91 @@ pub fn run_interactive_tui(mut app: TuiApp) -> Result<()> {
                 app.apply_worker_event(evt);
             }
 
+            // Dispatch any startup or key-triggered background requests BEFORE polling input so
+            // TUI opens instantaneously (<100ms) while ONNX Guard, Live Host, Fleet, and Scan load async.
+            if app.guard_reload_requested {
+                app.guard_reload_requested = false;
+                let model_path = app
+                    .config
+                    .guard_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from);
+                let models_dir = app.effective_models_dir();
+                if worker.send(WorkerCommand::ReloadGuardEngine {
+                    model_path,
+                    models_dir,
+                    threshold: app.config.guard_threshold,
+                }) {
+                    app.status_message = Some(
+                        "Loading AI Guard engine (SHA-256 verify + warmup)..."
+                            .to_string(),
+                    );
+                }
+            }
+
+            if app.live_watch_update_pending {
+                app.live_watch_update_pending = false;
+                let _ = worker.send(WorkerCommand::UpdateLiveWatch(
+                    app.live_watch_config.clone(),
+                ));
+            }
+
+            if app.live_poll_requested {
+                app.live_poll_requested = false;
+                let poll_cfg = app
+                    .live_watch_config
+                    .as_ref()
+                    .map(|w| w.harness_config.clone())
+                    .unwrap_or_else(|| app.live_harness_config.clone());
+                let _ = worker.send(WorkerCommand::TriggerLivePoll { config: poll_cfg });
+            }
+
+            if app.fleet_poll_requested {
+                app.fleet_poll_requested = false;
+                let _ = worker.send(WorkerCommand::TriggerFleetPoll {
+                    hosts: app.fleet_hosts.clone(),
+                    concurrency: crate::fleet::DEFAULT_FLEET_CONCURRENCY,
+                    timeout_secs: 15,
+                    known_hosts: app.live_harness_config.ssh_known_hosts_path.clone(),
+                });
+            }
+
+            if app.rescan_requested {
+                app.rescan_requested = false;
+                let mut dispatched = false;
+                if let Some(ref scan_path) = app.scan_path {
+                    let options = ScanOptions {
+                        respect_gitignore: app.config.respect_gitignore,
+                        exclude_globs: app.config.exclude_globs.clone(),
+                        skip_tests: app.config.skip_tests,
+                    };
+                    dispatched |= worker.send(WorkerCommand::TriggerRescan {
+                        scan_path: scan_path.clone(),
+                        tier: app.tier,
+                        options,
+                    });
+                }
+                if let Some(ref watch) = app.live_watch_config {
+                    dispatched |= worker.send(WorkerCommand::TriggerLivePoll {
+                        config: watch.harness_config.clone(),
+                    });
+                }
+                if dispatched {
+                    app.status_message = Some(
+                        "Background rescan running (read-only, UI responsive)..."
+                            .to_string(),
+                    );
+                }
+            }
+
             terminal.draw(|f| app.render(f))?;
 
             if event::poll(Duration::from_millis(120))? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         app.handle_key_event(key);
-
-                        if app.live_watch_update_pending {
-                            app.live_watch_update_pending = false;
-                            let _ = worker.send(WorkerCommand::UpdateLiveWatch(
-                                app.live_watch_config.clone(),
-                            ));
-                        }
-
-                        if app.live_poll_requested {
-                            app.live_poll_requested = false;
-                            let poll_cfg = app
-                                .live_watch_config
-                                .as_ref()
-                                .map(|w| w.harness_config.clone())
-                                .unwrap_or_else(|| app.live_harness_config.clone());
-                            let _ = worker.send(WorkerCommand::TriggerLivePoll { config: poll_cfg });
-                        }
-
-                        if app.fleet_poll_requested {
-                            app.fleet_poll_requested = false;
-                            let _ = worker.send(WorkerCommand::TriggerFleetPoll {
-                                hosts: app.fleet_hosts.clone(),
-                                concurrency: crate::fleet::DEFAULT_FLEET_CONCURRENCY,
-                                timeout_secs: 15,
-                                known_hosts: app.live_harness_config.ssh_known_hosts_path.clone(),
-                            });
-                        }
-
-                        if app.rescan_requested {
-                            app.rescan_requested = false;
-                            let mut dispatched = false;
-                            if let Some(ref scan_path) = app.scan_path {
-                                let options = ScanOptions {
-                                    respect_gitignore: app.config.respect_gitignore,
-                                    exclude_globs: app.config.exclude_globs.clone(),
-                                    skip_tests: app.config.skip_tests,
-                                };
-                                dispatched |= worker.send(WorkerCommand::TriggerRescan {
-                                    scan_path: scan_path.clone(),
-                                    tier: app.tier,
-                                    options,
-                                });
-                            }
-                            if let Some(ref watch) = app.live_watch_config {
-                                dispatched |= worker.send(WorkerCommand::TriggerLivePoll {
-                                    config: watch.harness_config.clone(),
-                                });
-                            }
-                            if dispatched {
-                                app.status_message = Some(
-                                    "Background rescan running (read-only, UI responsive)..."
-                                        .to_string(),
-                                );
-                            }
-                        }
 
                         if app.export_requested {
                             app.execute_pending_export();
@@ -163,7 +187,9 @@ pub fn run_interactive_tui(mut app: TuiApp) -> Result<()> {
         Ok(())
     })();
 
-    worker.shutdown();
+    // Restore terminal immediately and detach background worker so pressing [q] exits in <10ms
+    // even if an SSH/Fleet poll or ONNX warmup is mid-flight.
+    worker.signal_shutdown_detached();
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -1273,5 +1299,253 @@ mod tests {
         let frame_procs = app.render_to_string(150, 34);
         assert!(frame_procs.contains("TOP RUNNING PROCESSES"));
         assert!(frame_procs.contains("SANITIZED LIVE LOG STREAM"));
+    }
+
+    #[test]
+    fn settings_panel_model_picker_perf_profile_inline_edit_autodiscover_and_save() {
+        use crate::paths::PINNED_GUARD_ONNX_FILENAME;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let audit_path = dir.path().join("audit_trail.jsonl");
+        // Subdir name intentionally includes 'q', 'w', 's', 'a', 'j', 'k' to prove inline text
+        // editing swallows modal shortcut letters safely without quitting or saving prematurely.
+        let vault_dir = dir.path().join("qwsajk_vault");
+        let guard_dir = vault_dir
+            .join("wave1_outputs")
+            .join("guard_enterprise_noncn");
+        let gguf_dir = vault_dir.join("wave1_outputs").join("gguf_clean");
+        fs::create_dir_all(&guard_dir).unwrap();
+        fs::create_dir_all(&gguf_dir).unwrap();
+
+        let guard_pinned = guard_dir.join(PINNED_GUARD_ONNX_FILENAME);
+        let guard_other = guard_dir.join("other-guard.onnx");
+        fs::write(&guard_pinned, b"fake-onnx-pinned").unwrap();
+        fs::write(guard_dir.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(&guard_other, b"fake-onnx-other").unwrap();
+
+        let gguf_q4 = gguf_dir.join("VAegis-4B-Looped-Q4_K_M.gguf");
+        let gguf_q8 = gguf_dir.join("VAegis-4B-Looped-Q8_0.gguf");
+        fs::write(&gguf_q4, b"fake-gguf-q4").unwrap();
+        fs::write(&gguf_q8, b"fake-gguf-q8").unwrap();
+
+        let mut app = TuiApp::new(Tier::Community, vec![], sample_telemetry())
+            .with_config(
+                VaegisConfig::default(),
+                Some(cfg_path.clone()),
+                Some(audit_path),
+            );
+
+        // Open [s] Settings modal
+        app.handle_key(KeyCode::Char('s'));
+        assert!(app.show_settings);
+        assert_eq!(app.settings_index, 0);
+
+        // Row 0: Left/Right steps guard_threshold by 0.05 in 0.05..=0.99
+        app.handle_key(KeyCode::Right);
+        assert!((app.config.guard_threshold - 0.70).abs() < 1e-5);
+        app.handle_key(KeyCode::Left);
+        assert!((app.config.guard_threshold - 0.65).abs() < 1e-5);
+
+        // Navigate to Row 6: Perf Profile ("balanced" -> "max_speed" -> "low_ram" -> "balanced" -> "max_speed")
+        for _ in 0..6 {
+            app.handle_key(KeyCode::Down);
+        }
+        assert_eq!(app.settings_index, 6);
+        let frame_bal = app.render_to_string(100, 26);
+        assert!(frame_bal.contains("Balanced (FA+Q8 KV)"));
+        assert!(frame_bal.contains("[REGEX fallback]"));
+
+        app.handle_key(KeyCode::Right);
+        assert_eq!(app.config.perf_profile, "max_speed");
+        let frame_fast = app.render_to_string(100, 26);
+        assert!(frame_fast.contains("Max Speed (+Ngram Spec)"));
+
+        app.handle_key(KeyCode::Right);
+        assert_eq!(app.config.perf_profile, "low_ram");
+        let frame_low = app.render_to_string(100, 26);
+        assert!(frame_low.contains("Low RAM (Q4 KV)"));
+
+        app.handle_key(KeyCode::Left);
+        assert_eq!(app.config.perf_profile, "max_speed");
+
+        // Navigate to Row 7: Models / Vault Dir and test inline edit + Esc cancel + real path commit
+        app.handle_key(KeyCode::Down);
+        assert_eq!(app.settings_index, 7);
+        app.handle_key(KeyCode::Enter);
+        assert!(app.settings_text_editing);
+
+        // Typing 'q' and 'w' must go into buffer without quitting or saving
+        app.handle_key(KeyCode::Char('q'));
+        app.handle_key(KeyCode::Char('w'));
+        assert!(!app.should_quit);
+        assert!(!cfg_path.exists());
+        assert_eq!(app.settings_text_buffer, "qw");
+
+        // Esc cancels text edit WITHOUT closing Settings modal
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.settings_text_editing);
+        assert!(app.show_settings);
+        assert!(app.config.models_dir.is_none());
+
+        // Enter inline edit again and type the real vault path containing q/w/s/a/j/k
+        app.handle_key(KeyCode::Enter);
+        assert!(app.settings_text_editing);
+        let vault_str = vault_dir.display().to_string();
+        for ch in vault_str.chars() {
+            app.handle_key(KeyCode::Char(ch));
+        }
+        assert!(!app.should_quit);
+        app.handle_key(KeyCode::Enter);
+        assert!(!app.settings_text_editing);
+        assert_eq!(app.config.models_dir.as_deref(), Some(vault_str.as_str()));
+
+        // Press [a] to auto-discover nested .onnx + .gguf and auto-select preferred candidates
+        app.handle_key(KeyCode::Char('a'));
+        assert_eq!(app.discovered_guard_candidates.len(), 2);
+        assert_eq!(app.discovered_llm_candidates.len(), 2);
+        assert_eq!(
+            app.config.guard_model.as_deref(),
+            Some(guard_pinned.display().to_string().as_str())
+        );
+        assert_eq!(
+            app.config.llm_model.as_deref(),
+            Some(gguf_q4.display().to_string().as_str())
+        );
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Auto-discovered 2 ONNX, 2 GGUF"));
+
+        // Row 8: Cycle Guard ONNX Model candidates + (auto/none) and back to pinned
+        app.handle_key(KeyCode::Down);
+        assert_eq!(app.settings_index, 8);
+        app.handle_key(KeyCode::Right);
+        assert_eq!(
+            app.config.guard_model.as_deref(),
+            Some(guard_other.display().to_string().as_str())
+        );
+        app.handle_key(KeyCode::Right);
+        assert!(app.config.guard_model.is_none());
+        app.handle_key(KeyCode::Right);
+        assert_eq!(
+            app.config.guard_model.as_deref(),
+            Some(guard_pinned.display().to_string().as_str())
+        );
+
+        // Row 9: Cycle Local 4B LLM (GGUF) candidates + (auto/none) and select Q8_0
+        app.handle_key(KeyCode::Down);
+        assert_eq!(app.settings_index, 9);
+        app.handle_key(KeyCode::Right);
+        assert_eq!(
+            app.config.llm_model.as_deref(),
+            Some(gguf_q8.display().to_string().as_str())
+        );
+
+        // Save with [w]: persists config.toml and flags live Guard hot-reload
+        assert!(!app.guard_reload_requested);
+        app.handle_key(KeyCode::Char('w'));
+        assert!(!app.settings_dirty);
+        assert!(app.guard_reload_requested);
+        assert!(cfg_path.is_file());
+
+        let loaded = load_effective_config_with_env(&cfg_path, None, |_| None).unwrap();
+        assert_eq!(loaded.config.models_dir.as_deref(), Some(vault_str.as_str()));
+        assert_eq!(
+            loaded.config.guard_model.as_deref(),
+            Some(guard_pinned.display().to_string().as_str())
+        );
+        assert_eq!(
+            loaded.config.llm_model.as_deref(),
+            Some(gguf_q8.display().to_string().as_str())
+        );
+        assert_eq!(loaded.config.perf_profile, "max_speed");
+
+        // Applying a live GuardEngineReloaded(OnnxCpu) event flips badge to [ONNX ✓] immediately
+        app.apply_worker_event(WorkerEvent::GuardEngineReloaded {
+            mode: GuardEngineMode::OnnxCpu,
+            sha256_verified: true,
+            latency_ms: Some(3.8),
+            fallback_reason: None,
+            status_note: "Guard hot-reloaded: ONNX CPU (SHA-256 verified, 3.8 ms)".to_string(),
+        });
+        assert_eq!(app.guard_mode, GuardEngineMode::OnnxCpu);
+        assert!(app.guard_sha256_verified);
+        assert_eq!(app.guard_latency_ms, Some(3.8));
+        assert!(app.guard_fallback_reason.is_none());
+        let frame_onnx = app.render_to_string(100, 26);
+        assert!(frame_onnx.contains("[ONNX ✓]"));
+    }
+
+    #[test]
+    fn worker_reload_guard_engine_fail_closed_on_tampered_onnx_and_updates_app_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_onnx = dir.path().join("tampered-guard.onnx");
+        fs::write(&fake_onnx, b"tampered-bytes-not-matching-pinned-sha256").unwrap();
+
+        let mut worker = TuiWorker::spawn(None);
+        assert!(worker.send(WorkerCommand::ReloadGuardEngine {
+            model_path: Some(fake_onnx),
+            models_dir: None,
+            threshold: 0.70,
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received: Option<WorkerEvent> = None;
+        while Instant::now() < deadline {
+            if let Some(evt) = worker.try_recv() {
+                if matches!(evt, WorkerEvent::GuardEngineReloaded { .. }) {
+                    received = Some(evt);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let evt = received.expect("worker must emit GuardEngineReloaded on tampered ONNX");
+        let mut app = TuiApp::new(Tier::Community, vec![], sample_telemetry());
+        app.apply_worker_event(evt);
+        assert_eq!(app.guard_mode, GuardEngineMode::DeterministicRegex);
+        assert!(!app.guard_sha256_verified);
+        assert!(app
+            .guard_fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("SECURITY BLOCKED"));
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("BLOCKED"));
+
+        // Empty models dir -> clean REGEX fallback event
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert!(worker.send(WorkerCommand::ReloadGuardEngine {
+            model_path: None,
+            models_dir: Some(empty_dir.path().to_path_buf()),
+            threshold: 0.65,
+        }));
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        let mut received_empty = false;
+        while Instant::now() < deadline2 {
+            if let Some(evt) = worker.try_recv() {
+                if matches!(evt, WorkerEvent::GuardEngineReloaded { .. }) {
+                    app.apply_worker_event(evt);
+                    received_empty = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        worker.shutdown();
+        assert!(received_empty, "worker must emit GuardEngineReloaded for empty vault");
+        assert_eq!(app.guard_mode, GuardEngineMode::DeterministicRegex);
+        assert!(!app.guard_sha256_verified);
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("REGEX fallback"));
     }
 }

@@ -2398,3 +2398,223 @@ textarea:focus-visible,
     grid-template-columns: 1fr;
   }
 }
+
+/* ==========================================================================
+   v1.1.1: Local AI Speed & Engine Control, Live Benchmark & Streaming (Zero Inline Styles)
+   ========================================================================== */
+
+.m-0 {
+  margin: 0;
+}
+
+.text-caption-compact {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.legend-dot-emerald {
+  background: var(--semantic-emerald);
+}
+
+.legend-dot-copper {
+  background: var(--accent-copper);
+}
+
+.details-summary-clickable {
+  cursor: pointer;
+}
+
+.blindspot-list {
+  margin-top: 8px;
+  margin-bottom: 0;
+  padding-left: 18px;
+}
+
+/* Quantized width steps for strict CSP RAM gauge segments (zero inline styles) */
+.w-pct-0 { width: 0%; }
+.w-pct-2 { width: 2%; }
+.w-pct-5 { width: 5%; }
+.w-pct-10 { width: 10%; }
+.w-pct-15 { width: 15%; }
+.w-pct-20 { width: 20%; }
+.w-pct-25 { width: 25%; }
+.w-pct-30 { width: 30%; }
+.w-pct-35 { width: 35%; }
+.w-pct-40 { width: 40%; }
+.w-pct-45 { width: 45%; }
+.w-pct-50 { width: 50%; }
+.w-pct-55 { width: 55%; }
+.w-pct-60 { width: 60%; }
+.w-pct-65 { width: 65%; }
+.w-pct-70 { width: 70%; }
+.w-pct-75 { width: 75%; }
+.w-pct-80 { width: 80%; }
+.w-pct-85 { width: 85%; }
+.w-pct-90 { width: 90%; }
+.w-pct-95 { width: 95%; }
+.w-pct-100 { width: 100%; }
+
+.speed-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.speed-profile-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-inset);
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.speed-profile-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.speed-profile-btn.active {
+  background: var(--accent-copper-soft);
+  border-color: var(--accent-copper-border);
+  color: var(--ink-primary);
+}
+
+.speed-profile-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.speed-profile-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: inherit;
+}
+
+.speed-profile-btn.active .speed-profile-title {
+  color: var(--accent-copper-hover);
+}
+
+.speed-profile-hint {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.engine-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.engine-model-select {
+  flex: 1 1 280px;
+  min-width: 220px;
+}
+
+.btn-danger-ghost {
+  background: var(--semantic-crimson-soft);
+  border-color: var(--semantic-crimson-border);
+  color: #fb7185;
+  font-weight: 600;
+}
+
+.btn-danger-ghost:hover:not(:disabled) {
+  background: rgba(225, 29, 72, 0.22);
+  border-color: var(--semantic-crimson);
+  color: #fda4af;
+}
+
+.bench-bento-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.bench-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bench-metrics-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.bench-metrics-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.bench-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.bench-metric-label {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.bench-metric-value {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.stream-cursor {
+  display: inline-block;
+  width: 6px;
+  height: 13px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 1px;
+  background: var(--accent-copper);
+  animation: vaegis-blink 900ms steps(2, start) infinite;
+}
+
+@keyframes vaegis-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.18;
+  }
+}
+
+@media (max-width: 900px) {
+  .speed-profile-grid,
+  .bench-bento-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .bench-metrics-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

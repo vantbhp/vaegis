@@ -233,10 +233,14 @@ impl ProxyState {
                 ..Default::default()
             })?
         };
-        // Strict air-gapped loopback client: no system proxy, no redirects (prevents SSRF redirect to non-loopback).
+        guard.warmup();
+        // Strict air-gapped loopback client: no system proxy, no redirects (prevents SSRF redirect to non-loopback),
+        // with persistent HTTP keep-alive and TCP_NODELAY for low-TTFT streaming to local llama-server/Basalt.
         let http_client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(4)
             .timeout(Duration::from_secs(120))
             .build()?;
         Ok(Self {

@@ -17,9 +17,12 @@ import type {
   HarnessTemplatesResponse,
   IdeMcpAuditResponse,
   ImportModelResponse,
+  LocalBenchmarkResponse,
   LocalLlmExplainResponse,
+  LocalLlmStatusResponse,
   McpInstallPreviewDto,
   McpInstallResultDto,
+  PerfProfile,
   RagSearchResponse,
   RagStatusResponse,
   SavedHostProfile,
@@ -397,6 +400,7 @@ export interface ExplainFindingLocalLlmArgs {
   cwe: string;
   snippet: string;
   endpoint?: string | null;
+  requestId?: string | null;
 }
 
 export async function explainFindingLocalLlm(
@@ -407,6 +411,49 @@ export async function explainFindingLocalLlm(
     cwe: args.cwe,
     snippet: args.snippet,
     endpoint: args.endpoint ?? undefined,
+    requestId: args.requestId ?? undefined,
+  });
+}
+
+export async function getLocalLlmStatus(
+  endpoint?: string | null
+): Promise<LocalLlmStatusResponse> {
+  return invokeTauri<LocalLlmStatusResponse>("get_local_llm_status", {
+    endpoint: endpoint ?? undefined,
+  });
+}
+
+export interface StartLocalLlmArgs {
+  modelPath?: string | null;
+  perfProfile?: PerfProfile | string | null;
+  port?: number | null;
+}
+
+export async function startLocalLlm(
+  args?: StartLocalLlmArgs
+): Promise<LocalLlmStatusResponse> {
+  return invokeTauri<LocalLlmStatusResponse>("start_local_llm", {
+    modelPath: args?.modelPath ?? undefined,
+    perfProfile: args?.perfProfile ?? undefined,
+    port: args?.port ?? undefined,
+  });
+}
+
+export async function stopLocalLlm(): Promise<LocalLlmStatusResponse> {
+  return invokeTauri<LocalLlmStatusResponse>("stop_local_llm", {});
+}
+
+export async function setPerfProfile(
+  profile: PerfProfile
+): Promise<PerfProfile> {
+  return invokeTauri<PerfProfile>("set_perf_profile", { profile });
+}
+
+export async function runLocalBenchmark(
+  endpoint?: string | null
+): Promise<LocalBenchmarkResponse> {
+  return invokeTauri<LocalBenchmarkResponse>("run_local_benchmark", {
+    endpoint: endpoint ?? undefined,
   });
 }
 

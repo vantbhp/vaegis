@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
   Bot,
@@ -23,6 +24,7 @@ import { useI18n } from "../i18n";
 import {
   explainFindingLocalLlm,
   exportScanReport,
+  isTauriRuntime,
   muteFindingWithTtl,
   pickScanDirectory,
   readFileContext,
@@ -35,6 +37,7 @@ import type {
   AlertSourceKind,
   ExportReportFormat,
   FileContextWindowDto,
+  LlmExplainChunkEvent,
   LocalLlmExplainResponse,
   ScanDirectoryResponse,
   VerifiedAlertDto,
@@ -188,9 +191,15 @@ export function ScannerView({
     useState<LocalLlmExplainResponse | null>(null);
   const [llmLoading, setLlmLoading] = useState<boolean>(false);
   const [llmError, setLlmError] = useState<string | null>(null);
+  const [llmStreamText, setLlmStreamText] = useState<string>("");
+  const [llmStreamTtftMs, setLlmStreamTtftMs] = useState<number | null>(null);
+  const [llmStreamTokPerSec, setLlmStreamTokPerSec] = useState<number | null>(
+    null
+  );
 
   const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lastDemoTriggerRef = useRef<number>(demoScanTrigger);
+  const activeExplainRequestIdRef = useRef<string | null>(null);
 
   const severityLabel = useCallback(
     (sev: SeverityFilter | AlertSeverity): string => {
@@ -488,12 +497,54 @@ export function ScannerView({
     : null;
 
   useEffect(() => {
+    activeExplainRequestIdRef.current = null;
     setContextWindow(null);
     setContextError(null);
     setLlmExplain(null);
     setLlmError(null);
+    setLlmStreamText("");
+    setLlmStreamTtftMs(null);
+    setLlmStreamTokPerSec(null);
     setMutePopoverOpen(false);
   }, [selectedAlertKey]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlistenFn: (() => void) | null = null;
+    void listen<LlmExplainChunkEvent>("vaegis://llm-explain-chunk", (event) => {
+      if (!active) return;
+      const payload = event.payload;
+      if (
+        !payload ||
+        payload.requestId !== activeExplainRequestIdRef.current
+      ) {
+        return;
+      }
+      if (payload.delta) {
+        setLlmStreamText((prev) => prev + payload.delta);
+      }
+      if (payload.ttftMs !== null && Number.isFinite(payload.ttftMs)) {
+        setLlmStreamTtftMs(payload.ttftMs);
+      }
+      if (
+        payload.tokensPerSec !== null &&
+        Number.isFinite(payload.tokensPerSec)
+      ) {
+        setLlmStreamTokPerSec(payload.tokensPerSec);
+      }
+    }).then((unlisten) => {
+      if (!active) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    });
+    return () => {
+      active = false;
+      if (unlistenFn) unlistenFn();
+    };
+  }, []);
 
   const handleLoadContext = useCallback(async (alert: VerifiedAlertDto) => {
     if (scanResult?.demoMode) {
@@ -588,19 +639,38 @@ export function ScannerView({
   }, []);
 
   const handleExplainLocalLlm = useCallback(async (alert: VerifiedAlertDto) => {
+    const reqId = `explain-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    activeExplainRequestIdRef.current = reqId;
     setLlmLoading(true);
     setLlmError(null);
+    setLlmExplain(null);
+    setLlmStreamText("");
+    setLlmStreamTtftMs(null);
+    setLlmStreamTokPerSec(null);
     try {
       const res = await explainFindingLocalLlm({
         title: alert.title,
         cwe: alert.cwe ?? alert.ruleId,
         snippet: alert.snippet || alert.title,
+        requestId: reqId,
       });
-      setLlmExplain(res);
+      if (activeExplainRequestIdRef.current === reqId) {
+        setLlmExplain(res);
+        if (res.ttftMs !== undefined && res.ttftMs !== null) {
+          setLlmStreamTtftMs(res.ttftMs);
+        }
+        if (res.tokensPerSec !== undefined && res.tokensPerSec !== null) {
+          setLlmStreamTokPerSec(res.tokensPerSec);
+        }
+      }
     } catch (err) {
-      setLlmError(err instanceof Error ? err.message : String(err));
+      if (activeExplainRequestIdRef.current === reqId) {
+        setLlmError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLlmLoading(false);
+      if (activeExplainRequestIdRef.current === reqId) {
+        setLlmLoading(false);
+      }
     }
   }, []);
 
@@ -977,10 +1047,10 @@ export function ScannerView({
 
           {scanResult && (scanResult.blindSpots?.length ?? 0) > 0 && (
             <details className="export-banner export-banner-err">
-              <summary className="font-semibold text-amber" style={{ cursor: "pointer" }}>
+              <summary className="font-semibold text-amber details-summary-clickable">
                 BLIND SPOTS ({scanResult.blindSpots?.length ?? 0} paths not fully inspected — never silently treated as clean)
               </summary>
-              <ul className="mono-tech mono-xs" style={{ marginTop: 8, paddingLeft: 18 }}>
+              <ul className="mono-tech mono-xs blindspot-list">
                 {scanResult.blindSpots?.slice(0, 20).map((bs, idx) => (
                   <li key={`${bs.stage}-${bs.path}-${idx}`}>
                     [{bs.stage}] {bs.path} — {bs.reason}
@@ -1391,41 +1461,69 @@ export function ScannerView({
                         </div>
                       )}
 
-                      {(llmExplain || llmError) && (
+                      {(llmLoading || llmExplain || llmError || llmStreamText.length > 0) && (
                         <div className="llm-explain-box">
                           <div className="row-between-wrap">
                             <span className="field-label panel-heading-inline">
                               <Bot size={13} className="icon-accent" />
                               <span>{t("scanner.explainTitle")}</span>
                             </span>
-                            {llmExplain && (
-                              <div className="pill-row">
-                                <span
-                                  className={`badge ${
-                                    llmExplain.available
-                                      ? "badge-safe"
-                                      : "badge-warn"
-                                  }`}
-                                >
-                                  {llmExplain.available
-                                    ? t("scanner.explainOnlineBadge")
-                                    : t("scanner.explainOfflineBadge")}
+                            <div className="pill-row">
+                              {llmLoading ? (
+                                <span className="badge badge-copper">
+                                  {t("scanner.explainStreamingBadge")}
                                 </span>
+                              ) : (
+                                llmExplain && (
+                                  <span
+                                    className={`badge ${
+                                      llmExplain.available
+                                        ? "badge-safe"
+                                        : "badge-warn"
+                                    }`}
+                                  >
+                                    {llmExplain.available
+                                      ? t("scanner.explainOnlineBadge")
+                                      : t("scanner.explainOfflineBadge")}
+                                  </span>
+                                )
+                              )}
+                              {llmStreamTtftMs !== null && (
+                                <span className="badge badge-info mono-tech">
+                                  {t("scanner.explainTtft", {
+                                    ms: Math.round(llmStreamTtftMs),
+                                  })}
+                                </span>
+                              )}
+                              {llmStreamTokPerSec !== null && (
+                                <span className="badge badge-safe mono-tech">
+                                  {t("scanner.explainTokSec", {
+                                    tps: llmStreamTokPerSec.toFixed(1),
+                                  })}
+                                </span>
+                              )}
+                              {llmExplain && (
                                 <span className="mono-xs text-muted">
                                   {llmExplain.latencyMs} ms ·{" "}
                                   {llmExplain.redactionsApplied} redacted
                                 </span>
-                              </div>
-                            )}
+                              )}
+                            </div>
                           </div>
                           {llmError ? (
                             <span className="text-crimson">{llmError}</span>
                           ) : (
-                            llmExplain && (
-                              <p className="llm-explain-body">
-                                {llmExplain.explanation}
-                              </p>
-                            )
+                            <p className="llm-explain-body">
+                              {llmLoading
+                                ? llmStreamText
+                                : llmExplain?.explanation ?? llmStreamText}
+                              {llmLoading && (
+                                <span
+                                  className="stream-cursor"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </p>
                           )}
                         </div>
                       )}

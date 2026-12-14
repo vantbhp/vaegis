@@ -1,14 +1,56 @@
+#[cfg(feature = "onnx-runtime")]
+use crate::hw_probe::detect_performance_cores;
 use crate::runtime::{validate_weight_extension, WeightFormat, WeightSecurityError};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use thiserror::Error;
 
 #[cfg(feature = "onnx-runtime")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+
+/// Maximum number of recent guard verdicts retained in the process-local in-memory LRU cache.
+const GUARD_VERDICT_CACHE_CAPACITY: usize = 256;
+/// Run sliding windows sequentially (batch=1) so DeBERTa/mDeBERTa disentangled attention
+/// matrices stay hot inside CPU L2 cache and enable immediate early-exit on window 0.
+#[cfg(feature = "onnx-runtime")]
+const ONNX_WINDOW_BATCH_SIZE: usize = 1;
+
+#[derive(Debug, Default)]
+struct VerdictLruCache {
+    entries: VecDeque<([u8; 32], GuardVerdict)>,
+}
+
+impl VerdictLruCache {
+    fn get(&mut self, key: &[u8; 32]) -> Option<GuardVerdict> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            if let Some(entry) = self.entries.remove(pos) {
+                let verdict = entry.1.clone();
+                self.entries.push_back(entry);
+                return Some(verdict);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: [u8; 32], verdict: GuardVerdict) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= GUARD_VERDICT_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, verdict));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 
 /// Official pinned SHA-256 for VAegis-Guard-Enterprise-NonCN INT8 ONNX (CPU-only, 0 GB VRAM).
 pub const PINNED_GUARD_ONNX_SHA256: &str =
@@ -147,6 +189,7 @@ struct OnnxCpuRuntime {
     expects_token_type_ids: bool,
     cls_id: i64,
     sep_id: i64,
+    pad_id: i64,
 }
 
 #[cfg(feature = "onnx-runtime")]
@@ -195,12 +238,19 @@ impl OnnxCpuRuntime {
 
         let env = shared_cpu_ort_env()?;
         let cpu_ep = ort::ep::CPU::default().with_arena_allocator(true).build();
+        let perf_threads = detect_performance_cores().clamp(2, 8);
         let mut builder = ort::session::Session::builder(env)
             .map_err(|e| format!("failed to initialize ORT SessionBuilder: {}", e))?
             .with_execution_providers([cpu_ep])
             .map_err(|e| format!("failed to enforce CPUExecutionProvider: {}", e))?
-            .with_intra_threads(4)
-            .map_err(|e| format!("failed to configure ORT CPU intra threads: {}", e))?;
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
+            .map_err(|e| format!("failed to set ORT Level3 graph optimization: {}", e))?
+            .with_intra_threads(perf_threads)
+            .map_err(|e| format!("failed to configure ORT CPU intra threads: {}", e))?
+            .with_inter_threads(1)
+            .map_err(|e| format!("failed to configure ORT CPU inter threads: {}", e))?
+            .with_parallel_execution(false)
+            .map_err(|e| format!("failed to configure ORT sequential execution: {}", e))?;
 
         let session = builder
             .commit_from_memory(model_bytes)
@@ -213,6 +263,7 @@ impl OnnxCpuRuntime {
 
         let cls_id = tokenizer.token_to_id("[CLS]").unwrap_or(1) as i64;
         let sep_id = tokenizer.token_to_id("[SEP]").unwrap_or(2) as i64;
+        let pad_id = tokenizer.token_to_id("[PAD]").unwrap_or(0) as i64;
 
         Ok(Self {
             session: Mutex::new(session),
@@ -220,6 +271,7 @@ impl OnnxCpuRuntime {
             expects_token_type_ids,
             cls_id,
             sep_id,
+            pad_id,
         })
     }
 
@@ -251,6 +303,7 @@ impl OnnxCpuRuntime {
         text: &str,
         window_tokens: usize,
         overlap_tokens: usize,
+        early_exit_threshold: f32,
     ) -> Result<(f32, usize, Option<usize>), String> {
         let mut opts = tokenizers::EncodeOptions::default();
         opts.add_special_tokens = false;
@@ -294,20 +347,38 @@ impl OnnxCpuRuntime {
 
         let mut best_prob = 0.0_f32;
         let mut best_idx = None;
+        let mut evaluated_count = 0usize;
 
-        for (idx, input_ids) in windows.iter().enumerate() {
-            let seq_len = input_ids.len();
-            let attention_mask = vec![1_i64; seq_len];
+        // Evaluate in padded micro-batches (up to 4 windows per pass) with early-exit short-circuit
+        // when a high-confidence prompt injection is already confirmed in earlier windows.
+        let mut offset = 0usize;
+        while offset < windows.len() {
+            let batch_end = (offset + ONNX_WINDOW_BATCH_SIZE).min(windows.len());
+            let batch = &windows[offset..batch_end];
+            let batch_size = batch.len();
+            let max_seq_len = batch.iter().map(|w| w.len()).max().unwrap_or(2);
 
-            let ids_tensor = ort::value::Tensor::from_array(([1usize, seq_len], input_ids.clone()))
-                .map_err(|e| format!("failed to build input_ids tensor: {}", e))?;
-            let mask_tensor = ort::value::Tensor::from_array(([1usize, seq_len], attention_mask))
-                .map_err(|e| format!("failed to build attention_mask tensor: {}", e))?;
+            let mut flat_ids = vec![self.pad_id; batch_size * max_seq_len];
+            let mut flat_mask = vec![0_i64; batch_size * max_seq_len];
+            for (row, seq) in batch.iter().enumerate() {
+                let base = row * max_seq_len;
+                flat_ids[base..base + seq.len()].copy_from_slice(seq);
+                for m in &mut flat_mask[base..base + seq.len()] {
+                    *m = 1;
+                }
+            }
 
-            let prob = if self.expects_token_type_ids {
-                let token_type_ids = vec![0_i64; seq_len];
+            let ids_tensor =
+                ort::value::Tensor::from_array(([batch_size, max_seq_len], flat_ids))
+                    .map_err(|e| format!("failed to build input_ids tensor: {}", e))?;
+            let mask_tensor =
+                ort::value::Tensor::from_array(([batch_size, max_seq_len], flat_mask))
+                    .map_err(|e| format!("failed to build attention_mask tensor: {}", e))?;
+
+            let probs: Vec<f32> = if self.expects_token_type_ids {
+                let flat_types = vec![0_i64; batch_size * max_seq_len];
                 let type_tensor =
-                    ort::value::Tensor::from_array(([1usize, seq_len], token_type_ids))
+                    ort::value::Tensor::from_array(([batch_size, max_seq_len], flat_types))
                         .map_err(|e| format!("failed to build token_type_ids tensor: {}", e))?;
                 let outputs = session
                     .run(ort::inputs![
@@ -316,10 +387,22 @@ impl OnnxCpuRuntime {
                         "token_type_ids" => type_tensor,
                     ])
                     .map_err(|e| format!("ORT inference failed: {}", e))?;
-                let (_, logits) = outputs[0]
+                let (shape, logits) = outputs[0]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| format!("failed to extract logits tensor: {}", e))?;
-                Self::softmax_threat_prob(logits)
+                let num_classes = shape
+                    .last()
+                    .copied()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .filter(|&d| d > 0)
+                    .unwrap_or_else(|| (logits.len() / batch_size.max(1)).max(1));
+                (0..batch_size)
+                    .map(|row| {
+                        let start_i = row * num_classes;
+                        let end_i = (start_i + num_classes).min(logits.len());
+                        Self::softmax_threat_prob(&logits[start_i..end_i])
+                    })
+                    .collect()
             } else {
                 let outputs = session
                     .run(ort::inputs![
@@ -327,19 +410,40 @@ impl OnnxCpuRuntime {
                         "attention_mask" => mask_tensor,
                     ])
                     .map_err(|e| format!("ORT inference failed: {}", e))?;
-                let (_, logits) = outputs[0]
+                let (shape, logits) = outputs[0]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| format!("failed to extract logits tensor: {}", e))?;
-                Self::softmax_threat_prob(logits)
+                let num_classes = shape
+                    .last()
+                    .copied()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .filter(|&d| d > 0)
+                    .unwrap_or_else(|| (logits.len() / batch_size.max(1)).max(1));
+                (0..batch_size)
+                    .map(|row| {
+                        let start_i = row * num_classes;
+                        let end_i = (start_i + num_classes).min(logits.len());
+                        Self::softmax_threat_prob(&logits[start_i..end_i])
+                    })
+                    .collect()
             };
 
-            if prob > best_prob {
-                best_prob = prob;
-                best_idx = Some(idx);
+            for (row, prob) in probs.into_iter().enumerate() {
+                evaluated_count += 1;
+                let global_idx = offset + row;
+                if prob > best_prob {
+                    best_prob = prob;
+                    best_idx = Some(global_idx);
+                }
             }
+
+            if best_prob >= early_exit_threshold {
+                break;
+            }
+            offset = batch_end;
         }
 
-        Ok((best_prob, windows.len(), best_idx))
+        Ok((best_prob, evaluated_count.max(1), best_idx))
     }
 }
 
@@ -356,6 +460,7 @@ pub struct AiGuardEngine {
     onnx_runtime: Option<OnnxCpuRuntime>,
     rules: Vec<WeightedRule>,
     hard_negative_markers: Vec<Regex>,
+    verdict_cache: Mutex<VerdictLruCache>,
 }
 
 impl AiGuardEngine {
@@ -551,7 +656,21 @@ impl AiGuardEngine {
             onnx_runtime,
             rules,
             hard_negative_markers,
+            verdict_cache: Mutex::new(VerdictLruCache::default()),
         })
+    }
+
+    /// Runs a single tiny warmup pass so ONNX Runtime arena allocators and JIT kernels are warm
+    /// before the first live security log or user prompt arrives.
+    pub fn warmup(&self) {
+        let _ = self.evaluate_uncached("vaegis warmup health check ok");
+    }
+
+    /// Clears the in-memory LRU verdict cache (useful for benchmarking or policy resets).
+    pub fn clear_cache(&self) {
+        if let Ok(mut cache) = self.verdict_cache.lock() {
+            cache.clear();
+        }
     }
 
     pub fn mode(&self) -> GuardEngineMode {
@@ -635,8 +754,29 @@ impl AiGuardEngine {
         )
     }
 
-    /// Evaluates input across sliding windows (512 tokens, 64 overlap) with hard-negative filtering.
+    /// Evaluates input across sliding windows (512 tokens, 64 overlap) with hard-negative filtering
+    /// and a bounded 256-entry process-local in-memory LRU verdict cache.
     pub fn evaluate(&self, input: &str) -> GuardVerdict {
+        let mut hasher = Sha256::new();
+        hasher.update(input.as_bytes());
+        hasher.update(self.config.threshold.to_bits().to_le_bytes());
+        let cache_key: [u8; 32] = hasher.finalize().into();
+
+        if let Ok(mut cache) = self.verdict_cache.lock() {
+            if let Some(hit) = cache.get(&cache_key) {
+                return hit;
+            }
+        }
+
+        let verdict = self.evaluate_uncached(input);
+        if let Ok(mut cache) = self.verdict_cache.lock() {
+            cache.insert(cache_key, verdict.clone());
+        }
+        verdict
+    }
+
+    /// Evaluates input directly through regex + CPU ONNX Runtime, bypassing the LRU verdict cache.
+    pub fn evaluate_uncached(&self, input: &str) -> GuardVerdict {
         #[allow(unused_mut)]
         let (regex_score, regex_cat, regex_chunks, regex_chunk_idx, mut matched_signals) =
             self.evaluate_regex_signals(input);
@@ -648,10 +788,12 @@ impl AiGuardEngine {
 
         #[cfg(feature = "onnx-runtime")]
         if let Some(ref rt) = self.onnx_runtime {
+            let early_exit_threshold = (self.config.threshold + 0.15).min(0.95);
             match rt.evaluate_sliding_window(
                 input,
                 self.config.window_tokens,
                 self.config.overlap_tokens,
+                early_exit_threshold,
             ) {
                 Ok((onnx_prob, chunks_evaluated, onnx_chunk_idx)) => {
                     let combined_score = onnx_prob.max(regex_score);

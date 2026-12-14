@@ -6,14 +6,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use vaegis_core::{
     compute_file_sha256,
-    config::{load_effective_config, VaegisConfig},
-    paths::{default_platform_paths, migrate_legacy_desktop_audit_if_needed},
+    config::{
+        load_effective_config, load_effective_config_with_env, save_config, VaegisConfig,
+        VALID_PERF_PROFILES,
+    },
+    paths::{
+        default_platform_paths, discover_local_models, migrate_legacy_desktop_audit_if_needed,
+        PINNED_GUARD_ONNX_FILENAME,
+    },
     FORBIDDEN_PICKLE_EXTENSIONS, PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
 };
 use walkdir::WalkDir;
 
 pub const VAEGIS_VAULT_ROOT_ENV: &str = "VAEGIS_VAULT_ROOT";
-pub const PINNED_GUARD_INT8_FILENAME: &str = "vaegis-guard-enterprise-noncn-int8.onnx";
+pub const PINNED_GUARD_INT8_FILENAME: &str = PINNED_GUARD_ONNX_FILENAME;
 pub const PINNED_4B_Q4_K_M_SHA256: &str =
     "ef05eb4710c77b33383276e2257e31080af49acb64b3d007e313526668c39bb2";
 pub const PINNED_4B_Q8_0_SHA256: &str =
@@ -90,6 +96,108 @@ pub fn load_shared_vaegis_config(project_dir: Option<&Path>) -> VaegisConfig {
     load_effective_config(&config_path, project_dir)
         .map(|loaded| loaded.config)
         .unwrap_or_default()
+}
+
+/// Validates a performance profile string against the canonical `vaegis_core` allowlist.
+pub fn validate_perf_profile(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if VALID_PERF_PROFILES.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(format!(
+            "invalid performance profile '{}': expected one of {}",
+            raw.trim(),
+            VALID_PERF_PROFILES.join(", ")
+        ))
+    }
+}
+
+/// Synchronizes the active vault root, auto-discovered ONNX Guard / GGUF LLM weights, and optional
+/// performance profile to the specified `config.toml` path atomically (`0o600`, symlink-safe).
+pub fn sync_vault_and_models_to_config_path(
+    config_path: &Path,
+    vault_root: &Path,
+    perf_profile: Option<&str>,
+) -> Result<VaegisConfig, String> {
+    let mut cfg = load_effective_config_with_env(config_path, None, |_| None)
+        .map(|loaded| loaded.config)
+        .unwrap_or_default();
+
+    cfg.models_dir = Some(vault_root.display().to_string());
+    let discovered = discover_local_models(vault_root);
+    if let Some(guard_onnx) = discovered.preferred_guard_onnx {
+        cfg.guard_model = Some(guard_onnx.display().to_string());
+    }
+    if let Some(llm_gguf) = discovered.preferred_llm_gguf {
+        cfg.llm_model = Some(llm_gguf.display().to_string());
+    }
+    if let Some(raw_profile) = perf_profile {
+        cfg.perf_profile = validate_perf_profile(raw_profile)?;
+    }
+
+    save_config(config_path, &cfg).map_err(|e| format!("failed to save shared config.toml: {e}"))?;
+    Ok(cfg)
+}
+
+/// Synchronizes vault root, discovered local ONNX/GGUF weights, and optional performance profile
+/// into the canonical shared `config.toml` so CLI, TUI, MCP, Proxy, and Desktop share one config.
+pub fn sync_vault_and_models_to_shared_config(
+    vault_root: &Path,
+    perf_profile: Option<&str>,
+) -> Result<VaegisConfig, String> {
+    let config_path = default_platform_paths().config_file_path();
+    sync_vault_and_models_to_config_path(&config_path, vault_root, perf_profile)
+}
+
+/// Persists only `perf_profile` into the specified `config.toml` atomically (`0o600`).
+pub fn save_perf_profile_to_config_path(
+    config_path: &Path,
+    profile: &str,
+) -> Result<String, String> {
+    let normalized = validate_perf_profile(profile)?;
+    let mut cfg = load_effective_config_with_env(config_path, None, |_| None)
+        .map(|loaded| loaded.config)
+        .unwrap_or_default();
+    cfg.perf_profile = normalized.clone();
+    save_config(config_path, &cfg).map_err(|e| format!("failed to save perf_profile: {e}"))?;
+    Ok(normalized)
+}
+
+/// Persists `perf_profile` to the canonical shared `config.toml`.
+pub fn save_perf_profile_to_shared_config(profile: &str) -> Result<String, String> {
+    let config_path = default_platform_paths().config_file_path();
+    save_perf_profile_to_config_path(&config_path, profile)
+}
+
+/// Persists active `llm_model`, `perf_profile`, and optional loopback `llm_upstream` to `config.toml`.
+pub fn save_llm_launch_to_config_path(
+    config_path: &Path,
+    model_path: &Path,
+    perf_profile: &str,
+    llm_upstream: Option<&str>,
+) -> Result<VaegisConfig, String> {
+    let normalized = validate_perf_profile(perf_profile)?;
+    let mut cfg = load_effective_config_with_env(config_path, None, |_| None)
+        .map(|loaded| loaded.config)
+        .unwrap_or_default();
+    cfg.llm_model = Some(model_path.display().to_string());
+    cfg.perf_profile = normalized;
+    if let Some(upstream) = llm_upstream.map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.llm_upstream = Some(upstream.to_string());
+    }
+    save_config(config_path, &cfg)
+        .map_err(|e| format!("failed to save local LLM settings to config.toml: {e}"))?;
+    Ok(cfg)
+}
+
+/// Persists active `llm_model`, `perf_profile`, and optional loopback `llm_upstream` to shared `config.toml`.
+pub fn save_llm_launch_to_shared_config(
+    model_path: &Path,
+    perf_profile: &str,
+    llm_upstream: Option<&str>,
+) -> Result<VaegisConfig, String> {
+    let config_path = default_platform_paths().config_file_path();
+    save_llm_launch_to_config_path(&config_path, model_path, perf_profile, llm_upstream)
 }
 
 pub fn load_desktop_settings_from_path(path: &Path) -> DesktopSettings {
@@ -339,11 +447,12 @@ pub(crate) fn resolve_windows_default_vault(
 ///
 /// Resolution order (after persisted override in `desktop_settings.json`):
 /// 1. `VAEGIS_VAULT_ROOT` environment variable (if set and non-empty).
-/// 2. CLI standard models directory (if it exists and contains weights):
+/// 2. Shared `config.toml` `models_dir` (if non-empty and exists on disk).
+/// 3. CLI standard models directory (if it exists and contains weights):
 ///    - macOS: `~/Library/Application Support/VAegis/models`
 ///    - Linux: `$XDG_DATA_HOME/vaegis/models` or `~/.local/share/vaegis/models`
 ///    - Windows: `%LOCALAPPDATA%\VAegis\models`
-/// 3. Platform fallback:
+/// 4. Platform fallback:
 ///    - macOS / Linux: `$HOME/VAegis/vault`
 ///    - Windows: `%LOCALAPPDATA%\VAegis\vault` (or `%ProgramData%\VAegis\vault`)
 pub fn default_vault_root() -> PathBuf {
@@ -351,6 +460,17 @@ pub fn default_vault_root() -> PathBuf {
         let trimmed = env_root.trim();
         if !trimmed.is_empty() {
             return expand_tilde_path(trimmed);
+        }
+    }
+
+    let shared_cfg = load_shared_vaegis_config(None);
+    if let Some(ref models_dir) = shared_cfg.models_dir {
+        let trimmed = models_dir.trim();
+        if !trimmed.is_empty() {
+            let expanded = expand_tilde_path(trimmed);
+            if expanded.is_dir() {
+                return expanded;
+            }
         }
     }
 
@@ -411,7 +531,9 @@ pub fn resolve_vault_root(vault_root: Option<&str>) -> PathBuf {
     default_vault_root()
 }
 
-/// Discovers a local CPU ONNX guard model inside the active vault or `VAEGIS_GUARD_MODEL_PATH`.
+/// Discovers a local CPU ONNX guard model inside the active vault or `VAEGIS_GUARD_MODEL_PATH`
+/// using `vaegis_core::paths::discover_local_models` (supports nested layouts such as
+/// `wave1_outputs/guard_enterprise_noncn/` with symlink/pickle protection).
 pub fn discover_guard_onnx_model(vault_root: &Path) -> Option<PathBuf> {
     if let Ok(env_model) = std::env::var("VAEGIS_GUARD_MODEL_PATH") {
         let p = expand_tilde_path(&env_model);
@@ -419,47 +541,10 @@ pub fn discover_guard_onnx_model(vault_root: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let direct_candidates = [
-        vault_root.join(PINNED_GUARD_INT8_FILENAME),
-        vault_root.join("guard").join(PINNED_GUARD_INT8_FILENAME),
-        vault_root
-            .join("VAegis-Guard-Enterprise-NonCN-ONNX")
-            .join(PINNED_GUARD_INT8_FILENAME),
-        vault_root.join("onnx").join(PINNED_GUARD_INT8_FILENAME),
-    ];
-    for candidate in direct_candidates {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
     if !vault_root.is_dir() {
         return None;
     }
-    let walker = WalkDir::new(vault_root)
-        .max_depth(4)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.file_type().is_dir() && entry.depth() > 0 {
-                if let Some(name) = entry.file_name().to_str() {
-                    if should_skip_vault_dir(name) {
-                        return false;
-                    }
-                }
-            }
-            true
-        });
-    for entry in walker.flatten() {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.eq_ignore_ascii_case(PINNED_GUARD_INT8_FILENAME) {
-                return Some(path.to_path_buf());
-            }
-        }
-    }
-    None
+    discover_local_models(vault_root).preferred_guard_onnx
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

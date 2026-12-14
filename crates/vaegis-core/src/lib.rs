@@ -33,7 +33,7 @@ pub use baseline::{
 pub use config::{
     get_config_value, load_effective_config, load_effective_config_with_env, save_config,
     set_config_value, validate_config, wildcard_matches, ConfigError, LoadedConfig,
-    McpPolicyVerdict, PolicyConfig, VaegisConfig, VALID_CONFIG_KEYS,
+    McpPolicyVerdict, PolicyConfig, VaegisConfig, VALID_CONFIG_KEYS, VALID_PERF_PROFILES,
 };
 pub use deps_audit::{
     audit_dependencies, check_kev_catalog_freshness, check_outdated_online, embedded_advisories,
@@ -59,8 +59,9 @@ pub use guard_onnx::{
     PINNED_GUARD_TOKENIZER_SHA256,
 };
 pub use hw_probe::{
-    compute_fit_plan, probe_hardware, select_profile, AcceleratorKind, FitPill, HardwareFitPlan,
-    HardwareProfile, HardwareSnapshot, PrecisionBranch, RuntimeAllocationPlan,
+    compute_fit_plan, detect_performance_cores, probe_hardware, select_profile, AcceleratorKind,
+    FitPill, HardwareFitPlan, HardwareProfile, HardwareSnapshot, PrecisionBranch,
+    RuntimeAllocationPlan,
 };
 pub use iac_audit::{
     audit_iac_directory, audit_iac_file, IacAuditError, IacAuditReport, IAC_RULE_COUNT,
@@ -93,9 +94,10 @@ pub use network_harness::{
     MAX_RAW_EVENTS_BEFORE_BATCH,
 };
 pub use paths::{
-    default_platform_paths, migrate_legacy_desktop_audit_if_needed, read_file_context,
-    resolve_platform_paths_for, ContextLine, FileContextWindow, PathContextError, PlatformPaths,
-    MAX_CONTEXT_FILE_BYTES, MAX_CONTEXT_RADIUS,
+    default_platform_paths, discover_local_models, migrate_legacy_desktop_audit_if_needed,
+    read_file_context, resolve_platform_paths_for, ContextLine, DiscoveredLocalModels,
+    FileContextWindow, PathContextError, PlatformPaths, MAX_CONTEXT_FILE_BYTES,
+    MAX_CONTEXT_RADIUS, MAX_MODEL_DISCOVERY_DEPTH, PINNED_GUARD_ONNX_FILENAME,
 };
 pub use proxy::{
     build_router, export_report_html, export_sarif, export_sarif_with_blind_spots,
@@ -107,8 +109,9 @@ pub use rag_offline::{
     RagHit,
 };
 pub use runtime::{
-    build_launcher_plan, compute_file_sha256, doctor_check, validate_weight_extension,
-    verify_weight_artifact, DoctorReport, LauncherBackend, LauncherPlan, ToolAvailability,
+    build_launcher_plan, build_launcher_plan_with_profile, compute_file_sha256, doctor_check,
+    probe_local_llm_health, validate_weight_extension, verify_weight_artifact, DoctorReport,
+    InferencePerfProfile, LauncherBackend, LauncherPlan, LocalLlmHealth, ToolAvailability,
     VerifiedWeightArtifact, WeightFormat, WeightSecurityError, FORBIDDEN_PICKLE_EXTENSIONS,
 };
 pub use tui::{run_interactive_tui, ActivePane, QuickFilter, TuiApp};

@@ -3,8 +3,10 @@
 //! All overlays render over `Clear`, respect `NO_COLOR`, and never execute commands or modify code.
 
 use crate::baseline::canonical_rule_id;
+use crate::guard_onnx::GuardEngineMode;
 use crate::hw_probe::FitPill;
 use crate::models::QuarantineDetail;
+use crate::runtime::InferencePerfProfile;
 use crate::tui::render::{
     COLOR_AMBER, COLOR_BORDER_DIM, COLOR_EMERALD, COLOR_HEADER_BG, COLOR_HEADER_FG,
     COLOR_SLATE_MUTED,
@@ -18,6 +20,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use std::path::Path;
 
 fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
     let w = area.width.min(max_w);
@@ -812,9 +815,9 @@ impl TuiApp {
         frame.render_widget(overlay, popup_area);
     }
 
-    /// `[s]` Interactive Settings panel (`config.toml` editor).
+    /// `[s]` Interactive Settings panel (`config.toml` + Model Picker + Perf Profile + live ONNX Guard).
     fn render_settings_overlay(&self, frame: &mut Frame, area: Rect) {
-        let popup_area = centered_rect(area, 78, 18);
+        let popup_area = centered_rect(area, 86, 24);
         let (overlay_style, block_style) = self.modal_styles();
 
         let is_vi = self.config.locale == "vi";
@@ -824,6 +827,101 @@ impl TuiApp {
             "vi (Tiếng Việt)"
         } else {
             "en (English)"
+        };
+        let perf_label = match InferencePerfProfile::parse_str(&self.config.perf_profile) {
+            InferencePerfProfile::Balanced => "Balanced (FA+Q8 KV)",
+            InferencePerfProfile::MaxSpeed => "Max Speed (+Ngram Spec)",
+            InferencePerfProfile::LowRam => "Low RAM (Q4 KV)",
+        };
+
+        let inner_w = popup_area.width.saturating_sub(2) as usize;
+        let label_col_w: usize = 33;
+        let max_val_len = inner_w.saturating_sub(3 + label_col_w + 1).max(16);
+
+        let truncate_tail = |s: &str, max_len: usize| -> String {
+            let count = s.chars().count();
+            if count > max_len && max_len > 4 {
+                let tail: String = s
+                    .chars()
+                    .rev()
+                    .take(max_len.saturating_sub(3))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("...{tail}")
+            } else {
+                s.to_string()
+            }
+        };
+
+        let format_model_choice = |opt: Option<&str>, max_len: usize| -> String {
+            match opt.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => {
+                    let display = Path::new(raw)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(raw);
+                    truncate_tail(display, max_len)
+                }
+                None => "(auto/none)".to_string(),
+            }
+        };
+
+        let models_dir_val = if self.settings_text_editing && self.settings_index == 7 {
+            format!(
+                "[{}_]",
+                truncate_tail(&self.settings_text_buffer, max_val_len.saturating_sub(3))
+            )
+        } else {
+            let raw_dir = self
+                .config
+                .models_dir
+                .clone()
+                .or_else(|| {
+                    self.default_models_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                })
+                .unwrap_or_else(|| "(platform default)".to_string());
+            truncate_tail(&raw_dir, max_val_len)
+        };
+
+        let guard_badge = if self.guard_mode == GuardEngineMode::OnnxCpu {
+            "[ONNX ✓]"
+        } else {
+            "[REGEX fallback]"
+        };
+
+        let guard_model_val = if self.settings_text_editing && self.settings_index == 8 {
+            format!(
+                "[{}_]",
+                truncate_tail(&self.settings_text_buffer, max_val_len.saturating_sub(3))
+            )
+        } else {
+            let badge_w = guard_badge.chars().count() + 1;
+            let name_budget = max_val_len.saturating_sub(badge_w + 4).max(10);
+            let chosen = format_model_choice(self.config.guard_model.as_deref(), name_budget);
+            format!("< {chosen} > {guard_badge}")
+        };
+
+        let llm_model_val = if self.settings_text_editing && self.settings_index == 9 {
+            format!(
+                "[{}_]",
+                truncate_tail(&self.settings_text_buffer, max_val_len.saturating_sub(3))
+            )
+        } else {
+            let suffix = if self.discovered_llm_candidates.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} found)", self.discovered_llm_candidates.len())
+            };
+            let name_budget = max_val_len
+                .saturating_sub(suffix.chars().count() + 4)
+                .max(10);
+            let chosen = format_model_choice(self.config.llm_model.as_deref(), name_budget);
+            format!("< {chosen} >{suffix}")
         };
 
         let rows: [(&str, String); SETTINGS_ROW_COUNT] = [
@@ -871,89 +969,165 @@ impl TuiApp {
                 },
                 format!("[{lang_val}]"),
             ),
+            (
+                if is_vi {
+                    "Hồ sơ tốc độ (Perf Profile)"
+                } else {
+                    "Perf Profile"
+                },
+                format!("< {perf_label} >"),
+            ),
+            (
+                if is_vi {
+                    "Thư mục Models / Vault"
+                } else {
+                    "Models / Vault Dir"
+                },
+                models_dir_val,
+            ),
+            (
+                if is_vi {
+                    "Mô hình Guard ONNX"
+                } else {
+                    "Guard ONNX Model"
+                },
+                guard_model_val,
+            ),
+            (
+                if is_vi {
+                    "LLM 4B Cục bộ (GGUF)"
+                } else {
+                    "Local 4B LLM (GGUF)"
+                },
+                llm_model_val,
+            ),
         ];
 
-        let mut lines: Vec<Line> = Vec::with_capacity(14);
+        let mut lines: Vec<Line> = Vec::with_capacity(20);
         for (idx, (label, value)) in rows.iter().enumerate() {
             let selected = idx == self.settings_index;
-            let prefix = if selected { " > " } else { "   " };
+            let prefix = if selected {
+                if self.settings_text_editing {
+                    " * "
+                } else {
+                    " > "
+                }
+            } else {
+                "   "
+            };
             let row_style = if selected {
                 self.modal_selected_style()
             } else {
                 overlay_style
             };
-            let padded = format!("{prefix}{label:<36} {value}");
+            let padded = format!("{prefix}{label:<width$} {value}", width = label_col_w);
             lines.push(Line::from(Span::styled(padded, row_style)));
         }
 
+        let inner_height = popup_area.height.saturating_sub(2) as usize;
         let max_path_len = popup_area.width.saturating_sub(18) as usize;
-        let truncate_path = |s: String| -> String {
-            if s.chars().count() > max_path_len && max_path_len > 4 {
-                let tail: String = s
-                    .chars()
-                    .rev()
-                    .take(max_path_len.saturating_sub(3))
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                format!("...{tail}")
-            } else {
-                s
-            }
-        };
-
-        let cfg_display = truncate_path(
-            self.config_path
+        let cfg_display = truncate_tail(
+            &self
+                .config_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "(not configured)".to_string()),
+            max_path_len,
         );
-        let models_display = truncate_path(
-            self.config
-                .models_dir
-                .clone()
-                .or_else(|| {
-                    self.default_models_dir
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                })
-                .unwrap_or_else(|| "(platform default)".to_string()),
-        );
-        let audit_display = truncate_path(
-            self.audit_log_path
+        let audit_display = truncate_tail(
+            &self
+                .audit_log_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "(platform default)".to_string()),
+            max_path_len,
         );
+        let guard_runtime_line = match (self.guard_mode, self.guard_latency_ms) {
+            (GuardEngineMode::OnnxCpu, Some(ms)) => format!(
+                "ONNX CPU (SHA-256 {}, {:.1} ms) │ Discovered: {} ONNX, {} GGUF",
+                if self.guard_sha256_verified { "✓" } else { "?" },
+                ms,
+                self.discovered_guard_candidates.len(),
+                self.discovered_llm_candidates.len()
+            ),
+            (GuardEngineMode::OnnxCpu, None) => format!(
+                "ONNX CPU (SHA-256 {}) │ Discovered: {} ONNX, {} GGUF",
+                if self.guard_sha256_verified { "✓" } else { "?" },
+                self.discovered_guard_candidates.len(),
+                self.discovered_llm_candidates.len()
+            ),
+            (GuardEngineMode::DeterministicRegex, _) => {
+                let reason = self
+                    .guard_fallback_reason
+                    .as_deref()
+                    .unwrap_or("no ONNX model active");
+                format!(
+                    "REGEX fallback ({}) │ Discovered: {} ONNX, {} GGUF",
+                    truncate_tail(reason, 28),
+                    self.discovered_guard_candidates.len(),
+                    self.discovered_llm_candidates.len()
+                )
+            }
+        };
 
         let info_style = self.modal_span_style(COLOR_SLATE_MUTED, false);
         let hint_style = self.modal_span_style(COLOR_EMERALD, true);
+        let edit_hint_style = self.modal_span_style(COLOR_AMBER, true);
 
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("  Config Path : {cfg_display}"),
-            info_style,
-        )));
-        lines.push(Line::from(Span::styled(
-            format!("  Models Dir  : {models_display}"),
-            info_style,
-        )));
-        lines.push(Line::from(Span::styled(
-            format!("  Audit Log   : {audit_display}"),
-            info_style,
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "  [↑/↓] Select  [Enter/Space] Toggle  [w] Save config.toml  [Esc] Close",
-            hint_style,
-        )));
+        if inner_height >= 17 {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("  Config Path : {cfg_display}"),
+                info_style,
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  Guard Live  : {}", truncate_tail(&guard_runtime_line, max_path_len)),
+                info_style,
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  Audit Log   : {audit_display}"),
+                info_style,
+            )));
+            lines.push(Line::from(""));
+        } else if inner_height >= 14 {
+            lines.push(Line::from(Span::styled(
+                format!("  Config Path : {cfg_display}"),
+                info_style,
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  Guard Live  : {}", truncate_tail(&guard_runtime_line, max_path_len)),
+                info_style,
+            )));
+        }
+
+        if self.settings_text_editing {
+            lines.push(Line::from(Span::styled(
+                "  EDIT MODE: Type path  [Backspace] Delete  [Enter] Apply  [Esc] Cancel edit",
+                edit_hint_style,
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  [↑/↓] Row  [←/→] Cycle  [Enter] Toggle/Edit Path  [a] Auto-Discover Vault",
+                hint_style,
+            )));
+            if inner_height >= 12 {
+                lines.push(Line::from(Span::styled(
+                    "  [w] Save config.toml & Hot-Reload ONNX Guard  [s / Esc] Close",
+                    hint_style,
+                )));
+            }
+        }
 
         let dirty_suffix = if self.settings_dirty { " *unsaved" } else { "" };
-        let title = if is_vi {
-            format!(" CÀI ĐẶT VAEGIS{dirty_suffix} [s / Esc để đóng] ")
+        let edit_suffix = if self.settings_text_editing {
+            " [EDIT]"
         } else {
-            format!(" VAEGIS SETTINGS{dirty_suffix} [s / Esc to close] ")
+            ""
+        };
+        let title = if is_vi {
+            format!(" CÀI ĐẶT VAEGIS{dirty_suffix}{edit_suffix} [s / Esc để đóng] ")
+        } else {
+            format!(" VAEGIS SETTINGS{dirty_suffix}{edit_suffix} [s / Esc to close] ")
         };
 
         let overlay = Paragraph::new(lines)
@@ -961,7 +1135,11 @@ impl TuiApp {
                 Block::default()
                     .title(title)
                     .borders(Borders::ALL)
-                    .border_style(self.style_fg(Color::Cyan))
+                    .border_style(self.style_fg(if self.settings_text_editing {
+                        COLOR_AMBER
+                    } else {
+                        Color::Cyan
+                    }))
                     .style(block_style),
             )
             .style(overlay_style);
@@ -1128,7 +1306,7 @@ impl TuiApp {
             Line::from("  m               Mute to Baseline with TTL (7d/30d/90d/Perm + audit)"),
             Line::from("  x               1-Key Export ([1] .md, [2] .sarif.json, [3] .html)"),
             Line::from("  d               Doctor Overlay (VRAM/RAM Fit Pill, Guard, Audit Chain)"),
-            Line::from("  s               Settings modal (config.toml)"),
+            Line::from("  s               Settings, Models & Speed Profile (config.toml + Guard)"),
             Line::from("  Esc             Close modal / collapse context / clear active filter"),
             Line::from("  q / Ctrl+C      Quit VAegis TUI"),
         ];

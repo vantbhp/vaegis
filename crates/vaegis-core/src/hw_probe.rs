@@ -103,6 +103,44 @@ pub struct HardwareSnapshot {
     pub accelerator: AcceleratorKind,
 }
 
+/// Detects the optimal CPU performance-core thread count for local inference (ONNX CPU & llama.cpp).
+///
+/// On Apple Silicon (M1–M4), queries `sysctl -n hw.perflevel0.physicalcpu` so GEMM kernels pin to
+/// P-cores rather than spilling onto slower efficiency cores. Falls back deterministically to a
+/// bounded physical-core heuristic (`2..=8`) on Linux/Windows.
+pub fn detect_performance_cores() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("sysctl")
+            .args(["-n", "hw.perflevel0.physicalcpu"])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(parsed) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>() {
+                    if parsed >= 2 {
+                        return parsed.min(16);
+                    }
+                }
+            }
+        }
+    }
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    if logical <= 4 {
+        logical.max(1)
+    } else {
+        (logical / 2).clamp(2, 8)
+    }
+}
+
+impl HardwareSnapshot {
+    /// Recommended P-core thread count for local ONNX Guard & llama-server batch/decode threads.
+    pub fn recommended_perf_threads(&self) -> usize {
+        detect_performance_cores().min(self.cpu_cores.max(1))
+    }
+}
+
 fn determine_precision_branch(accelerator: &AcceleratorKind) -> PrecisionBranch {
     match accelerator {
         AcceleratorKind::Cuda {

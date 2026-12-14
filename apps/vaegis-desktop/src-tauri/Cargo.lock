@@ -6116,7 +6116,7 @@ dependencies = [
 
 [[package]]
 name = "vaegis-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -6143,7 +6143,7 @@ dependencies = [
 
 [[package]]
 name = "vaegis-desktop"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "hex",
  "jiff",

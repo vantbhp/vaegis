@@ -58,6 +58,16 @@ impl PlatformPaths {
         self.config_dir.join("fleet.toml")
     }
 
+    /// Canonical PID file for opt-in managed local loopback `llama-server`.
+    pub fn llm_pid_file_path(&self) -> PathBuf {
+        self.data_dir.join("llm_server.pid")
+    }
+
+    /// Canonical log file for opt-in managed local loopback `llama-server`.
+    pub fn llm_log_file_path(&self) -> PathBuf {
+        self.data_dir.join("llm_server.log")
+    }
+
     /// Canonical offline advisory snapshot directory (`advisories/`).
     pub fn advisories_dir(&self) -> PathBuf {
         self.data_dir.join("advisories")
@@ -375,6 +385,154 @@ pub fn read_file_context(
     })
 }
 
+/// Canonical filename for the pinned Community CPU ONNX Prompt Guard model.
+pub const PINNED_GUARD_ONNX_FILENAME: &str = "vaegis-guard-enterprise-noncn-int8.onnx";
+
+/// Maximum directory depth searched by `discover_local_models` (prevents unbounded scans).
+pub const MAX_MODEL_DISCOVERY_DEPTH: usize = 3;
+
+/// Result of safely scanning a local models/vault directory for ONNX Guard and GGUF LLM artifacts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredLocalModels {
+    pub guard_onnx_candidates: Vec<PathBuf>,
+    pub llm_gguf_candidates: Vec<PathBuf>,
+    pub preferred_guard_onnx: Option<PathBuf>,
+    pub preferred_llm_gguf: Option<PathBuf>,
+    pub rejected_pickle_count: usize,
+}
+
+fn is_forbidden_pickle_ext(ext_lower: &str) -> bool {
+    matches!(ext_lower, "bin" | "pt" | "pth" | "ckpt" | "pkl" | "pickle")
+}
+
+fn guard_onnx_priority(path: &Path) -> (u8, u8, String) {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_tokenizer = path
+        .parent()
+        .map(|p| p.join("tokenizer.json").is_file())
+        .unwrap_or(false);
+    let exact_rank = if fname == PINNED_GUARD_ONNX_FILENAME && has_tokenizer {
+        0
+    } else if fname.contains("noncn") && fname.contains("int8") && has_tokenizer {
+        1
+    } else if fname.contains("guard") && fname.contains("int8") && has_tokenizer {
+        2
+    } else if has_tokenizer {
+        3
+    } else {
+        4
+    };
+    let path_str = path.to_string_lossy().to_ascii_lowercase();
+    let dir_rank = if path_str.contains("guard_enterprise_noncn") || path_str.contains("/guard/") {
+        0
+    } else {
+        1
+    };
+    (exact_rank, dir_rank, path_str)
+}
+
+fn llm_gguf_priority(path: &Path) -> (u8, u8, String) {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let path_str = path.to_string_lossy().to_ascii_lowercase();
+    let clean_rank = if path_str.contains("gguf_clean") || path_str.contains("clean") {
+        0
+    } else {
+        1
+    };
+    let quant_rank = if fname.contains("vaegis-4b-looped") && fname.contains("q4_k_m") {
+        0
+    } else if fname.contains("vaegis-4b-looped") && fname.contains("q8_0") {
+        1
+    } else if fname.contains("vaegis") && fname.contains("q4") {
+        2
+    } else if fname.contains("q4_k_m") {
+        3
+    } else {
+        4
+    };
+    (clean_rank, quant_rank, path_str)
+}
+
+fn walk_models_recursive(
+    dir: &Path,
+    depth: usize,
+    out: &mut DiscoveredLocalModels,
+) {
+    if depth > MAX_MODEL_DISCOVERY_DEPTH {
+        return;
+    }
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Security invariant: never follow symlinks during local model discovery.
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if name.starts_with('.') || name == "datasets" || name == "checkpoints" || name == "eval_external" {
+                continue;
+            }
+            walk_models_recursive(&path, depth + 1, out);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if is_forbidden_pickle_ext(&ext) {
+            out.rejected_pickle_count += 1;
+            continue;
+        }
+        if ext == "onnx" {
+            out.guard_onnx_candidates.push(path);
+        } else if ext == "gguf" {
+            out.llm_gguf_candidates.push(path);
+        }
+    }
+}
+
+/// Safely scans `models_dir` (up to depth 3, zero network egress, zero symlink traversal,
+/// CVE-2026-15976 pickle ban enforced) to discover pinned ONNX Guard and GGUF LLM weights.
+pub fn discover_local_models(models_dir: &Path) -> DiscoveredLocalModels {
+    let mut out = DiscoveredLocalModels::default();
+    if !models_dir.is_dir() {
+        return out;
+    }
+    walk_models_recursive(models_dir, 0, &mut out);
+    out.guard_onnx_candidates.sort_by_key(|p| guard_onnx_priority(p));
+    out.llm_gguf_candidates.sort_by_key(|p| llm_gguf_priority(p));
+    out.preferred_guard_onnx = out.guard_onnx_candidates.first().cloned();
+    out.preferred_llm_gguf = out.llm_gguf_candidates.first().cloned();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +641,43 @@ mod tests {
                 line.line_number
             );
         }
+    }
+
+    #[test]
+    fn discover_local_models_finds_nested_onnx_gguf_and_blocks_pickles_and_symlinks() {
+        let dir = tempdir().unwrap();
+        let guard_dir = dir
+            .path()
+            .join("wave1_outputs")
+            .join("guard_enterprise_noncn");
+        let gguf_dir = dir.path().join("wave1_outputs").join("gguf_clean");
+        fs::create_dir_all(&guard_dir).unwrap();
+        fs::create_dir_all(&gguf_dir).unwrap();
+
+        let guard_onnx = guard_dir.join(PINNED_GUARD_ONNX_FILENAME);
+        fs::write(&guard_onnx, b"fake-onnx").unwrap();
+        fs::write(guard_dir.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(guard_dir.join("other-fp32.onnx"), b"fake-fp32").unwrap();
+
+        let gguf_q4 = gguf_dir.join("VAegis-4B-Looped-Q4_K_M.gguf");
+        let gguf_q8 = gguf_dir.join("VAegis-4B-Looped-Q8_0.gguf");
+        fs::write(&gguf_q4, b"fake-q4").unwrap();
+        fs::write(&gguf_q8, b"fake-q8").unwrap();
+
+        // Forbidden pickle file must be counted & excluded
+        fs::write(dir.path().join("unsafe.pkl"), b"pickle").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_gguf = dir.path().join("symlinked.gguf");
+            std::os::unix::fs::symlink(&gguf_q4, &link_gguf).unwrap();
+        }
+
+        let found = discover_local_models(dir.path());
+        assert_eq!(found.preferred_guard_onnx.as_deref(), Some(guard_onnx.as_path()));
+        assert_eq!(found.preferred_llm_gguf.as_deref(), Some(gguf_q4.as_path()));
+        assert_eq!(found.guard_onnx_candidates.len(), 2);
+        assert_eq!(found.llm_gguf_candidates.len(), 2);
+        assert_eq!(found.rejected_pickle_count, 1);
     }
 }

@@ -28,7 +28,9 @@ pub const VALID_CONFIG_KEYS: &[&str] = &[
     "models_dir",
     "guard_model",
     "guard_threshold",
+    "llm_model",
     "llm_upstream",
+    "perf_profile",
     "skip_tests",
     "respect_gitignore",
     "exclude_globs",
@@ -38,6 +40,7 @@ pub const VALID_CONFIG_KEYS: &[&str] = &[
     "no_color",
 ];
 
+pub const VALID_PERF_PROFILES: &[&str] = &["balanced", "max_speed", "low_ram"];
 const VALID_LOCALES: &[&str] = &["en", "vi"];
 const VALID_FAIL_ON_VALUES: &[&str] = &["none", "info", "low", "medium", "high", "critical"];
 
@@ -198,7 +201,9 @@ pub struct VaegisConfig {
     pub models_dir: Option<String>,
     pub guard_model: Option<String>,
     pub guard_threshold: f32,
+    pub llm_model: Option<String>,
     pub llm_upstream: Option<String>,
+    pub perf_profile: String,
     pub skip_tests: bool,
     pub respect_gitignore: bool,
     pub exclude_globs: Vec<String>,
@@ -217,7 +222,9 @@ impl Default for VaegisConfig {
             models_dir: None,
             guard_model: None,
             guard_threshold: 0.65,
+            llm_model: None,
             llm_upstream: None,
+            perf_profile: "balanced".to_string(),
             skip_tests: true,
             respect_gitignore: true,
             exclude_globs: Vec::new(),
@@ -244,7 +251,9 @@ struct PartialVaegisConfig {
     models_dir: Option<String>,
     guard_model: Option<String>,
     guard_threshold: Option<f32>,
+    llm_model: Option<String>,
     llm_upstream: Option<String>,
+    perf_profile: Option<String>,
     skip_tests: Option<bool>,
     respect_gitignore: Option<bool>,
     exclude_globs: Option<Vec<String>>,
@@ -287,8 +296,14 @@ fn apply_partial(cfg: &mut VaegisConfig, partial: PartialVaegisConfig) {
     if let Some(threshold) = partial.guard_threshold {
         cfg.guard_threshold = threshold;
     }
+    if let Some(llm_model) = partial.llm_model {
+        cfg.llm_model = normalize_optional_string(Some(llm_model));
+    }
     if let Some(upstream) = partial.llm_upstream {
         cfg.llm_upstream = normalize_optional_string(Some(upstream));
+    }
+    if let Some(perf) = partial.perf_profile {
+        cfg.perf_profile = perf.trim().to_ascii_lowercase();
     }
     if let Some(skip_tests) = partial.skip_tests {
         cfg.skip_tests = skip_tests;
@@ -417,6 +432,16 @@ pub fn validate_config(cfg: &VaegisConfig) -> Result<(), ConfigError> {
     if let Some(ref guard_model) = cfg.guard_model {
         validate_no_control_chars("guard_model", guard_model)?;
     }
+    if let Some(ref llm_model) = cfg.llm_model {
+        validate_no_control_chars("llm_model", llm_model)?;
+    }
+    if !VALID_PERF_PROFILES.contains(&cfg.perf_profile.as_str()) {
+        return Err(ConfigError::InvalidValue {
+            key: "perf_profile".to_string(),
+            value: cfg.perf_profile.clone(),
+            reason: "expected one of: balanced, max_speed, low_ram".to_string(),
+        });
+    }
     if let Some(ref known_hosts) = cfg.ssh_known_hosts {
         validate_no_control_chars("ssh_known_hosts", known_hosts)?;
     }
@@ -528,9 +553,17 @@ where
         cfg.guard_threshold = parsed;
         sources_loaded.push("env:VAEGIS_GUARD_THRESHOLD".to_string());
     }
+    if let Some(val) = non_empty("VAEGIS_LLM_MODEL") {
+        cfg.llm_model = Some(val);
+        sources_loaded.push("env:VAEGIS_LLM_MODEL".to_string());
+    }
     if let Some(val) = non_empty("VAEGIS_LLM_UPSTREAM") {
         cfg.llm_upstream = Some(val);
         sources_loaded.push("env:VAEGIS_LLM_UPSTREAM".to_string());
+    }
+    if let Some(val) = non_empty("VAEGIS_PERF_PROFILE") {
+        cfg.perf_profile = val.to_ascii_lowercase();
+        sources_loaded.push("env:VAEGIS_PERF_PROFILE".to_string());
     }
     if let Some(val) = non_empty("VAEGIS_SKIP_TESTS") {
         cfg.skip_tests = parse_bool_value("skip_tests", &val)?;
@@ -670,7 +703,9 @@ pub fn get_config_value(cfg: &VaegisConfig, key: &str) -> Result<String, ConfigE
                 Ok(format!("{}", cfg.guard_threshold))
             }
         }
+        "llm_model" => Ok(cfg.llm_model.clone().unwrap_or_default()),
         "llm_upstream" => Ok(cfg.llm_upstream.clone().unwrap_or_default()),
+        "perf_profile" => Ok(cfg.perf_profile.clone()),
         "skip_tests" => Ok(cfg.skip_tests.to_string()),
         "respect_gitignore" => Ok(cfg.respect_gitignore.to_string()),
         "exclude_globs" => Ok(cfg.exclude_globs.join(",")),
@@ -714,8 +749,14 @@ pub fn set_config_value(cfg: &mut VaegisConfig, key: &str, value: &str) -> Resul
             })?;
             candidate.guard_threshold = parsed;
         }
+        "llm_model" => {
+            candidate.llm_model = parse_optional_setting(value);
+        }
         "llm_upstream" => {
             candidate.llm_upstream = parse_optional_setting(value);
+        }
+        "perf_profile" => {
+            candidate.perf_profile = value.trim().to_ascii_lowercase();
         }
         "skip_tests" => {
             candidate.skip_tests = parse_bool_value("skip_tests", value)?;
@@ -775,7 +816,9 @@ mod tests {
             models_dir: Some("/opt/vaegis/models".to_string()),
             guard_model: Some("/opt/vaegis/models/guard/guard.onnx".to_string()),
             guard_threshold: 0.85,
+            llm_model: Some("/opt/vaegis/models/VAegis-4B-Looped-Q4_K_M.gguf".to_string()),
             llm_upstream: Some("http://127.0.0.1:8080".to_string()),
+            perf_profile: "max_speed".to_string(),
             skip_tests: false,
             respect_gitignore: false,
             exclude_globs: vec!["**/vendor/**".to_string(), "*.min.js".to_string()],
@@ -974,7 +1017,7 @@ skip_tests = false
 
     #[test]
     fn get_set_reset_all_valid_keys_and_reject_unknown_keys() {
-        assert_eq!(VALID_CONFIG_KEYS.len(), 12);
+        assert_eq!(VALID_CONFIG_KEYS.len(), 14);
 
         let mut cfg = VaegisConfig::default();
         set_config_value(&mut cfg, "locale", "vi").unwrap();
@@ -993,6 +1036,17 @@ skip_tests = false
             get_config_value(&cfg, "guard_model").unwrap(),
             "/tmp/guard.onnx"
         );
+
+        set_config_value(&mut cfg, "llm_model", "/tmp/VAegis-4B-Looped-Q4_K_M.gguf").unwrap();
+        assert_eq!(
+            get_config_value(&cfg, "llm_model").unwrap(),
+            "/tmp/VAegis-4B-Looped-Q4_K_M.gguf"
+        );
+
+        set_config_value(&mut cfg, "perf_profile", "MAX_SPEED").unwrap();
+        assert_eq!(get_config_value(&cfg, "perf_profile").unwrap(), "max_speed");
+        assert!(set_config_value(&mut cfg, "perf_profile", "turbo_invalid").is_err());
+        assert_eq!(get_config_value(&cfg, "perf_profile").unwrap(), "max_speed");
 
         set_config_value(&mut cfg, "llm_upstream", "http://127.0.0.1:8080").unwrap();
         assert_eq!(

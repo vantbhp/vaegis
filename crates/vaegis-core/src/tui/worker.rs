@@ -8,8 +8,13 @@
 
 use crate::fleet::{run_fleet_harness, FleetHostEntry, FleetReport};
 use crate::guard_deterministic::{DeterministicScanner, ScanOptions};
+use crate::guard_onnx::{
+    AiGuardConfig, AiGuardEngine, GuardEngineMode, PINNED_GUARD_ONNX_SHA256,
+    PINNED_GUARD_TOKENIZER_SHA256,
+};
 use crate::models::{ScanSummary, Tier};
 use crate::network_harness::{run_harness, HarnessConfig, HarnessReport};
+use crate::paths::discover_local_models;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
@@ -53,6 +58,11 @@ pub enum WorkerCommand {
         known_hosts: Option<PathBuf>,
     },
     UpdateLiveWatch(Option<LiveWatchConfig>),
+    ReloadGuardEngine {
+        model_path: Option<PathBuf>,
+        models_dir: Option<PathBuf>,
+        threshold: f32,
+    },
     RefreshTelemetry,
     Shutdown,
 }
@@ -79,6 +89,13 @@ pub enum WorkerEvent {
     },
     FleetPollComplete {
         report: Box<FleetReport>,
+    },
+    GuardEngineReloaded {
+        mode: GuardEngineMode,
+        sha256_verified: bool,
+        latency_ms: Option<f32>,
+        fallback_reason: Option<String>,
+        status_note: String,
     },
 }
 
@@ -117,7 +134,14 @@ impl TuiWorker {
         self.evt_rx.try_recv().ok()
     }
 
-    /// Explicitly stops and joins the worker thread.
+    /// Signals the worker thread to exit without blocking interactive TUI shutdown on in-flight
+    /// SSH/Fleet/ONNX calls. Takes the `JoinHandle` so `Drop` also exits immediately.
+    pub fn signal_shutdown_detached(&mut self) {
+        let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+        let _ = self.handle.take();
+    }
+
+    /// Explicitly stops and joins the worker thread (used by deterministic tests).
     pub fn shutdown(&mut self) {
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(handle) = self.handle.take() {
@@ -231,6 +255,16 @@ fn worker_loop(
                 live_watch = new_watch;
                 last_live_poll = Instant::now();
             }
+            Ok(WorkerCommand::ReloadGuardEngine {
+                model_path,
+                models_dir,
+                threshold,
+            }) => {
+                let outcome = reload_guard_engine(model_path, models_dir, threshold);
+                if evt_tx.send(outcome).is_err() {
+                    break;
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
 
@@ -258,6 +292,84 @@ fn worker_loop(
                     break;
                 }
                 last_live_poll = Instant::now();
+            }
+        }
+    }
+}
+
+fn reload_guard_engine(
+    model_path: Option<PathBuf>,
+    models_dir: Option<PathBuf>,
+    threshold: f32,
+) -> WorkerEvent {
+    let effective_path = model_path
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            models_dir
+                .as_deref()
+                .and_then(|dir| discover_local_models(dir).preferred_guard_onnx)
+        });
+
+    let Some(path) = effective_path else {
+        let reason = "no ONNX guard model configured or discovered".to_string();
+        return WorkerEvent::GuardEngineReloaded {
+            mode: GuardEngineMode::DeterministicRegex,
+            sha256_verified: false,
+            latency_ms: None,
+            fallback_reason: Some(reason),
+            status_note: format!(
+                "Guard reloaded: REGEX fallback (threshold {:.2}; no ONNX model found)",
+                threshold
+            ),
+        };
+    };
+
+    let cfg = AiGuardConfig {
+        model_path: Some(path.clone()),
+        expected_sha256: Some(PINNED_GUARD_ONNX_SHA256.to_string()),
+        expected_tokenizer_sha256: Some(PINNED_GUARD_TOKENIZER_SHA256.to_string()),
+        threshold,
+        ..Default::default()
+    };
+
+    match AiGuardEngine::new(cfg) {
+        Ok(engine) => {
+            engine.warmup();
+            let probe_start = Instant::now();
+            let _ = engine.evaluate_uncached("vaegis health probe");
+            let latency_ms = probe_start.elapsed().as_secs_f32() * 1000.0;
+            let mode = engine.mode();
+            let sha256_verified = engine.is_model_sha256_verified();
+            let fallback_reason = engine.fallback_reason().map(str::to_string);
+            let status_note = if mode == GuardEngineMode::OnnxCpu {
+                format!(
+                    "Guard hot-reloaded: ONNX CPU (SHA-256 verified, {:.1} ms, thr {:.2})",
+                    latency_ms, threshold
+                )
+            } else {
+                format!(
+                    "Guard reloaded: REGEX fallback ({}; thr {:.2})",
+                    fallback_reason.as_deref().unwrap_or("runtime fallback"),
+                    threshold
+                )
+            };
+            WorkerEvent::GuardEngineReloaded {
+                mode,
+                sha256_verified,
+                latency_ms: Some(latency_ms),
+                fallback_reason,
+                status_note,
+            }
+        }
+        Err(err) => {
+            // Security invariant: NEVER silently ignore WeightSecurity / SHA-256 tamper failures.
+            let reason = format!("SECURITY BLOCKED: {err}");
+            WorkerEvent::GuardEngineReloaded {
+                mode: GuardEngineMode::DeterministicRegex,
+                sha256_verified: false,
+                latency_ms: None,
+                fallback_reason: Some(reason),
+                status_note: format!("Guard reload BLOCKED (fail-closed): {err}"),
             }
         }
     }

@@ -7,7 +7,7 @@ use crate::audit_log::{
 use crate::baseline::{
     canonical_rule_id, compute_alert_fingerprint, upsert_baseline_entry, BaselineEntry, BaselineTtl,
 };
-use crate::config::{save_config, VaegisConfig};
+use crate::config::{save_config, VaegisConfig, VALID_PERF_PROFILES};
 use crate::fleet::{
     discover_ssh_config_hosts, load_fleet_inventory, save_fleet_inventory_atomic,
     upsert_fleet_host, FleetHostEntry, FleetReport, DEFAULT_FLEET_CONCURRENCY,
@@ -24,9 +24,11 @@ use crate::network_harness::{
     HarnessConfig, HarnessFinding, HarnessReport, HarnessSeverity, HarnessVerificationStatus,
     SlicedLogLine, ToolTraceStep,
 };
-use crate::paths::{default_platform_paths, read_file_context, FileContextWindow};
+use crate::paths::{
+    default_platform_paths, discover_local_models, read_file_context, FileContextWindow,
+};
 use crate::proxy::export_report_html;
-use crate::runtime::{doctor_check, DoctorReport};
+use crate::runtime::{doctor_check, DoctorReport, InferencePerfProfile};
 use crate::tui::clipboard::copy_to_clipboard;
 use crate::tui::worker::{LiveWatchConfig, WorkerEvent};
 use crossterm::event::{
@@ -41,7 +43,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 pub(crate) const GUARD_THRESHOLD_PRESETS: [f32; 4] = [0.50, 0.65, 0.85, 0.95];
-pub(crate) const SETTINGS_ROW_COUNT: usize = 6;
+pub(crate) const SETTINGS_ROW_COUNT: usize = 10;
 pub(crate) const CONTEXT_EXPAND_RADIUS: usize = 25;
 pub(crate) const BASELINE_TTL_PRESETS: [BaselineTtl; 4] = [
     BaselineTtl::Days7,
@@ -839,6 +841,11 @@ pub struct TuiApp {
     pub show_help_overlay: bool,
     pub show_settings: bool,
     pub settings_index: usize,
+    pub settings_text_editing: bool,
+    pub settings_text_buffer: String,
+    pub discovered_guard_candidates: Vec<PathBuf>,
+    pub discovered_llm_candidates: Vec<PathBuf>,
+    pub guard_reload_requested: bool,
     pub config: VaegisConfig,
     pub config_path: Option<PathBuf>,
     pub audit_log_path: Option<PathBuf>,
@@ -930,6 +937,11 @@ impl TuiApp {
             show_help_overlay: false,
             show_settings: false,
             settings_index: 0,
+            settings_text_editing: false,
+            settings_text_buffer: String::new(),
+            discovered_guard_candidates: Vec::new(),
+            discovered_llm_candidates: Vec::new(),
+            guard_reload_requested: false,
             config: VaegisConfig::default(),
             config_path: None,
             audit_log_path: None,
@@ -1590,6 +1602,19 @@ impl TuiApp {
                     ms / 1000.0
                 ));
             }
+            WorkerEvent::GuardEngineReloaded {
+                mode,
+                sha256_verified,
+                latency_ms,
+                fallback_reason,
+                status_note,
+            } => {
+                self.guard_mode = mode;
+                self.guard_sha256_verified = sha256_verified;
+                self.guard_latency_ms = latency_ms;
+                self.guard_fallback_reason = fallback_reason;
+                self.status_message = Some(status_note);
+            }
         }
     }
 
@@ -1639,9 +1664,18 @@ impl TuiApp {
     }
 
     pub(crate) fn set_modal(&mut self, modal: ActiveModal) {
+        let opening_settings = matches!(modal, ActiveModal::Settings)
+            && !matches!(self.active_modal, ActiveModal::Settings);
+        if !matches!(modal, ActiveModal::Settings) {
+            self.settings_text_editing = false;
+            self.settings_text_buffer.clear();
+        }
         self.show_help_overlay = matches!(modal, ActiveModal::Help);
         self.show_settings = matches!(modal, ActiveModal::Settings);
         self.active_modal = modal;
+        if opening_settings {
+            self.refresh_discovered_models();
+        }
     }
 
     pub(crate) fn sync_list_state(&mut self) {
@@ -2734,34 +2768,84 @@ impl TuiApp {
                 }
                 _ => {}
             },
-            ActiveModal::Settings => match code {
-                KeyCode::Esc | KeyCode::Char('s') => {
-                    self.set_modal(ActiveModal::None);
+            ActiveModal::Settings => {
+                if self.settings_text_editing {
+                    match code {
+                        KeyCode::Esc => {
+                            self.settings_text_editing = false;
+                            self.settings_text_buffer.clear();
+                            self.status_message = Some(if self.config.locale == "vi" {
+                                "Đã hủy chỉnh sửa đường dẫn".to_string()
+                            } else {
+                                "Cancelled path edit".to_string()
+                            });
+                        }
+                        KeyCode::Enter => {
+                            self.commit_settings_text_edit();
+                        }
+                        KeyCode::Backspace => {
+                            self.settings_text_buffer.pop();
+                        }
+                        KeyCode::Char(c)
+                            if !c.is_control()
+                                && self.settings_text_buffer.chars().count() < 512 =>
+                        {
+                            self.settings_text_buffer.push(c);
+                        }
+                        _ => {}
+                    }
+                    return;
                 }
-                KeyCode::Char('q') => {
-                    self.should_quit = true;
+                match code {
+                    KeyCode::Esc | KeyCode::Char('s') => {
+                        self.set_modal(ActiveModal::None);
+                    }
+                    KeyCode::Char('q') => {
+                        self.should_quit = true;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.settings_index = (self.settings_index + 1) % SETTINGS_ROW_COUNT;
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.settings_index = if self.settings_index == 0 {
+                            SETTINGS_ROW_COUNT - 1
+                        } else {
+                            self.settings_index - 1
+                        };
+                    }
+                    KeyCode::Char('a') => {
+                        self.auto_discover_local_models();
+                    }
+                    KeyCode::Enter => {
+                        if matches!(self.settings_index, 7..=9) {
+                            self.begin_settings_text_edit();
+                        } else if self.settings_index == 0 {
+                            self.cycle_guard_threshold_presets(true);
+                        } else {
+                            self.cycle_selected_setting(true);
+                        }
+                    }
+                    KeyCode::Char(' ') => {
+                        if self.settings_index == 0 {
+                            self.cycle_guard_threshold_presets(true);
+                        } else if self.settings_index == 7 {
+                            self.begin_settings_text_edit();
+                        } else {
+                            self.cycle_selected_setting(true);
+                        }
+                    }
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        self.cycle_selected_setting(true);
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        self.cycle_selected_setting(false);
+                    }
+                    KeyCode::Char('w') => {
+                        self.save_settings_to_disk();
+                    }
+                    _ => {}
                 }
-                KeyCode::Char('j') | KeyCode::Down => {
-                    self.settings_index = (self.settings_index + 1) % SETTINGS_ROW_COUNT;
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    self.settings_index = if self.settings_index == 0 {
-                        SETTINGS_ROW_COUNT - 1
-                    } else {
-                        self.settings_index - 1
-                    };
-                }
-                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l') => {
-                    self.cycle_selected_setting(true);
-                }
-                KeyCode::Left | KeyCode::Char('h') => {
-                    self.cycle_selected_setting(false);
-                }
-                KeyCode::Char('w') => {
-                    self.save_settings_to_disk();
-                }
-                _ => {}
-            },
+            }
             ActiveModal::QuarantineInspector {
                 mut selected_idx,
                 mut scroll,
@@ -3254,40 +3338,213 @@ impl TuiApp {
         self.status_message = Some(format!("Filter applied: {} ({} items)", label, count));
     }
 
+    /// Resolves the effective models/vault directory (`config.models_dir` -> `default_models_dir` -> platform default).
+    pub fn effective_models_dir(&self) -> Option<PathBuf> {
+        self.config
+            .models_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.default_models_dir.clone())
+            .or_else(|| Some(default_platform_paths().models_dir))
+    }
+
+    /// Read-only fast scan populating `discovered_guard_candidates` and `discovered_llm_candidates`.
+    pub fn refresh_discovered_models(&mut self) {
+        let Some(dir) = self.effective_models_dir() else {
+            self.discovered_guard_candidates.clear();
+            self.discovered_llm_candidates.clear();
+            return;
+        };
+        let found = discover_local_models(&dir);
+        self.discovered_guard_candidates = found.guard_onnx_candidates;
+        self.discovered_llm_candidates = found.llm_gguf_candidates;
+    }
+
+    /// Scans the active/default models vault via `discover_local_models`, updates candidate lists,
+    /// and auto-selects `preferred_guard_onnx` / `preferred_llm_gguf` when available.
+    pub fn auto_discover_local_models(&mut self) {
+        let Some(dir) = self.effective_models_dir() else {
+            self.status_message = Some(if self.config.locale == "vi" {
+                "Chưa có thư mục Models / Vault để quét".to_string()
+            } else {
+                "No Models / Vault directory configured to scan".to_string()
+            });
+            return;
+        };
+
+        let found = discover_local_models(&dir);
+        let onnx_n = found.guard_onnx_candidates.len();
+        let gguf_n = found.llm_gguf_candidates.len();
+        let rejected_n = found.rejected_pickle_count;
+
+        self.discovered_guard_candidates = found.guard_onnx_candidates;
+        self.discovered_llm_candidates = found.llm_gguf_candidates;
+
+        if let Some(guard_p) = found.preferred_guard_onnx {
+            self.config.guard_model = Some(guard_p.display().to_string());
+            self.settings_dirty = true;
+        }
+        if let Some(llm_p) = found.preferred_llm_gguf {
+            self.config.llm_model = Some(llm_p.display().to_string());
+            self.settings_dirty = true;
+        }
+
+        let pickle_note = if rejected_n > 0 {
+            format!(" ({rejected_n} pickle blocked)")
+        } else {
+            String::new()
+        };
+        self.status_message = Some(format!(
+            "Auto-discovered {onnx_n} ONNX, {gguf_n} GGUF{pickle_note} — press [w] to save & hot-reload Guard"
+        ));
+    }
+
+    fn begin_settings_text_edit(&mut self) {
+        let initial = match self.settings_index {
+            7 => self.config.models_dir.clone().unwrap_or_default(),
+            8 => self.config.guard_model.clone().unwrap_or_default(),
+            9 => self.config.llm_model.clone().unwrap_or_default(),
+            _ => return,
+        };
+        self.settings_text_buffer = initial;
+        self.settings_text_editing = true;
+        self.status_message = Some(if self.config.locale == "vi" {
+            "Đang nhập đường dẫn — [Enter] áp dụng, [Esc] hủy (phím chữ không đóng cài đặt)".to_string()
+        } else {
+            "Editing path — [Enter] apply, [Esc] cancel (keys type into buffer)".to_string()
+        });
+    }
+
+    fn commit_settings_text_edit(&mut self) {
+        let trimmed = self.settings_text_buffer.trim().to_string();
+        let value = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        match self.settings_index {
+            7 => {
+                self.config.models_dir = value;
+                self.refresh_discovered_models();
+                let onnx_n = self.discovered_guard_candidates.len();
+                let gguf_n = self.discovered_llm_candidates.len();
+                self.status_message = Some(format!(
+                    "Models / Vault Dir updated ({onnx_n} ONNX, {gguf_n} GGUF found — [a] auto-pick, [w] save)"
+                ));
+            }
+            8 => {
+                self.config.guard_model = value;
+                self.status_message = Some(
+                    "Guard ONNX Model path updated — press [w] to save & hot-reload".to_string(),
+                );
+            }
+            9 => {
+                self.config.llm_model = value;
+                self.status_message =
+                    Some("Local 4B LLM (GGUF) path updated — press [w] to save".to_string());
+            }
+            _ => {}
+        }
+        self.settings_text_editing = false;
+        self.settings_text_buffer.clear();
+        self.settings_dirty = true;
+    }
+
+    fn cycle_guard_threshold_presets(&mut self, forward: bool) {
+        let current_idx = GUARD_THRESHOLD_PRESETS
+            .iter()
+            .position(|&v| (v - self.config.guard_threshold).abs() < 0.01);
+        let next_idx = match (current_idx, forward) {
+            (Some(i), true) => (i + 1) % GUARD_THRESHOLD_PRESETS.len(),
+            (Some(i), false) => {
+                if i == 0 {
+                    GUARD_THRESHOLD_PRESETS.len() - 1
+                } else {
+                    i - 1
+                }
+            }
+            (None, true) => GUARD_THRESHOLD_PRESETS
+                .iter()
+                .position(|&v| v > self.config.guard_threshold)
+                .unwrap_or(0),
+            (None, false) => GUARD_THRESHOLD_PRESETS
+                .iter()
+                .rposition(|&v| v < self.config.guard_threshold)
+                .unwrap_or(GUARD_THRESHOLD_PRESETS.len() - 1),
+        };
+        self.config.guard_threshold = GUARD_THRESHOLD_PRESETS[next_idx];
+        self.settings_dirty = true;
+        self.status_message = Some(if self.config.locale == "vi" {
+            format!(
+                "Ngưỡng Guard: {:.2} (nhấn [w] để lưu config.toml)",
+                self.config.guard_threshold
+            )
+        } else {
+            format!(
+                "Guard threshold set to {:.2} (press [w] to save config.toml)",
+                self.config.guard_threshold
+            )
+        });
+    }
+
+    fn cycle_model_candidate(
+        current: &mut Option<String>,
+        candidates: &[PathBuf],
+        forward: bool,
+    ) -> bool {
+        if candidates.is_empty() {
+            if current.is_some() {
+                *current = None;
+                return true;
+            }
+            return false;
+        }
+        let current_idx = current.as_deref().and_then(|cur| {
+            let cur_path = PathBuf::from(cur);
+            candidates
+                .iter()
+                .position(|c| c == &cur_path || c.to_string_lossy() == cur)
+        });
+        let next: Option<PathBuf> = match (current_idx, forward) {
+            (None, true) => candidates.first().cloned(),
+            (None, false) => {
+                if current.is_some() {
+                    None
+                } else {
+                    candidates.last().cloned()
+                }
+            }
+            (Some(i), true) => {
+                if i + 1 < candidates.len() {
+                    Some(candidates[i + 1].clone())
+                } else {
+                    None
+                }
+            }
+            (Some(0), false) => None,
+            (Some(i), false) => Some(candidates[i - 1].clone()),
+        };
+        *current = next.map(|p| p.display().to_string());
+        true
+    }
+
     fn cycle_selected_setting(&mut self, forward: bool) {
         match self.settings_index {
             0 => {
-                let current_idx = GUARD_THRESHOLD_PRESETS
-                    .iter()
-                    .position(|&v| (v - self.config.guard_threshold).abs() < 0.01);
-                let next_idx = match (current_idx, forward) {
-                    (Some(i), true) => (i + 1) % GUARD_THRESHOLD_PRESETS.len(),
-                    (Some(i), false) => {
-                        if i == 0 {
-                            GUARD_THRESHOLD_PRESETS.len() - 1
-                        } else {
-                            i - 1
-                        }
-                    }
-                    (None, true) => GUARD_THRESHOLD_PRESETS
-                        .iter()
-                        .position(|&v| v > self.config.guard_threshold)
-                        .unwrap_or(0),
-                    (None, false) => GUARD_THRESHOLD_PRESETS
-                        .iter()
-                        .rposition(|&v| v < self.config.guard_threshold)
-                        .unwrap_or(GUARD_THRESHOLD_PRESETS.len() - 1),
-                };
-                self.config.guard_threshold = GUARD_THRESHOLD_PRESETS[next_idx];
+                let delta = if forward { 0.05_f32 } else { -0.05_f32 };
+                let stepped = ((self.config.guard_threshold + delta) * 100.0).round() / 100.0;
+                self.config.guard_threshold = stepped.clamp(0.05, 0.99);
                 self.settings_dirty = true;
                 self.status_message = Some(if self.config.locale == "vi" {
                     format!(
-                        "Ngưỡng Guard: {:.2} (nhấn [w] để lưu config.toml)",
+                        "Ngưỡng Guard: {:.2} (nhấn [w] để lưu & nạp lại Guard)",
                         self.config.guard_threshold
                     )
                 } else {
                     format!(
-                        "Guard threshold set to {:.2} (press [w] to save config.toml)",
+                        "Guard threshold set to {:.2} (press [w] to save & hot-reload Guard)",
                         self.config.guard_threshold
                     )
                 });
@@ -3360,6 +3617,85 @@ impl TuiApp {
                     "Switched language to English (en) — press [w] to save".to_string()
                 });
             }
+            6 => {
+                let current_norm =
+                    InferencePerfProfile::parse_str(&self.config.perf_profile).as_str();
+                let current_idx = VALID_PERF_PROFILES
+                    .iter()
+                    .position(|&p| p == current_norm)
+                    .unwrap_or(0);
+                let next_idx = if forward {
+                    (current_idx + 1) % VALID_PERF_PROFILES.len()
+                } else if current_idx == 0 {
+                    VALID_PERF_PROFILES.len() - 1
+                } else {
+                    current_idx - 1
+                };
+                self.config.perf_profile = VALID_PERF_PROFILES[next_idx].to_string();
+                self.settings_dirty = true;
+                let label = match InferencePerfProfile::parse_str(&self.config.perf_profile) {
+                    InferencePerfProfile::Balanced => "Balanced (FA+Q8 KV)",
+                    InferencePerfProfile::MaxSpeed => "Max Speed (+Ngram Spec)",
+                    InferencePerfProfile::LowRam => "Low RAM (Q4 KV)",
+                };
+                self.status_message = Some(if self.config.locale == "vi" {
+                    format!("Hồ sơ tốc độ: {label} (nhấn [w] để lưu)")
+                } else {
+                    format!("Perf profile: {label} (press [w] to save)")
+                });
+            }
+            7 => {
+                self.status_message = Some(if self.config.locale == "vi" {
+                    "Nhấn [Enter] để nhập thư mục Models / Vault hoặc [a] để tự động tìm"
+                        .to_string()
+                } else {
+                    "Press [Enter] to edit Models / Vault Dir or [a] to auto-discover".to_string()
+                });
+            }
+            8 => {
+                if Self::cycle_model_candidate(
+                    &mut self.config.guard_model,
+                    &self.discovered_guard_candidates,
+                    forward,
+                ) {
+                    self.settings_dirty = true;
+                    let selected = self
+                        .config
+                        .guard_model
+                        .as_deref()
+                        .unwrap_or("(auto/none)");
+                    self.status_message = Some(format!(
+                        "Guard ONNX Model: {selected} (press [w] to save & hot-reload)"
+                    ));
+                } else {
+                    self.status_message = Some(
+                        "No .onnx candidates discovered — press [a] to scan or [Enter] to type path"
+                            .to_string(),
+                    );
+                }
+            }
+            9 => {
+                if Self::cycle_model_candidate(
+                    &mut self.config.llm_model,
+                    &self.discovered_llm_candidates,
+                    forward,
+                ) {
+                    self.settings_dirty = true;
+                    let selected = self
+                        .config
+                        .llm_model
+                        .as_deref()
+                        .unwrap_or("(auto/none)");
+                    self.status_message = Some(format!(
+                        "Local 4B LLM (GGUF): {selected} (press [w] to save)"
+                    ));
+                } else {
+                    self.status_message = Some(
+                        "No .gguf candidates discovered — press [a] to scan or [Enter] to type path"
+                            .to_string(),
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -3381,7 +3717,11 @@ impl TuiApp {
                     self.rescan_requested = true;
                 }
                 self.scan_options_dirty = false;
-                self.status_message = Some(format!("Saved settings to {}", path.display()));
+                self.guard_reload_requested = true;
+                self.status_message = Some(format!(
+                    "Saved settings to {} (hot-reloading AI Guard...)",
+                    path.display()
+                ));
             }
             Err(err) => {
                 self.status_message = Some(format!(

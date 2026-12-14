@@ -7,30 +7,39 @@ import {
   Cpu,
   FileCheck2,
   FolderOpen,
+  Gauge,
   Globe,
   HardDrive,
   History,
   Link2,
   Lock,
+  Play,
   RefreshCw,
   RotateCcw,
   Scale,
   ShieldAlert,
   ShieldCheck,
+  Square,
   Terminal,
   Upload,
+  Zap,
 } from "lucide-react";
 import { StateShell } from "../components/StateShell";
 import { SUPPORTED_LOCALES, useI18n, type Locale } from "../i18n";
 import {
   getAibomAndLicenses,
+  getLocalLlmStatus,
   getSystemTelemetry,
   importLocalModel,
   loadArenaBenchmarks,
   pickModelFile,
   pickScanDirectory,
   readAuditTrail,
+  runLocalBenchmark,
+  setPerfProfile,
   setVaultRootOverride,
+  startLocalLlm,
+  stopLocalLlm,
   verifyLocalAuditLog,
   verifyVaultArtifacts,
 } from "../lib/ipc";
@@ -40,6 +49,9 @@ import type {
   AuditLogEntryDto,
   AuditLogStatusResponse,
   ImportModelResponse,
+  LocalBenchmarkResponse,
+  LocalLlmStatusResponse,
+  PerfProfile,
   SystemTelemetryResponse,
   VaultVerificationResponse,
   ViewStatus,
@@ -77,6 +89,35 @@ function getFitBadgeClass(fitPill?: string): string {
   if (fitPill === "fits_4b") return "badge badge-safe";
   if (fitPill === "tight") return "badge badge-warn";
   return "badge badge-critical";
+}
+
+function quantizePctClass(pct: number): string {
+  const clamped = Math.max(0, Math.min(100, pct));
+  if (clamped > 0 && clamped < 3.5) return "w-pct-2";
+  const rounded = Math.round(clamped / 5) * 5;
+  return `w-pct-${rounded}`;
+}
+
+function basenameOfPath(rawPath: string): string {
+  const parts = rawPath.split(/[/\\]/);
+  return parts[parts.length - 1] || rawPath;
+}
+
+function formatEndpointHostPort(endpoint: string): string {
+  return endpoint
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "");
+}
+
+function formatEngineKindLabel(
+  status: LocalLlmStatusResponse | null,
+  offlineLabel: string,
+  loadingLabel: string
+): string {
+  if (!status || (!status.running && !status.ready)) return offlineLabel;
+  if (!status.ready) return `${status.engineKind} · ${loadingLabel}`;
+  if (status.engineKind === "basalt") return "Basalt";
+  return "llama-server";
 }
 
 export function ModelsSystemView({
@@ -119,7 +160,35 @@ export function ModelsSystemView({
   );
   const [importError, setImportError] = useState<string | null>(null);
 
+  // Local AI Speed & Opt-in 4B Engine Control + Local Benchmark state
+  const [llmStatus, setLlmStatus] = useState<LocalLlmStatusResponse | null>(
+    null
+  );
+  const [selectedGgufPath, setSelectedGgufPath] = useState<string>("");
+  const [savingProfile, setSavingProfile] = useState<boolean>(false);
+  const [profileNotice, setProfileNotice] = useState<string | null>(null);
+  const [togglingEngine, setTogglingEngine] = useState<boolean>(false);
+  const [engineError, setEngineError] = useState<string | null>(null);
+  const [benchmarking, setBenchmarking] = useState<boolean>(false);
+  const [liveBenchmark, setLiveBenchmark] =
+    useState<LocalBenchmarkResponse | null>(null);
+  const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
+
   const lastVerifyTriggerRef = useRef<number>(verifyVaultTrigger);
+
+  const refreshLlmStatus = useCallback(async () => {
+    try {
+      const st = await getLocalLlmStatus();
+      setLlmStatus(st);
+      setSelectedGgufPath((prev) => {
+        if (prev && st.discoveredGgufs.includes(prev)) return prev;
+        if (st.activeModel) return st.activeModel;
+        return st.discoveredGgufs[0] ?? "";
+      });
+    } catch {
+      // Non-fatal in non-Tauri preview
+    }
+  }, []);
 
   const loadAuditEntries = useCallback(async (actor: AuditActorFilter) => {
     try {
@@ -164,7 +233,8 @@ export function ModelsSystemView({
   useEffect(() => {
     void loadData();
     void checkAuditLog();
-  }, [checkAuditLog, loadData]);
+    void refreshLlmStatus();
+  }, [checkAuditLog, loadData, refreshLlmStatus]);
 
   const handleVerifyVault = useCallback(async () => {
     setVerifyingVault(true);
@@ -208,13 +278,14 @@ export function ModelsSystemView({
         onTelemetryUpdated(updated);
         setVaultVerification(null);
         await loadData();
+        await refreshLlmStatus();
       }
     } catch (err) {
       setFolderHint(err instanceof Error ? err.message : String(err));
     } finally {
       setPickingFolder(false);
     }
-  }, [loadData, onTelemetryUpdated]);
+  }, [loadData, onTelemetryUpdated, refreshLlmStatus]);
 
   const handleResetFolder = useCallback(async () => {
     setPickingFolder(true);
@@ -224,12 +295,72 @@ export function ModelsSystemView({
       onTelemetryUpdated(updated);
       setVaultVerification(null);
       await loadData();
+      await refreshLlmStatus();
     } catch (err) {
       setFolderHint(err instanceof Error ? err.message : String(err));
     } finally {
       setPickingFolder(false);
     }
-  }, [loadData, onTelemetryUpdated]);
+  }, [loadData, onTelemetryUpdated, refreshLlmStatus]);
+
+  const handleSelectPerfProfile = useCallback(
+    async (profile: PerfProfile) => {
+      setSavingProfile(true);
+      setEngineError(null);
+      setProfileNotice(null);
+      try {
+        const saved = await setPerfProfile(profile);
+        setLlmStatus((prev) =>
+          prev ? { ...prev, perfProfile: saved } : prev
+        );
+        setProfileNotice(t("system.profileSaved", { profile: saved }));
+        await refreshLlmStatus();
+      } catch (err) {
+        setEngineError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSavingProfile(false);
+      }
+    },
+    [refreshLlmStatus, t]
+  );
+
+  const handleToggle4bEngine = useCallback(async () => {
+    setTogglingEngine(true);
+    setEngineError(null);
+    setProfileNotice(null);
+    try {
+      if (llmStatus?.managedByApp && llmStatus.running) {
+        const stopped = await stopLocalLlm();
+        setLlmStatus(stopped);
+      } else {
+        const started = await startLocalLlm({
+          modelPath: selectedGgufPath || null,
+          perfProfile: (llmStatus?.perfProfile as PerfProfile | undefined) ?? "balanced",
+          port: 8080,
+        });
+        setLlmStatus(started);
+      }
+      await checkAuditLog();
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+      await refreshLlmStatus();
+    } finally {
+      setTogglingEngine(false);
+    }
+  }, [checkAuditLog, llmStatus, refreshLlmStatus, selectedGgufPath]);
+
+  const handleRunLocalBenchmark = useCallback(async () => {
+    setBenchmarking(true);
+    setBenchmarkError(null);
+    try {
+      const res = await runLocalBenchmark(llmStatus?.endpoint ?? null);
+      setLiveBenchmark(res);
+    } catch (err) {
+      setBenchmarkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBenchmarking(false);
+    }
+  }, [llmStatus?.endpoint]);
 
   const runImportOnPath = useCallback(
     async (sourcePath: string) => {
@@ -245,13 +376,14 @@ export function ModelsSystemView({
         const refreshed = await getSystemTelemetry();
         onTelemetryUpdated(refreshed);
         await checkAuditLog();
+        await refreshLlmStatus();
       } catch (err) {
         setImportError(err instanceof Error ? err.message : String(err));
       } finally {
         setImportingModel(false);
       }
     },
-    [checkAuditLog, onTelemetryUpdated]
+    [checkAuditLog, onTelemetryUpdated, refreshLlmStatus]
   );
 
   const handlePickAndImportModel = useCallback(async () => {
@@ -307,6 +439,347 @@ export function ModelsSystemView({
 
   return (
     <div className="page-grid">
+      {/* 0. Local AI Speed & Opt-in 4B Engine Control Card */}
+      <section className="panel">
+        <div className="panel-header">
+          <h2 className="panel-title panel-heading-inline">
+            <Zap size={15} className="icon-accent" />
+            <span>{t("system.speedEngineTitle")}</span>
+          </h2>
+          <div className="pill-row">
+            <span
+              className={`badge ${
+                llmStatus?.ready
+                  ? "badge-safe"
+                  : llmStatus?.running
+                    ? "badge-warn"
+                    : "badge-neutral"
+              }`}
+            >
+              {formatEngineKindLabel(
+                llmStatus,
+                t("system.engineOffline"),
+                t("system.engineLoading")
+              )}
+            </span>
+            <span className="badge badge-neutral mono-tech">
+              {formatEndpointHostPort(
+                llmStatus?.endpoint ?? "http://127.0.0.1:8080"
+              )}
+            </span>
+            <span className="badge badge-info mono-tech">
+              {t("system.engineCoresBadge", {
+                cores:
+                  llmStatus?.perfCores ?? telemetry?.hardware.cpuCores ?? 0,
+              })}
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => void refreshLlmStatus()}
+              disabled={togglingEngine}
+              title={t("cta.refresh")}
+              aria-label={t("cta.refresh")}
+            >
+              <RefreshCw size={12} />
+            </button>
+          </div>
+        </div>
+
+        <div className="panel-body">
+          <div className="stack-sm">
+            <span className="field-label">{t("system.speedProfileLabel")}</span>
+            <div className="speed-profile-grid">
+              {(
+                [
+                  {
+                    id: "balanced" as const,
+                    labelKey: "system.profileBalanced" as const,
+                    hintKey: "system.profileBalancedHint" as const,
+                  },
+                  {
+                    id: "max_speed" as const,
+                    labelKey: "system.profileMaxSpeed" as const,
+                    hintKey: "system.profileMaxSpeedHint" as const,
+                  },
+                  {
+                    id: "low_ram" as const,
+                    labelKey: "system.profileLowRam" as const,
+                    hintKey: "system.profileLowRamHint" as const,
+                  },
+                ] as const
+              ).map((opt) => {
+                const active =
+                  (llmStatus?.perfProfile ?? "balanced") === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`speed-profile-btn${active ? " active" : ""}`}
+                    aria-pressed={active}
+                    disabled={savingProfile || togglingEngine}
+                    onClick={() => void handleSelectPerfProfile(opt.id)}
+                  >
+                    <span className="speed-profile-title">
+                      {t(opt.labelKey)}
+                    </span>
+                    <span className="speed-profile-hint mono-tech">
+                      {t(opt.hintKey)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {profileNotice && (
+              <div role="status" className="export-banner export-banner-ok">
+                <span className="text-emerald">
+                  {profileNotice}
+                  {llmStatus?.running ? ` ${t("system.profileRestartHint")}` : ""}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="stack-sm border-top-divider">
+            <span className="field-label">{t("system.engineModelLabel")}</span>
+            <div className="engine-control-row">
+              {llmStatus && llmStatus.discoveredGgufs.length > 0 ? (
+                <select
+                  className="select-field mono-tech engine-model-select"
+                  value={selectedGgufPath}
+                  onChange={(e) => setSelectedGgufPath(e.target.value)}
+                  disabled={togglingEngine || Boolean(llmStatus.managedByApp)}
+                  aria-label={t("system.engineModelLabel")}
+                >
+                  {llmStatus.discoveredGgufs.map((gguf) => (
+                    <option key={gguf} value={gguf}>
+                      {basenameOfPath(gguf)}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div className="vault-path-box mono-tech engine-model-select text-muted">
+                  {llmStatus?.activeModel
+                    ? basenameOfPath(llmStatus.activeModel)
+                    : t("system.engineNoGguf")}
+                </div>
+              )}
+
+              <div className="row-wrap">
+                {llmStatus?.managedByApp && llmStatus.running ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger-ghost"
+                    onClick={() => void handleToggle4bEngine()}
+                    disabled={togglingEngine}
+                  >
+                    <Square size={13} />
+                    <span>
+                      {togglingEngine
+                        ? t("system.engineStopping")
+                        : t("system.engineStopBtn")}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleToggle4bEngine()}
+                    disabled={
+                      togglingEngine ||
+                      Boolean(llmStatus?.ready && !llmStatus.managedByApp)
+                    }
+                  >
+                    <Play size={14} />
+                    <span>
+                      {togglingEngine
+                        ? t("system.engineStarting")
+                        : t("system.engineStartBtn")}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => void handleRunLocalBenchmark()}
+                  disabled={benchmarking}
+                >
+                  <Gauge
+                    size={14}
+                    className={benchmarking ? "spin-inline" : undefined}
+                  />
+                  <span>
+                    {benchmarking
+                      ? t("system.benchRunning")
+                      : t("system.benchRunBtn")}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <p className="text-secondary text-caption-compact">
+              {t("system.engineOptInNote")}
+            </p>
+
+            {llmStatus && !llmStatus.managedByApp && llmStatus.ready && (
+              <div role="status" className="export-banner export-banner-ok">
+                <span className="text-emerald">
+                  {t("system.engineExternalHint", {
+                    engine:
+                      llmStatus.engineKind === "basalt"
+                        ? "Basalt"
+                        : llmStatus.engineKind,
+                  })}
+                </span>
+              </div>
+            )}
+
+            {llmStatus &&
+              !llmStatus.llamaServerAvailable &&
+              !llmStatus.ready && (
+                <div role="status" className="hint-banner">
+                  <AlertTriangle size={14} className="icon-accent" />
+                  <span>{t("system.engineLlamaMissing")}</span>
+                </div>
+              )}
+
+            {engineError && (
+              <div role="alert" className="export-banner export-banner-err">
+                <span className="text-crimson">{engineError}</span>
+              </div>
+            )}
+
+            {benchmarkError && (
+              <div role="alert" className="export-banner export-banner-err">
+                <span className="text-crimson">{benchmarkError}</span>
+              </div>
+            )}
+
+            {liveBenchmark && (
+              <div className="bench-bento-grid">
+                <div className="bench-card">
+                  <div className="row-between-wrap">
+                    <span className="field-label">
+                      {t("system.benchGuardTitle")}
+                    </span>
+                    <div className="pill-row">
+                      <span
+                        className={`badge ${
+                          liveBenchmark.guard.mode === "onnx_cpu"
+                            ? "badge-safe"
+                            : "badge-warn"
+                        }`}
+                      >
+                        {liveBenchmark.guard.mode === "onnx_cpu"
+                          ? "ONNX CPU"
+                          : "REGEX"}
+                      </span>
+                      {liveBenchmark.guard.sha256Verified && (
+                        <span className="badge badge-safe">SHA-256</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="bench-metrics-row">
+                    <div className="bench-metric">
+                      <span className="bench-metric-label">
+                        {t("system.benchGuardP50")}
+                      </span>
+                      <span className="bench-metric-value">
+                        {liveBenchmark.guard.warmP50Ms.toFixed(1)} ms
+                      </span>
+                    </div>
+                    <div className="bench-metric">
+                      <span className="bench-metric-label">
+                        {t("system.benchGuardP95")}
+                      </span>
+                      <span className="bench-metric-value">
+                        {liveBenchmark.guard.warmP95Ms.toFixed(1)} ms
+                      </span>
+                    </div>
+                    <div className="bench-metric">
+                      <span className="bench-metric-label">
+                        {t("system.benchGuardMulti")}
+                      </span>
+                      <span className="bench-metric-value">
+                        {liveBenchmark.guard.multiWindowMs.toFixed(1)} ms
+                      </span>
+                    </div>
+                    <div className="bench-metric">
+                      <span className="bench-metric-label">
+                        {t("system.benchGuardLru")}
+                      </span>
+                      <span className="bench-metric-value">
+                        {liveBenchmark.guard.lruHitMs.toFixed(2)} ms
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bench-card">
+                  <div className="row-between-wrap">
+                    <span className="field-label">
+                      {t("system.benchLlmTitle")}
+                    </span>
+                    <span
+                      className={`badge ${
+                        liveBenchmark.llm?.reachable
+                          ? "badge-safe"
+                          : "badge-neutral"
+                      }`}
+                    >
+                      {liveBenchmark.llm?.reachable
+                        ? liveBenchmark.llm.engineKind === "basalt"
+                          ? "Basalt"
+                          : "llama-server"
+                        : t("system.engineOffline")}
+                    </span>
+                  </div>
+                  {liveBenchmark.llm?.reachable ? (
+                    <div className="bench-metrics-row-3">
+                      <div className="bench-metric">
+                        <span className="bench-metric-label">
+                          {t("system.benchLlmTtft")}
+                        </span>
+                        <span className="bench-metric-value">
+                          {liveBenchmark.llm.ttftMs !== null
+                            ? `${Math.round(liveBenchmark.llm.ttftMs)} ms`
+                            : "—"}
+                        </span>
+                      </div>
+                      <div className="bench-metric">
+                        <span className="bench-metric-label">
+                          {t("system.benchLlmDecode")}
+                        </span>
+                        <span className="bench-metric-value">
+                          {liveBenchmark.llm.decodeTokPerSec !== null
+                            ? `${liveBenchmark.llm.decodeTokPerSec.toFixed(1)} tok/s`
+                            : "—"}
+                        </span>
+                      </div>
+                      <div className="bench-metric">
+                        <span className="bench-metric-label">
+                          {t("system.benchLlmPrefill")}
+                        </span>
+                        <span className="bench-metric-value">
+                          {liveBenchmark.llm.prefillTokPerSec !== null
+                            ? `${liveBenchmark.llm.prefillTokPerSec.toFixed(1)} tok/s`
+                            : "—"}
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-secondary text-caption-compact">
+                      {t("system.benchLlmOffline")}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* 1. Local Model Vault + Existing Folder Override + SHA-256 Verification */}
       <section className="panel">
         <div className="panel-header">
@@ -471,32 +944,24 @@ export function ModelsSystemView({
                     aria-label={telemetry.fitPlan.summary}
                   >
                     <div
-                      className="ram-gauge-seg-guard"
-                      style={{ width: `${guardPct.toFixed(1)}%` }}
+                      className={`ram-gauge-seg-guard ${quantizePctClass(guardPct)}`}
                     />
                     <div
-                      className={llmClass}
-                      style={{ width: `${llmPct.toFixed(1)}%` }}
+                      className={`${llmClass} ${quantizePctClass(llmPct)}`}
                     />
                   </div>
                 );
               })()}
               <div className="ram-gauge-legend">
                 <span>
-                  <span
-                    className="legend-dot"
-                    style={{ background: "var(--semantic-emerald)" }}
-                  />
+                  <span className="legend-dot legend-dot-emerald" />
                   {t("system.ramGuardCpu")}:{" "}
                   <strong className="mono-tech">
                     {telemetry.fitPlan.guardCpuRamGb.toFixed(2)} GB
                   </strong>
                 </span>
                 <span>
-                  <span
-                    className="legend-dot"
-                    style={{ background: "var(--accent-copper)" }}
-                  />
+                  <span className="legend-dot legend-dot-copper" />
                   {t("system.ramLlm4b", {
                     quant: telemetry.fitPlan.recommendedQuant.toUpperCase(),
                   })}
@@ -521,7 +986,7 @@ export function ModelsSystemView({
               <Upload size={13} className="icon-accent" />
               <span>{t("system.importTitle")}</span>
             </div>
-            <p className="text-secondary" style={{ margin: 0, fontSize: "12px" }}>
+            <p className="text-secondary text-caption-compact">
               {t("system.importHint")}
             </p>
             <form
@@ -800,7 +1265,7 @@ export function ModelsSystemView({
                 </div>
               </div>
               {auditEntries.length === 0 ? (
-                <p className="text-secondary" style={{ margin: 0 }}>
+                <p className="text-secondary m-0">
                   {t("system.auditEmpty")}
                 </p>
               ) : (

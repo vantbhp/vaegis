@@ -19,6 +19,13 @@ use crate::local_chat::{
     AttachedSecurityContext, ChatGuardSummary, ChatRagCitation, ChatRole, ChatTurnMetrics,
     EphemeralChatSession, DEFAULT_LOCAL_LLM_ENDPOINT,
 };
+use crate::log_forensics::{
+    compile_log_filter, current_utc_year_and_epoch, format_bytes_human,
+    log_report_to_verified_alerts, parse_timestamp_filter, render_log_report_markdown,
+    truncate_utf8_clean, LogAnalyzeOptions, LogForensicReport, LogProgress, LogSliceWindow,
+    SshLogStreamConfig, DEFAULT_FORENSIC_BRIEF_MAX_BYTES, DEFAULT_REMOTE_SSH_MAX_BYTES,
+    LOW_RAM_FORENSIC_BRIEF_MAX_BYTES,
+};
 use crate::models::{
     AlertSourceKind, ComplianceTag, EvidenceSnippet, QuarantineDetail, RedactionHitSummary,
     RemediationDiff, ScanSummary, Severity, TelemetrySnapshot, Tier, UiState, VerificationStatus,
@@ -359,12 +366,200 @@ pub(crate) const FILTER_PRESETS: [(&str, &str); 9] = [
 /// Poll interval presets (seconds) surfaced in the `[h]` Host/SSH & Live Watch modal.
 pub const LIVE_WATCH_INTERVAL_PRESETS: [u64; 4] = [15, 30, 60, 120];
 
+/// Active inspector tab inside the `[L]` Log Forensics Workbench modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogForensicsTab {
+    Alerts,
+    Templates,
+    Entities,
+    Spikes,
+}
+
+impl LogForensicsTab {
+    pub fn next(self) -> Self {
+        match self {
+            LogForensicsTab::Alerts => LogForensicsTab::Templates,
+            LogForensicsTab::Templates => LogForensicsTab::Entities,
+            LogForensicsTab::Entities => LogForensicsTab::Spikes,
+            LogForensicsTab::Spikes => LogForensicsTab::Alerts,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            LogForensicsTab::Alerts => LogForensicsTab::Spikes,
+            LogForensicsTab::Templates => LogForensicsTab::Alerts,
+            LogForensicsTab::Entities => LogForensicsTab::Templates,
+            LogForensicsTab::Spikes => LogForensicsTab::Entities,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LogForensicsTab::Alerts => "Alerts",
+            LogForensicsTab::Templates => "Templates",
+            LogForensicsTab::Entities => "IPs & Paths",
+            LogForensicsTab::Spikes => "Spikes & Summary",
+        }
+    }
+}
+
+/// Pending streaming log analysis request queued for `TuiWorker`.
+#[derive(Debug, Clone)]
+pub struct LogForensicsScanRequest {
+    pub sources: Vec<String>,
+    pub options: LogAnalyzeOptions,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Pending `±25L` exact log slice request queued for `TuiWorker`.
+#[derive(Debug, Clone)]
+pub struct LogForensicsSliceRequest {
+    pub source: String,
+    pub line_number: u64,
+    pub byte_offset: Option<u64>,
+    pub radius: usize,
+    pub ssh: Option<SshLogStreamConfig>,
+}
+
+/// Strictly RAM-only state for the `[L]` Log Forensics Modal Workbench (cleared on exit).
+pub struct LogForensicsUiState {
+    pub paths_input: String,
+    pub ssh_target_input: String,
+    pub filter_input: String,
+    pub since_input: String,
+    pub remote_max_bytes_input: String,
+    pub focused_field: usize,
+    pub editing_launcher: bool,
+    pub auto_start_requested: bool,
+    pub scanning: bool,
+    pub backgrounded: bool,
+    pub progress: Option<LogProgress>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub error: Option<String>,
+    pub status_note: Option<String>,
+    pub report: Option<Box<LogForensicReport>>,
+    pub active_tab: LogForensicsTab,
+    pub selected_idx: usize,
+    pub scroll_offset: u16,
+    pub slice_window: Option<Box<LogSliceWindow>>,
+    pub slice_loading: bool,
+    pub slice_scroll: u16,
+    pub last_ssh_config: Option<SshLogStreamConfig>,
+    pub pending_scan_request: Option<LogForensicsScanRequest>,
+    pub pending_slice_request: Option<LogForensicsSliceRequest>,
+}
+
+impl Default for LogForensicsUiState {
+    fn default() -> Self {
+        Self {
+            paths_input: String::new(),
+            ssh_target_input: String::new(),
+            filter_input: String::new(),
+            since_input: String::new(),
+            remote_max_bytes_input: "512M".to_string(),
+            focused_field: 0,
+            editing_launcher: true,
+            auto_start_requested: false,
+            scanning: false,
+            backgrounded: false,
+            progress: None,
+            cancel_flag: None,
+            error: None,
+            status_note: None,
+            report: None,
+            active_tab: LogForensicsTab::Alerts,
+            selected_idx: 0,
+            scroll_offset: 0,
+            slice_window: None,
+            slice_loading: false,
+            slice_scroll: 0,
+            last_ssh_config: None,
+            pending_scan_request: None,
+            pending_slice_request: None,
+        }
+    }
+}
+
+impl Drop for LogForensicsUiState {
+    fn drop(&mut self) {
+        if let Some(ref flag) = self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        wipe_ram_string(&mut self.paths_input);
+        wipe_ram_string(&mut self.ssh_target_input);
+        wipe_ram_string(&mut self.filter_input);
+        wipe_ram_string(&mut self.since_input);
+        wipe_ram_string(&mut self.remote_max_bytes_input);
+        if let Some(ref mut err) = self.error {
+            wipe_ram_string(err);
+        }
+        if let Some(ref mut note) = self.status_note {
+            wipe_ram_string(note);
+        }
+        self.report = None;
+        self.slice_window = None;
+        self.progress = None;
+        self.pending_scan_request = None;
+        self.pending_slice_request = None;
+    }
+}
+
+/// Parses human byte-size specs (`"0"`, `"512M"`, `"100G"`, `"1T"`, `"64K"`, or plain bytes).
+pub fn parse_byte_size_spec(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_REMOTE_SSH_MAX_BYTES);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "0" || upper == "0B" || upper == "FULL" || upper == "UNLIMITED" {
+        return Ok(0);
+    }
+    let (num_part, mult): (&str, u64) = if let Some(s) = upper
+        .strip_suffix("TIB")
+        .or_else(|| upper.strip_suffix("TB"))
+        .or_else(|| upper.strip_suffix('T'))
+    {
+        (s, 1024_u64.pow(4))
+    } else if let Some(s) = upper
+        .strip_suffix("GIB")
+        .or_else(|| upper.strip_suffix("GB"))
+        .or_else(|| upper.strip_suffix('G'))
+    {
+        (s, 1024_u64.pow(3))
+    } else if let Some(s) = upper
+        .strip_suffix("MIB")
+        .or_else(|| upper.strip_suffix("MB"))
+        .or_else(|| upper.strip_suffix('M'))
+    {
+        (s, 1024_u64.pow(2))
+    } else if let Some(s) = upper
+        .strip_suffix("KIB")
+        .or_else(|| upper.strip_suffix("KB"))
+        .or_else(|| upper.strip_suffix('K'))
+    {
+        (s, 1024)
+    } else if let Some(s) = upper.strip_suffix('B') {
+        (s, 1)
+    } else {
+        (upper.as_str(), 1)
+    };
+    let value: u64 = num_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid Remote Max Bytes '{trimmed}' (use e.g. 512M, 100G, or 0 for full stream)"))?;
+    value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("Remote Max Bytes '{trimmed}' overflows u64"))
+}
+
 /// Active modal popup overlay in the TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
     Help,
     Settings,
+    LogForensics,
     HostWatchControl {
         ssh_target: String,
         watch_enabled: bool,
@@ -1037,6 +1232,7 @@ pub struct TuiApp {
     pub live_poll_requested: bool,
     pub native_clipboard_enabled: bool,
     pub chat: TuiChatState,
+    pub log_forensics: LogForensicsUiState,
     pub(crate) preloaded_doctor_report: Option<DoctorReport>,
     pub(crate) scan_options_dirty: bool,
     pub(crate) pending_osc52: Option<String>,
@@ -1134,6 +1330,7 @@ impl TuiApp {
             live_poll_requested: false,
             native_clipboard_enabled: false,
             chat: TuiChatState::default(),
+            log_forensics: LogForensicsUiState::default(),
             preloaded_doctor_report: None,
             scan_options_dirty: false,
             pending_osc52: None,
@@ -1166,6 +1363,23 @@ impl TuiApp {
 
     pub fn with_initial_mode(self, mode: TuiMode) -> Self {
         self.with_mode(mode)
+    }
+
+    /// Pre-populates the `[L]` Log Forensics modal launcher, opens `ActiveModal::LogForensics`,
+    /// and marks `auto_start_requested = true` so the event loop starts non-blocking streaming
+    /// immediately after the first frame (keeping TUI startup instant).
+    pub fn with_initial_log_forensics(
+        mut self,
+        path: String,
+        ssh_target: Option<String>,
+    ) -> Self {
+        self.log_forensics.paths_input = path;
+        self.log_forensics.ssh_target_input = ssh_target.unwrap_or_default();
+        self.log_forensics.focused_field = 0;
+        self.log_forensics.editing_launcher = true;
+        self.log_forensics.auto_start_requested = true;
+        self.set_modal(ActiveModal::LogForensics);
+        self
     }
 
     pub fn with_guard_mode(mut self, mode: GuardEngineMode) -> Self {
@@ -1935,6 +2149,78 @@ impl TuiApp {
                 });
                 self.chat.follow_tail = true;
                 self.status_message = Some(format!("Chat error: {error}"));
+            }
+            WorkerEvent::LogAnalysisProgress { progress } => {
+                if self.log_forensics.scanning {
+                    self.log_forensics.progress = Some(progress);
+                }
+            }
+            WorkerEvent::LogAnalysisComplete { report } => {
+                let total_lines = report.total_lines;
+                let uncomp = format_bytes_human(report.uncompressed_bytes_read);
+                let alerts_len = report.alerts.len();
+                let mbps = report.throughput_mb_per_sec;
+                let was_bg = self.log_forensics.backgrounded;
+                self.log_forensics.scanning = false;
+                self.log_forensics.backgrounded = false;
+                self.log_forensics.cancel_flag = None;
+                self.log_forensics.error = None;
+                self.log_forensics.editing_launcher = false;
+                self.log_forensics.active_tab = LogForensicsTab::Alerts;
+                self.log_forensics.selected_idx = 0;
+                self.log_forensics.scroll_offset = 0;
+                self.log_forensics.slice_window = None;
+                self.log_forensics.slice_loading = false;
+                self.log_forensics.slice_scroll = 0;
+                self.log_forensics.report = Some(report);
+                let summary_note = format!(
+                    "Log forensics complete: {total_lines} lines ({uncomp}) · {alerts_len} alert(s) · {mbps:.1} MB/s"
+                );
+                self.log_forensics.status_note = Some(summary_note.clone());
+                self.status_message = Some(if was_bg && self.active_modal != ActiveModal::LogForensics {
+                    format!("{summary_note} — press [L] to inspect")
+                } else {
+                    summary_note
+                });
+            }
+            WorkerEvent::LogAnalysisFailed { error, cancelled } => {
+                self.log_forensics.scanning = false;
+                self.log_forensics.backgrounded = false;
+                self.log_forensics.cancel_flag = None;
+                if cancelled {
+                    self.log_forensics.status_note = Some(format!("Scan cancelled: {error}"));
+                    self.status_message = Some(format!("Log forensics scan cancelled ({error})"));
+                    if self.log_forensics.report.is_none() {
+                        self.log_forensics.editing_launcher = true;
+                    }
+                } else {
+                    self.log_forensics.error = Some(error.clone());
+                    self.log_forensics.editing_launcher = true;
+                    self.status_message = Some(format!("Log forensics failed: {error}"));
+                }
+            }
+            WorkerEvent::LogSliceLoaded { window } => {
+                let note = format!(
+                    "Loaded ±{}L slice around L{} ({} lines, {} redacted, {})",
+                    window.radius,
+                    window.target_line,
+                    window.lines.len(),
+                    window.total_redactions,
+                    if window.used_fast_seek {
+                        "O(1) seek"
+                    } else {
+                        "stream"
+                    }
+                );
+                self.log_forensics.slice_loading = false;
+                self.log_forensics.slice_scroll = 0;
+                self.log_forensics.status_note = Some(note);
+                self.log_forensics.slice_window = Some(window);
+            }
+            WorkerEvent::LogSliceFailed { error } => {
+                self.log_forensics.slice_loading = false;
+                self.log_forensics.status_note = Some(format!("Slice failed: {error}"));
+                self.status_message = Some(format!("Log slice failed: {error}"));
             }
         }
     }
@@ -2908,6 +3194,9 @@ impl TuiApp {
         match code {
             KeyCode::Char('q') => {
                 self.chat.cancel_flag.store(true, Ordering::Relaxed);
+                if let Some(ref flag) = self.log_forensics.cancel_flag {
+                    flag.store(true, Ordering::Relaxed);
+                }
                 self.should_quit = true;
             }
             KeyCode::Char('i') | KeyCode::Enter => {
@@ -2934,6 +3223,7 @@ impl TuiApp {
                 self.chat.llm_health_check_requested = true;
             }
             KeyCode::Char('F') => self.open_fleet_matrix(),
+            KeyCode::Char('L') => self.open_log_forensics_modal(),
             KeyCode::Char('h') => self.open_host_watch_modal(),
             KeyCode::Char('g') => {
                 self.set_modal(ActiveModal::QuarantineInspector {
@@ -3019,10 +3309,17 @@ impl TuiApp {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') | KeyCode::Char('C') => {
-                    if self.mode == TuiMode::Chat && self.chat.is_streaming {
+                    if self.active_modal == ActiveModal::LogForensics
+                        && self.log_forensics.scanning
+                    {
+                        self.cancel_log_forensics_scan();
+                    } else if self.mode == TuiMode::Chat && self.chat.is_streaming {
                         self.cancel_chat_stream();
                     } else {
                         self.chat.cancel_flag.store(true, Ordering::Relaxed);
+                        if let Some(ref flag) = self.log_forensics.cancel_flag {
+                            flag.store(true, Ordering::Relaxed);
+                        }
                         self.should_quit = true;
                     }
                     return;
@@ -3239,6 +3536,9 @@ impl TuiApp {
         match code {
             KeyCode::Char('q') => {
                 self.chat.cancel_flag.store(true, Ordering::Relaxed);
+                if let Some(ref flag) = self.log_forensics.cancel_flag {
+                    flag.store(true, Ordering::Relaxed);
+                }
                 self.should_quit = true;
             }
             KeyCode::Esc => {
@@ -3344,6 +3644,9 @@ impl TuiApp {
             }
             KeyCode::Char('F') => {
                 self.open_fleet_matrix();
+            }
+            KeyCode::Char('L') => {
+                self.open_log_forensics_modal();
             }
             KeyCode::Char('I') => {
                 if self.mode == TuiMode::Live && self.live_sub_view == LiveSubView::FleetMatrix {
@@ -3544,6 +3847,9 @@ impl TuiApp {
         let modal = self.active_modal.clone();
         match modal {
             ActiveModal::None => {}
+            ActiveModal::LogForensics => {
+                self.handle_log_forensics_modal_key(code);
+            }
             ActiveModal::Help => match code {
                 KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter => {
                     self.set_modal(ActiveModal::None);
@@ -4081,6 +4387,658 @@ impl TuiApp {
                 }
                 _ => {}
             },
+        }
+    }
+
+    /// Opens `[L]` Log Forensics Modal Workbench (resumes scanning or cached Inspector if present).
+    pub fn open_log_forensics_modal(&mut self) {
+        if self.log_forensics.scanning {
+            self.log_forensics.backgrounded = false;
+            self.log_forensics.editing_launcher = false;
+        } else {
+            self.log_forensics.editing_launcher = self.log_forensics.report.is_none();
+        }
+        self.set_modal(ActiveModal::LogForensics);
+    }
+
+    /// Validates launcher fields and queues a non-blocking streaming log analysis on `TuiWorker`.
+    pub fn start_log_forensics_scan(&mut self) {
+        let raw_paths = self.log_forensics.paths_input.trim();
+        let ssh_trimmed = self.log_forensics.ssh_target_input.trim().to_string();
+
+        let sources: Vec<String> = if raw_paths.is_empty() {
+            Vec::new()
+        } else if raw_paths.contains(',') {
+            raw_paths
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else if ssh_trimmed.is_empty() && std::path::Path::new(raw_paths).exists() {
+            vec![raw_paths.to_string()]
+        } else {
+            raw_paths
+                .split_whitespace()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+
+        if sources.is_empty() {
+            self.log_forensics.focused_field = 0;
+            self.log_forensics.editing_launcher = true;
+            self.log_forensics.error = Some(
+                "Enter at least one local log path (.log, .gz) or remote path (/var/log/..., journalctl)."
+                    .to_string(),
+            );
+            return;
+        }
+
+        let ssh_config = if !ssh_trimmed.is_empty() {
+            if let Err(err) = crate::network_harness::validate_ssh_target(&ssh_trimmed) {
+                self.log_forensics.focused_field = 1;
+                self.log_forensics.editing_launcher = true;
+                self.log_forensics.error = Some(err.to_string());
+                return;
+            }
+            let max_bytes = match parse_byte_size_spec(&self.log_forensics.remote_max_bytes_input) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.log_forensics.focused_field = 4;
+                    self.log_forensics.editing_launcher = true;
+                    self.log_forensics.error = Some(err);
+                    return;
+                }
+            };
+            let mut cfg = SshLogStreamConfig::new(ssh_trimmed.clone());
+            cfg.remote_max_bytes = max_bytes;
+            cfg.strict_host_key = self.config.ssh_strict_host_key;
+            cfg.known_hosts = self
+                .config
+                .ssh_known_hosts
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            Some(cfg)
+        } else {
+            None
+        };
+
+        let filter = {
+            let trimmed = self.log_forensics.filter_input.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                if let Err(err) = compile_log_filter(trimmed) {
+                    self.log_forensics.focused_field = 2;
+                    self.log_forensics.editing_launcher = true;
+                    self.log_forensics.error = Some(err.to_string());
+                    return;
+                }
+                Some(trimmed.to_string())
+            }
+        };
+
+        let since = {
+            let trimmed = self.log_forensics.since_input.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let (_, now_epoch) = current_utc_year_and_epoch();
+                if let Err(err) = parse_timestamp_filter(trimmed, now_epoch) {
+                    self.log_forensics.focused_field = 3;
+                    self.log_forensics.editing_launcher = true;
+                    self.log_forensics.error = Some(err.to_string());
+                    return;
+                }
+                Some(trimmed.to_string())
+            }
+        };
+
+        let brief_max_bytes = match InferencePerfProfile::parse_str(&self.config.perf_profile) {
+            InferencePerfProfile::LowRam => LOW_RAM_FORENSIC_BRIEF_MAX_BYTES,
+            InferencePerfProfile::Balanced | InferencePerfProfile::MaxSpeed => {
+                DEFAULT_FORENSIC_BRIEF_MAX_BYTES
+            }
+        };
+
+        let options = LogAnalyzeOptions {
+            filter,
+            since,
+            brief_max_bytes,
+            ssh: ssh_config.clone(),
+            ..LogAnalyzeOptions::default()
+        };
+
+        if let Some(ref prev) = self.log_forensics.cancel_flag {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.log_forensics.editing_launcher = false;
+        self.log_forensics.scanning = true;
+        self.log_forensics.backgrounded = false;
+        self.log_forensics.progress = None;
+        self.log_forensics.error = None;
+        self.log_forensics.status_note = Some(if let Some(ref ssh) = ssh_config {
+            let cap_label = if ssh.remote_max_bytes == 0 {
+                "full stream".to_string()
+            } else {
+                format!("tail {}", format_bytes_human(ssh.remote_max_bytes))
+            };
+            format!(
+                "Streaming {} source(s) over read-only SSH ({}, {cap_label})...",
+                sources.len(),
+                ssh.target
+            )
+        } else {
+            format!(
+                "Streaming {} local log source(s) (O(1) RAM, read-only, NET TX: 0 B)...",
+                sources.len()
+            )
+        });
+        self.log_forensics.slice_window = None;
+        self.log_forensics.slice_loading = false;
+        self.log_forensics.slice_scroll = 0;
+        self.log_forensics.last_ssh_config = ssh_config;
+        self.log_forensics.cancel_flag = Some(Arc::clone(&cancel));
+        self.log_forensics.pending_scan_request = Some(LogForensicsScanRequest {
+            sources,
+            options,
+            cancel,
+        });
+        self.status_message = Some(
+            "Streaming log forensics scan started ([b] Background, [Esc] Cancel)...".to_string(),
+        );
+    }
+
+    /// Signals `<50ms` abort on any running streaming log forensics scan.
+    pub fn cancel_log_forensics_scan(&mut self) {
+        if let Some(ref flag) = self.log_forensics.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.log_forensics.status_note =
+            Some("Cancelling streaming log analysis (<50ms abort)...".to_string());
+        self.status_message = Some("Cancelling log forensics scan...".to_string());
+    }
+
+    /// Requests an exact `±25L` redacted slice for the selected alert or template anchor.
+    pub fn request_log_forensics_slice(&mut self) {
+        let Some(ref report) = self.log_forensics.report else {
+            return;
+        };
+        let anchor = match self.log_forensics.active_tab {
+            LogForensicsTab::Alerts => report
+                .alerts
+                .get(self.log_forensics.selected_idx)
+                .and_then(|a| a.anchors.first()),
+            LogForensicsTab::Templates => report
+                .templates
+                .get(self.log_forensics.selected_idx)
+                .map(|t| &t.sample_anchor),
+            LogForensicsTab::Entities | LogForensicsTab::Spikes => {
+                self.log_forensics.status_note = Some(
+                    "Switch to [1] Alerts or [2] Templates to open a ±25L exact evidence slice."
+                        .to_string(),
+                );
+                return;
+            }
+        };
+
+        let Some(anc) = anchor else {
+            self.log_forensics.status_note =
+                Some("Selected item has no line anchor to slice.".to_string());
+            return;
+        };
+
+        let ssh_cfg = self.log_forensics.last_ssh_config.clone().or_else(|| {
+            report
+                .remote_ssh_target
+                .as_ref()
+                .map(|t| SshLogStreamConfig::new(t.clone()))
+        });
+        let raw_source = if let Some(ref ssh) = ssh_cfg {
+            let prefix = format!("{}:", ssh.target);
+            anc.file_path
+                .strip_prefix(&prefix)
+                .unwrap_or(&anc.file_path)
+                .to_string()
+        } else {
+            anc.file_path.clone()
+        };
+        let byte_offset = if ssh_cfg.is_some() {
+            None
+        } else {
+            Some(anc.byte_offset)
+        };
+
+        self.log_forensics.slice_loading = true;
+        self.log_forensics.slice_window = None;
+        self.log_forensics.slice_scroll = 0;
+        self.log_forensics.status_note = Some(format!(
+            "Loading ±{}L evidence slice at {} L{}...",
+            CONTEXT_EXPAND_RADIUS, raw_source, anc.line_number
+        ));
+        self.log_forensics.pending_slice_request = Some(LogForensicsSliceRequest {
+            source: raw_source,
+            line_number: anc.line_number.max(1),
+            byte_offset,
+            radius: CONTEXT_EXPAND_RADIUS,
+            ssh: ssh_cfg,
+        });
+    }
+
+    /// Attaches compressed `ForensicBrief` (and optionally selected alert / `±25L` slice) as
+    /// `LOG_FORENSICS` context into `[3:CHAT]`, closes modal, and pre-fills the triage prompt.
+    pub fn attach_log_forensics_to_chat(&mut self, include_slice: bool) {
+        let Some(ref report) = self.log_forensics.report else {
+            self.log_forensics.status_note =
+                Some("No log forensic report loaded to attach.".to_string());
+            return;
+        };
+
+        let selected_alert = if self.log_forensics.active_tab == LogForensicsTab::Alerts {
+            report.alerts.get(self.log_forensics.selected_idx)
+        } else {
+            report.alerts.first()
+        };
+
+        let title = if let Some(alert) = selected_alert {
+            format!("{} ({} hits)", alert.title, alert.count)
+        } else {
+            format!(
+                "Log Forensics: {} ({} lines)",
+                report.primary_source, report.total_lines
+            )
+        };
+
+        let reference_id = selected_alert.map(|a| {
+            let mut parts = vec![a.rule_id.clone(), a.cwe_id.clone()];
+            if let Some(ref mitre) = a.mitre_attack {
+                parts.push(mitre.clone());
+            }
+            parts.join(" | ")
+        });
+
+        let file_or_anchor = if let Some(ref win) = self.log_forensics.slice_window {
+            if include_slice {
+                Some(format!("{} L{} (±{}L)", win.source, win.target_line, win.radius))
+            } else {
+                selected_alert
+                    .and_then(|a| a.anchors.first())
+                    .map(|anc| format!("{} L{} @{}", anc.file_path, anc.line_number, anc.byte_offset))
+                    .or_else(|| Some(report.primary_source.clone()))
+            }
+        } else {
+            selected_alert
+                .and_then(|a| a.anchors.first())
+                .map(|anc| format!("{} L{} @{}", anc.file_path, anc.line_number, anc.byte_offset))
+                .or_else(|| Some(report.primary_source.clone()))
+        };
+
+        let mut snippet = String::new();
+        if let Some(alert) = selected_alert {
+            snippet.push_str(&format!(
+                "Selected Alert: [{}] {} ({} · count={})\nSummary: {}\n\n",
+                alert.severity.as_str(),
+                alert.title,
+                alert.rule_id,
+                alert.count,
+                alert.summary
+            ));
+        }
+        if include_slice {
+            if let Some(ref win) = self.log_forensics.slice_window {
+                snippet.push_str(&format!(
+                    "Exact ±{}L Evidence Slice ({} L{}):\n",
+                    win.radius, win.source, win.target_line
+                ));
+                for line in &win.lines {
+                    let marker = if line.is_target { ">>" } else { "  " };
+                    let q_tag = if line.prompt_injection_detected {
+                        "[QUARANTINED] "
+                    } else {
+                        ""
+                    };
+                    snippet.push_str(&format!(
+                        "{marker}L{}: {q_tag}{}\n",
+                        line.line_number,
+                        truncate_utf8_clean(&line.content, 200)
+                    ));
+                }
+                snippet.push('\n');
+            }
+        }
+        snippet.push_str(&report.forensic_brief.markdown);
+
+        let ctx = AttachedSecurityContext {
+            source_kind: "LOG_FORENSICS".to_string(),
+            title,
+            reference_id,
+            file_or_anchor,
+            snippet,
+        };
+
+        let redactions = self
+            .chat
+            .session
+            .set_attached_context(ctx, self.chat.redact_secrets);
+        self.set_modal(ActiveModal::None);
+        self.mode = TuiMode::Chat;
+        self.chat.input_focused = true;
+        self.chat.input_buffer =
+            "Summarize root cause, attack timeline, and read-only containment steps from this log forensic brief."
+                .to_string();
+        self.chat.llm_health_check_requested = true;
+        self.status_message = Some(format!(
+            "Attached LOG_FORENSICS brief to [3:CHAT] ({redactions} extra redaction(s)) — press [Enter] to ask VAegis-4B"
+        ));
+    }
+
+    /// Exports the cached `LogForensicReport` to `.md`, `.json`, and `.sarif.json`.
+    pub fn export_log_forensics_report(&mut self) {
+        let Some(ref report) = self.log_forensics.report else {
+            self.log_forensics.status_note = Some("No log forensic report loaded to export.".to_string());
+            return;
+        };
+
+        let out_dir = match self.export_path.as_ref() {
+            Some(base) if base.is_dir() => base.clone(),
+            Some(base) => base
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(".")),
+            None => PathBuf::from("."),
+        };
+
+        if let Err(err) = fs::create_dir_all(&out_dir) {
+            let msg = format!("Export failed (mkdir {}): {err}", out_dir.display());
+            self.log_forensics.status_note = Some(msg.clone());
+            self.status_message = Some(msg);
+            return;
+        }
+
+        let md_path = out_dir.join("vaegis-log-forensics.md");
+        let json_path = out_dir.join("vaegis-log-forensics.json");
+        let sarif_path = out_dir.join("vaegis-log-forensics.sarif.json");
+
+        let md_body = render_log_report_markdown(report);
+        let json_body = match serde_json::to_string_pretty(report.as_ref()) {
+            Ok(s) => format!("{s}\n"),
+            Err(err) => {
+                let msg = format!("JSON serialization failed: {err}");
+                self.log_forensics.status_note = Some(msg.clone());
+                self.status_message = Some(msg);
+                return;
+            }
+        };
+        let verified_alerts = log_report_to_verified_alerts(report);
+        let sarif_val =
+            crate::proxy::export_sarif_with_blind_spots(&verified_alerts, &report.blind_spots);
+        let sarif_body = match serde_json::to_string_pretty(&sarif_val) {
+            Ok(s) => format!("{s}\n"),
+            Err(err) => {
+                let msg = format!("SARIF serialization failed: {err}");
+                self.log_forensics.status_note = Some(msg.clone());
+                self.status_message = Some(msg);
+                return;
+            }
+        };
+
+        if let Err(err) = fs::write(&md_path, md_body)
+            .and_then(|_| fs::write(&json_path, json_body))
+            .and_then(|_| fs::write(&sarif_path, sarif_body))
+        {
+            let msg = format!("Export failed: {err}");
+            self.log_forensics.status_note = Some(msg.clone());
+            self.status_message = Some(msg);
+            return;
+        }
+
+        self.last_exported_path = Some(md_path.clone());
+        let msg = format!(
+            "Exported log forensics -> {}, {}, {}",
+            md_path.display(),
+            json_path.display(),
+            sarif_path.display()
+        );
+        self.log_forensics.status_note = Some(msg.clone());
+        self.status_message = Some(msg);
+    }
+
+    fn log_forensics_active_list_len(&self) -> usize {
+        let Some(ref report) = self.log_forensics.report else {
+            return 0;
+        };
+        match self.log_forensics.active_tab {
+            LogForensicsTab::Alerts => report.alerts.len(),
+            LogForensicsTab::Templates => report.templates.len(),
+            LogForensicsTab::Entities => {
+                report.top_source_ips.len()
+                    + report.top_paths.len()
+                    + report.top_users.len()
+                    + report.top_domains.len()
+                    + report.status_code_counts.len()
+            }
+            LogForensicsTab::Spikes => report.time_series.len(),
+        }
+    }
+
+    fn handle_log_forensics_modal_key(&mut self, code: KeyCode) {
+        // 1. Active streaming scan view
+        if self.log_forensics.scanning {
+            match code {
+                KeyCode::Esc => self.cancel_log_forensics_scan(),
+                KeyCode::Char('b') => {
+                    self.log_forensics.backgrounded = true;
+                    self.set_modal(ActiveModal::None);
+                    self.status_message = Some(
+                        "Log forensics scan running in background — press [L] to reopen progress"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 2. Launcher form input mode
+        if self.log_forensics.editing_launcher || self.log_forensics.report.is_none() {
+            match code {
+                KeyCode::Esc => {
+                    self.log_forensics.error = None;
+                    if self.log_forensics.report.is_some() {
+                        self.log_forensics.editing_launcher = false;
+                    } else {
+                        self.set_modal(ActiveModal::None);
+                    }
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    self.log_forensics.focused_field = (self.log_forensics.focused_field + 1) % 5;
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    self.log_forensics.focused_field = if self.log_forensics.focused_field == 0 {
+                        4
+                    } else {
+                        self.log_forensics.focused_field - 1
+                    };
+                }
+                KeyCode::Backspace => {
+                    let field = match self.log_forensics.focused_field {
+                        0 => &mut self.log_forensics.paths_input,
+                        1 => &mut self.log_forensics.ssh_target_input,
+                        2 => &mut self.log_forensics.filter_input,
+                        3 => &mut self.log_forensics.since_input,
+                        _ => &mut self.log_forensics.remote_max_bytes_input,
+                    };
+                    field.pop();
+                    self.log_forensics.error = None;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    let max_len = if self.log_forensics.focused_field == 0 {
+                        512
+                    } else {
+                        128
+                    };
+                    let field = match self.log_forensics.focused_field {
+                        0 => &mut self.log_forensics.paths_input,
+                        1 => &mut self.log_forensics.ssh_target_input,
+                        2 => &mut self.log_forensics.filter_input,
+                        3 => &mut self.log_forensics.since_input,
+                        _ => &mut self.log_forensics.remote_max_bytes_input,
+                    };
+                    if field.chars().count() < max_len {
+                        field.push(c);
+                    }
+                    self.log_forensics.error = None;
+                }
+                KeyCode::Enter => {
+                    self.start_log_forensics_scan();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 3. ±25L Exact Evidence Slice overlay
+        if self.log_forensics.slice_window.is_some() || self.log_forensics.slice_loading {
+            match code {
+                KeyCode::Esc | KeyCode::Char('e') => {
+                    self.log_forensics.slice_window = None;
+                    self.log_forensics.slice_loading = false;
+                    self.log_forensics.slice_scroll = 0;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.log_forensics.slice_scroll =
+                        self.log_forensics.slice_scroll.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.log_forensics.slice_scroll =
+                        self.log_forensics.slice_scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    self.log_forensics.slice_scroll =
+                        self.log_forensics.slice_scroll.saturating_add(10);
+                }
+                KeyCode::PageUp => {
+                    self.log_forensics.slice_scroll =
+                        self.log_forensics.slice_scroll.saturating_sub(10);
+                }
+                KeyCode::Home => {
+                    self.log_forensics.slice_scroll = 0;
+                }
+                KeyCode::Char('A') => {
+                    self.attach_log_forensics_to_chat(true);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 4. 4-Tab Inspector mode
+        match code {
+            KeyCode::Char('L') | KeyCode::Esc => {
+                self.set_modal(ActiveModal::None);
+            }
+            KeyCode::Char('1') => {
+                self.log_forensics.active_tab = LogForensicsTab::Alerts;
+                self.log_forensics.selected_idx = 0;
+                self.log_forensics.scroll_offset = 0;
+            }
+            KeyCode::Char('2') => {
+                self.log_forensics.active_tab = LogForensicsTab::Templates;
+                self.log_forensics.selected_idx = 0;
+                self.log_forensics.scroll_offset = 0;
+            }
+            KeyCode::Char('3') => {
+                self.log_forensics.active_tab = LogForensicsTab::Entities;
+                self.log_forensics.selected_idx = 0;
+                self.log_forensics.scroll_offset = 0;
+            }
+            KeyCode::Char('4') => {
+                self.log_forensics.active_tab = LogForensicsTab::Spikes;
+                self.log_forensics.selected_idx = 0;
+                self.log_forensics.scroll_offset = 0;
+            }
+            KeyCode::Tab => {
+                self.log_forensics.active_tab = self.log_forensics.active_tab.next();
+                self.log_forensics.selected_idx = 0;
+                self.log_forensics.scroll_offset = 0;
+            }
+            KeyCode::BackTab => {
+                self.log_forensics.active_tab = self.log_forensics.active_tab.prev();
+                self.log_forensics.selected_idx = 0;
+                self.log_forensics.scroll_offset = 0;
+            }
+            KeyCode::Char('j') | KeyCode::Down => match self.log_forensics.active_tab {
+                LogForensicsTab::Alerts | LogForensicsTab::Templates => {
+                    let len = self.log_forensics_active_list_len();
+                    if len > 0 {
+                        self.log_forensics.selected_idx =
+                            (self.log_forensics.selected_idx + 1).min(len - 1);
+                    }
+                }
+                LogForensicsTab::Entities | LogForensicsTab::Spikes => {
+                    self.log_forensics.scroll_offset =
+                        self.log_forensics.scroll_offset.saturating_add(1);
+                }
+            },
+            KeyCode::Char('k') | KeyCode::Up => match self.log_forensics.active_tab {
+                LogForensicsTab::Alerts | LogForensicsTab::Templates => {
+                    self.log_forensics.selected_idx =
+                        self.log_forensics.selected_idx.saturating_sub(1);
+                }
+                LogForensicsTab::Entities | LogForensicsTab::Spikes => {
+                    self.log_forensics.scroll_offset =
+                        self.log_forensics.scroll_offset.saturating_sub(1);
+                }
+            },
+            KeyCode::PageDown => match self.log_forensics.active_tab {
+                LogForensicsTab::Alerts | LogForensicsTab::Templates => {
+                    let len = self.log_forensics_active_list_len();
+                    if len > 0 {
+                        self.log_forensics.selected_idx =
+                            (self.log_forensics.selected_idx + 10).min(len - 1);
+                    }
+                }
+                LogForensicsTab::Entities | LogForensicsTab::Spikes => {
+                    self.log_forensics.scroll_offset =
+                        self.log_forensics.scroll_offset.saturating_add(10);
+                }
+            },
+            KeyCode::PageUp => match self.log_forensics.active_tab {
+                LogForensicsTab::Alerts | LogForensicsTab::Templates => {
+                    self.log_forensics.selected_idx =
+                        self.log_forensics.selected_idx.saturating_sub(10);
+                }
+                LogForensicsTab::Entities | LogForensicsTab::Spikes => {
+                    self.log_forensics.scroll_offset =
+                        self.log_forensics.scroll_offset.saturating_sub(10);
+                }
+            },
+            KeyCode::Home => {
+                self.log_forensics.selected_idx = 0;
+                self.log_forensics.scroll_offset = 0;
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                self.request_log_forensics_slice();
+            }
+            KeyCode::Char('A') => {
+                self.attach_log_forensics_to_chat(false);
+            }
+            KeyCode::Char('x') => {
+                self.export_log_forensics_report();
+            }
+            KeyCode::Char('o') => {
+                self.log_forensics.editing_launcher = true;
+                self.log_forensics.error = None;
+                self.log_forensics.slice_window = None;
+                self.log_forensics.slice_loading = false;
+            }
+            _ => {}
         }
     }
 

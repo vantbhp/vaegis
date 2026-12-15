@@ -10,6 +10,7 @@ import {
   Plug,
   RefreshCw,
   ScanSearch,
+  ScrollText,
   Search,
   Server,
   ShieldAlert,
@@ -26,6 +27,7 @@ export interface CommandPaletteProps {
   onClose: () => void;
   onSelectTab: (tab: NavTab) => void;
   onPickAndScan: () => void;
+  onPickAndAnalyzeLogs: () => void;
   onRunDemoScan: () => void;
   onInspectLocalHost: () => void;
   onVerifyVaultSha: () => void;
@@ -48,6 +50,7 @@ export function CommandPalette({
   onClose,
   onSelectTab,
   onPickAndScan,
+  onPickAndAnalyzeLogs,
   onRunDemoScan,
   onInspectLocalHost,
   onVerifyVaultSha,
@@ -68,6 +71,14 @@ export function CommandPalette({
         group: "action",
         icon: FolderOpen,
         run: () => onPickAndScan(),
+      },
+      {
+        id: "action-pick-logs",
+        label: t("cmd.analyzeLogs"),
+        keywords: "log forensics large file gz nginx syslog ssh stream phan tich log",
+        group: "action",
+        icon: ScrollText,
+        run: () => onPickAndAnalyzeLogs(),
       },
       {
         id: "action-demo-scan",
@@ -191,11 +202,21 @@ export function CommandPalette({
         icon: MessageSquare,
         run: () => onSelectTab("chat"),
       },
+      {
+        id: "nav-logs",
+        label: t("cmd.goTab", { tab: t("nav.logs") }),
+        keywords: "log forensics large file gz nginx syslog ssh stream spike phan tich log",
+        group: "nav",
+        shortcut: `${modPrefix}9`,
+        icon: ScrollText,
+        run: () => onSelectTab("logs"),
+      },
     ],
     [
       locale,
       modPrefix,
       onInspectLocalHost,
+      onPickAndAnalyzeLogs,
       onPickAndScan,
       onRefreshTelemetry,
       onRunDemoScan,

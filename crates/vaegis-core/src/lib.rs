@@ -11,6 +11,7 @@ pub mod guard_onnx;
 pub mod hw_probe;
 pub mod iac_audit;
 pub mod local_chat;
+pub mod log_forensics;
 pub mod mcp_audit;
 pub mod models;
 pub mod network_harness;
@@ -68,10 +69,21 @@ pub use iac_audit::{
     audit_iac_directory, audit_iac_file, IacAuditError, IacAuditReport, IAC_RULE_COUNT,
 };
 pub use local_chat::{
-    estimate_tokens, stream_guarded_chat_turn, AttachedSecurityContext, ChatGuardSummary,
-    ChatMessage, ChatRagCitation, ChatRole, ChatStreamChunk, ChatTurnMetrics, ChatTurnOptions,
-    ChatTurnResult, ContextUsage, EphemeralChatSession, WireChatMessage, DEFAULT_CHAT_MAX_TOKENS,
-    DEFAULT_LOCAL_LLM_ENDPOINT, MAX_CHAT_ATTACHMENT_BYTES, SECURITY_CHAT_SYSTEM_PROMPT,
+    estimate_tokens, sanitize_untrusted_delimiters, stream_guarded_chat_turn,
+    AttachedSecurityContext, ChatGuardSummary, ChatMessage, ChatRagCitation, ChatRole,
+    ChatStreamChunk, ChatTurnMetrics, ChatTurnOptions, ChatTurnResult, ContextUsage,
+    EphemeralChatSession, WireChatMessage, DEFAULT_CHAT_MAX_TOKENS, DEFAULT_LOCAL_LLM_ENDPOINT,
+    MAX_CHAT_ATTACHMENT_BYTES, SECURITY_CHAT_SYSTEM_PROMPT,
+};
+pub use log_forensics::{
+    analyze_log_file, analyze_log_files, analyze_log_reader, build_forensic_brief,
+    format_bytes_human, log_report_to_scan_summary, log_report_to_verified_alerts,
+    read_bounded_line, render_log_report_markdown, slice_log_window, BoundedLineMeta,
+    EvidenceAnchor, ForensicBrief, LogAlert, LogAlertCategory, LogAnalyzeOptions,
+    LogForensicReport, LogForensicsError, LogFormat, LogProgress, LogSliceLine, LogSliceWindow,
+    LogTemplateCluster, SshLogStreamConfig, TimeBucketMetric, TopEntityStat,
+    DEFAULT_FORENSIC_BRIEF_MAX_BYTES, DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_LINE_BYTES,
+    DEFAULT_REMOTE_SSH_MAX_BYTES, LOW_RAM_FORENSIC_BRIEF_MAX_BYTES,
 };
 pub use mcp_audit::{
     apply_install_vaegis_mcp, audit_mcp_and_agent_configs,

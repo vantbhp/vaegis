@@ -5,17 +5,18 @@
 use crate::baseline::canonical_rule_id;
 use crate::guard_onnx::GuardEngineMode;
 use crate::hw_probe::FitPill;
-use crate::models::QuarantineDetail;
+use crate::log_forensics::{format_bytes_human, LogForensicReport, TimeBucketMetric};
+use crate::models::{QuarantineDetail, Severity};
 use crate::runtime::InferencePerfProfile;
 use crate::tui::render::{
     COLOR_AMBER, COLOR_BORDER_DIM, COLOR_EMERALD, COLOR_HEADER_BG, COLOR_HEADER_FG,
     COLOR_SLATE_MUTED,
 };
 use crate::tui::state::{
-    ActiveModal, ExportFormat, TuiApp, BASELINE_TTL_PRESETS, FILTER_PRESETS,
+    ActiveModal, ExportFormat, LogForensicsTab, TuiApp, BASELINE_TTL_PRESETS, FILTER_PRESETS,
     LIVE_WATCH_INTERVAL_PRESETS, SETTINGS_ROW_COUNT,
 };
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -30,12 +31,54 @@ fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+fn centered_percent_rect(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
+    let w = ((u32::from(area.width) * u32::from(pct_w)) / 100)
+        .max(56.min(u32::from(area.width)))
+        .min(u32::from(area.width)) as u16;
+    let h = ((u32::from(area.height) * u32::from(pct_h)) / 100)
+        .max(16.min(u32::from(area.height)))
+        .min(u32::from(area.height)) as u16;
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn log_severity_color(sev: Severity) -> Color {
+    match sev {
+        Severity::Critical => Color::Red,
+        Severity::High => Color::LightRed,
+        Severity::Medium => COLOR_AMBER,
+        Severity::Low => Color::Cyan,
+        Severity::Info => COLOR_SLATE_MUTED,
+    }
+}
+
+fn log_severity_badge(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Critical => "CRIT",
+        Severity::High => "HIGH",
+        Severity::Medium => "MED ",
+        Severity::Low => "LOW ",
+        Severity::Info => "INFO",
+    }
+}
+
+fn sparkline_char(value: u64, max_val: u64) -> char {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if max_val == 0 || value == 0 {
+        return BARS[0];
+    }
+    let idx = (((value as f64 / max_val as f64) * 7.0).round() as usize).min(7);
+    BARS[idx]
+}
+
 impl TuiApp {
     pub(crate) fn render_active_modal(&self, frame: &mut Frame, area: Rect) {
         match &self.active_modal {
             ActiveModal::None => {}
             ActiveModal::Help => self.render_help_overlay(frame, area),
             ActiveModal::Settings => self.render_settings_overlay(frame, area),
+            ActiveModal::LogForensics => self.render_log_forensics_overlay(frame, area),
             ActiveModal::HostWatchControl {
                 ssh_target,
                 watch_enabled,
@@ -1281,14 +1324,1042 @@ impl TuiApp {
         frame.render_widget(overlay, popup_area);
     }
 
+    /// `[L]` Streaming Large Log Forensics Workbench (94% x 88% centered overlay).
+    fn render_log_forensics_overlay(&self, frame: &mut Frame, area: Rect) {
+        let popup_area = centered_percent_rect(area, 94, 88);
+        let (overlay_style, block_style) = self.modal_styles();
+        let lf = &self.log_forensics;
+
+        let (title, border_color) = if lf.scanning {
+            (
+                " LOG FORENSICS WORKBENCH — STREAMING SCAN [b: Background | Esc: Cancel] ",
+                COLOR_AMBER,
+            )
+        } else if lf.slice_window.is_some() || lf.slice_loading {
+            (
+                " LOG FORENSICS — ±25L EXACT EVIDENCE SLICE [A: Attach -> 3:CHAT | e/Esc: Back] ",
+                COLOR_EMERALD,
+            )
+        } else if lf.editing_launcher || lf.report.is_none() {
+            (
+                " LOG FORENSICS WORKBENCH — LAUNCHER (O(1) RAM, READ-ONLY) [Enter: Scan | Esc: Close] ",
+                Color::Cyan,
+            )
+        } else {
+            (
+                " LOG FORENSICS WORKBENCH — INSPECTOR [1-4/Tab | e: ±25L | A: 3:CHAT | x: Export | o: Open | L/Esc: Close] ",
+                Color::Cyan,
+            )
+        };
+
+        let outer = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(self.style_fg(border_color))
+            .style(block_style);
+
+        frame.render_widget(Clear, popup_area);
+        let inner = outer.inner(popup_area);
+        frame.render_widget(outer, popup_area);
+
+        if inner.width < 10 || inner.height < 6 {
+            return;
+        }
+
+        if lf.scanning {
+            self.render_log_forensics_progress(frame, inner, overlay_style);
+        } else if lf.editing_launcher || lf.report.is_none() {
+            self.render_log_forensics_launcher(frame, inner, overlay_style);
+        } else if lf.slice_window.is_some() || lf.slice_loading {
+            self.render_log_forensics_slice(frame, inner, overlay_style);
+        } else if let Some(ref report) = lf.report {
+            self.render_log_forensics_inspector(frame, inner, report, overlay_style);
+        }
+    }
+
+    fn render_log_forensics_launcher(&self, frame: &mut Frame, area: Rect, overlay_style: Style) {
+        let lf = &self.log_forensics;
+        let field_style = |idx: usize| {
+            if lf.focused_field == idx {
+                self.modal_selected_style()
+            } else {
+                self.modal_span_style(COLOR_HEADER_FG, false)
+            }
+        };
+        let cursor = |idx: usize| if lf.focused_field == idx { "_" } else { "" };
+        let marker = |idx: usize| if lf.focused_field == idx { " > " } else { "   " };
+
+        let paths_val = if lf.paths_input.is_empty() {
+            "(e.g. /var/log/nginx/access.log, /var/log/auth.log.gz, journalctl)".to_string()
+        } else {
+            lf.paths_input.clone()
+        };
+        let ssh_val = if lf.ssh_target_input.is_empty() {
+            "(empty = Local Read-Only, NET TX: 0 B | or user@vps)".to_string()
+        } else {
+            lf.ssh_target_input.clone()
+        };
+        let filter_val = if lf.filter_input.is_empty() {
+            "(optional regex filter, e.g. 500|Failed password|UNION SELECT)".to_string()
+        } else {
+            lf.filter_input.clone()
+        };
+        let since_val = if lf.since_input.is_empty() {
+            "(optional timestamp/window, e.g. 2026-12-15T00:00:00Z or 24h)".to_string()
+        } else {
+            lf.since_input.clone()
+        };
+        let max_bytes_val = if lf.remote_max_bytes_input.is_empty() {
+            "512M".to_string()
+        } else {
+            lf.remote_max_bytes_input.clone()
+        };
+
+        let mut lines = vec![
+            Line::from(Span::styled(
+                "  Streaming Large Log Forensics Engine — strictly O(1) RAM (<25 MiB heap), Read-Only, Zero Disk Extraction",
+                self.modal_span_style(Color::Cyan, true),
+            )),
+            Line::from(Span::styled(
+                "  Local paths (.log, .gz, multi-file) or Remote SSH (/var/log/..., journalctl).",
+                self.modal_span_style(COLOR_SLATE_MUTED, false),
+            )),
+            Line::from(Span::styled(
+                "  Remote Max Bytes: 512M default, 0 = full >100GB stream.",
+                self.modal_span_style(COLOR_SLATE_MUTED, false),
+            )),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(marker(0), self.modal_span_style(Color::Cyan, true)),
+                Span::styled(
+                    "Log Path(s)      : ",
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                ),
+                Span::styled(format!("{paths_val}{}", cursor(0)), field_style(0)),
+            ]),
+            Line::from(vec![
+                Span::styled(marker(1), self.modal_span_style(Color::Cyan, true)),
+                Span::styled(
+                    "SSH Target (opt) : ",
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                ),
+                Span::styled(format!("{ssh_val}{}", cursor(1)), field_style(1)),
+            ]),
+            Line::from(vec![
+                Span::styled(marker(2), self.modal_span_style(Color::Cyan, true)),
+                Span::styled(
+                    "Regex Filter     : ",
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                ),
+                Span::styled(format!("{filter_val}{}", cursor(2)), field_style(2)),
+            ]),
+            Line::from(vec![
+                Span::styled(marker(3), self.modal_span_style(Color::Cyan, true)),
+                Span::styled(
+                    "Since Timestamp  : ",
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                ),
+                Span::styled(format!("{since_val}{}", cursor(3)), field_style(3)),
+            ]),
+            Line::from(vec![
+                Span::styled(marker(4), self.modal_span_style(Color::Cyan, true)),
+                Span::styled(
+                    "Remote Max Bytes : ",
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                ),
+                Span::styled(format!("{max_bytes_val}{}", cursor(4)), field_style(4)),
+            ]),
+        ];
+
+        if let Some(ref err) = lf.error {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("  [ERROR] {err}"),
+                self.modal_span_style(Color::Red, true),
+            )));
+        }
+
+        if let Some(ref note) = lf.status_note {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("  Note: {note}"),
+                self.modal_span_style(COLOR_AMBER, false),
+            )));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Security Guarantees: 2-stage SecretRedactor + Prompt-Injection Quarantine · Multi-member .gz zip-bomb guard · RAM-only",
+            self.modal_span_style(COLOR_EMERALD, false),
+        )));
+        lines.push(Line::from(""));
+        let esc_label = if lf.report.is_some() {
+            "[Esc] Back to Cached Report"
+        } else {
+            "[Esc] Close"
+        };
+        lines.push(Line::from(Span::styled(
+            format!("  [Tab / ↑↓] Switch Field   [Backspace] Edit   [Enter] Start Streaming Scan   {esc_label}"),
+            self.modal_span_style(COLOR_EMERALD, true),
+        )));
+
+        let para = Paragraph::new(lines)
+            .style(overlay_style)
+            .wrap(Wrap { trim: false });
+        frame.render_widget(para, area);
+    }
+
+    fn render_log_forensics_progress(&self, frame: &mut Frame, area: Rect, overlay_style: Style) {
+        let lf = &self.log_forensics;
+        let is_ssh = lf.last_ssh_config.is_some();
+        let bar_width: usize = 32;
+
+        let (bar_str, pct_label, source_label, lines_proc, alerts_n, redacted_n, quar_n, mbps, disk_b, uncomp_b, elapsed_s, file_idx, file_cnt) =
+            if let Some(ref p) = lf.progress {
+                let (bar, pct_txt) = if let Some(pct) = p.percent {
+                    let clamped = pct.clamp(0.0, 100.0);
+                    let filled = ((clamped / 100.0) * bar_width as f64).round() as usize;
+                    let empty = bar_width.saturating_sub(filled);
+                    (
+                        format!("[{}{}]", "█".repeat(filled), "░".repeat(empty)),
+                        format!("{clamped:>5.1}%"),
+                    )
+                } else {
+                    let pos = ((p.elapsed_ms / 150) as usize) % bar_width;
+                    let mut bar = String::with_capacity(bar_width + 2);
+                    bar.push('[');
+                    for i in 0..bar_width {
+                        let dist = (i + bar_width - pos) % bar_width;
+                        bar.push(if dist < 6 { '█' } else { '░' });
+                    }
+                    bar.push(']');
+                    (bar, "STREAM".to_string())
+                };
+                (
+                    bar,
+                    pct_txt,
+                    p.current_source.clone(),
+                    p.lines_processed,
+                    p.alerts_found,
+                    p.redactions_applied,
+                    p.quarantined_count,
+                    p.throughput_mb_per_sec,
+                    p.bytes_read_disk,
+                    p.bytes_read_uncompressed,
+                    p.elapsed_ms as f64 / 1000.0,
+                    p.file_index + 1,
+                    p.file_count.max(1),
+                )
+            } else {
+                (
+                    format!("[{}]", "░".repeat(bar_width)),
+                    " 0.0%".to_string(),
+                    lf.paths_input.trim().to_string(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    0,
+                    0,
+                    0.0,
+                    1,
+                    1,
+                )
+            };
+
+        let net_badge = if let Some(ref ssh) = lf.last_ssh_config {
+            format!(
+                "SSH RX: {} (Read-Only Pull from {})",
+                format_bytes_human(disk_b),
+                ssh.target
+            )
+        } else {
+            "NET TX: 0 B (Air-Gapped Local Read-Only)".to_string()
+        };
+
+        let mut lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("  Streaming Source ({file_idx}/{file_cnt}): {source_label}"),
+                self.modal_span_style(Color::Cyan, true),
+            )),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("  Progress   : ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(bar_str, self.modal_span_style(COLOR_EMERALD, true)),
+                Span::styled(format!("  {pct_label}"), self.modal_span_style(COLOR_HEADER_FG, true)),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("  Throughput : ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(
+                    format!("{mbps:.1} MB/s"),
+                    self.modal_span_style(Color::Cyan, true),
+                ),
+                Span::styled("  │  Lines: ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(
+                    format!("{lines_proc}"),
+                    self.modal_span_style(COLOR_HEADER_FG, true),
+                ),
+                Span::styled("  │  Elapsed: ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(
+                    format!("{elapsed_s:.1}s"),
+                    self.modal_span_style(COLOR_HEADER_FG, false),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("  Volume     : ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(
+                    format!(
+                        "{} uncompressed ({} disk/wire)",
+                        format_bytes_human(uncomp_b),
+                        format_bytes_human(disk_b)
+                    ),
+                    self.modal_span_style(COLOR_HEADER_FG, false),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("  Signals    : ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(
+                    format!("Alerts: {alerts_n}"),
+                    self.modal_span_style(if alerts_n > 0 { COLOR_AMBER } else { COLOR_EMERALD }, true),
+                ),
+                Span::styled("  │  Redacted: ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(
+                    format!("{redacted_n}"),
+                    self.modal_span_style(Color::Cyan, true),
+                ),
+                Span::styled("  │  Quarantined: ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(
+                    format!("{quar_n}"),
+                    self.modal_span_style(if quar_n > 0 { COLOR_AMBER } else { COLOR_SLATE_MUTED }, true),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("  Network    : ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(
+                    net_badge,
+                    self.modal_span_style(if is_ssh { Color::Cyan } else { COLOR_EMERALD }, true),
+                ),
+            ]),
+        ];
+
+        if let Some(ref note) = lf.status_note {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("  {note}"),
+                self.modal_span_style(COLOR_SLATE_MUTED, false),
+            )));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  [b] Background · [Esc] Cancel",
+            self.modal_span_style(COLOR_EMERALD, true),
+        )));
+
+        let para = Paragraph::new(lines)
+            .style(overlay_style)
+            .wrap(Wrap { trim: false });
+        frame.render_widget(para, area);
+    }
+
+    fn render_log_forensics_slice(&self, frame: &mut Frame, area: Rect, overlay_style: Style) {
+        let lf = &self.log_forensics;
+        if lf.slice_loading && lf.slice_window.is_none() {
+            let para = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Loading exact ±25L evidence slice (SecretRedactor + AI Guard screening)...",
+                    self.modal_span_style(Color::Cyan, true),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  [e / Esc] Back to Inspector",
+                    self.modal_span_style(COLOR_EMERALD, true),
+                )),
+            ])
+            .style(overlay_style);
+            frame.render_widget(para, area);
+            return;
+        }
+
+        let Some(ref win) = lf.slice_window else {
+            return;
+        };
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(2), Constraint::Min(4), Constraint::Length(1)])
+            .split(area);
+
+        let seek_tag = if win.used_fast_seek {
+            "O(1) FAST SEEK"
+        } else if win.remote_ssh_target.is_some() {
+            "SSH READ-ONLY"
+        } else if win.compressed_gzip {
+            "GZIP STREAM"
+        } else {
+            "STREAM"
+        };
+        let header = Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(
+                    format!(" Source: {} ", win.source),
+                    self.modal_span_style(Color::Cyan, true),
+                ),
+                Span::styled(
+                    format!("│ Target: L{} (±{}L) │ [{seek_tag}] ", win.target_line, win.radius),
+                    self.modal_span_style(COLOR_EMERALD, true),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!(
+                        " Lines: {} │ Secrets Redacted: {} │ Prompt Injections Quarantined: {}",
+                        win.lines.len(),
+                        win.total_redactions,
+                        win.prompt_injections_flagged
+                    ),
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                ),
+            ]),
+        ])
+        .style(overlay_style);
+        frame.render_widget(header, chunks[0]);
+
+        let mut body_lines: Vec<Line<'static>> = Vec::with_capacity(win.lines.len() + 2);
+        for line in &win.lines {
+            let marker = if line.is_target { ">>" } else { "  " };
+            let num_style = if line.is_target {
+                self.modal_span_style(COLOR_AMBER, true)
+            } else {
+                self.modal_span_style(COLOR_SLATE_MUTED, false)
+            };
+            let content_style = if line.is_target {
+                self.modal_span_style(Color::Cyan, true)
+            } else {
+                self.modal_span_style(COLOR_HEADER_FG, false)
+            };
+            let mut spans = vec![Span::styled(
+                format!("{marker}{:>7} | ", line.line_number),
+                num_style,
+            )];
+            if line.prompt_injection_detected {
+                spans.push(Span::styled(
+                    "[QUARANTINED] ",
+                    self.modal_span_style(COLOR_AMBER, true),
+                ));
+            }
+            spans.push(Span::styled(line.content.clone(), content_style));
+            body_lines.push(Line::from(spans));
+        }
+
+        let body = Paragraph::new(body_lines)
+            .style(overlay_style)
+            .scroll((lf.slice_scroll, 0))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(body, chunks[1]);
+
+        let footer = Paragraph::new(Line::from(Span::styled(
+            " [j/k/PgUp/PgDn] Scroll · [A] Attach Slice + Brief -> 3:CHAT · [e / Esc] Back to Inspector",
+            self.modal_span_style(COLOR_EMERALD, true),
+        )))
+        .style(overlay_style);
+        frame.render_widget(footer, chunks[2]);
+    }
+
+    fn render_log_forensics_inspector(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        report: &LogForensicReport,
+        overlay_style: Style,
+    ) {
+        let lf = &self.log_forensics;
+        let has_note = lf.status_note.is_some();
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Length(1),
+                Constraint::Min(5),
+                Constraint::Length(if has_note { 1 } else { 0 }),
+                Constraint::Length(1),
+            ])
+            .split(area);
+
+        // 1. Top quantitative telemetry strip
+        let net_str = if let Some(ref ssh) = report.remote_ssh_target {
+            format!("SSH RX: {} ({ssh})", format_bytes_human(report.ssh_rx_bytes))
+        } else {
+            format!("NET TX: {} B", report.net_tx_bytes)
+        };
+        let summary_lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    format!(" Source: {} ", report.primary_source),
+                    self.modal_span_style(Color::Cyan, true),
+                ),
+                Span::styled(
+                    format!(
+                        "│ fmt={} │ {} lines │ {} uncomp ({} disk) │ {:.1} MB/s",
+                        report.detected_format.as_label(),
+                        report.total_lines,
+                        format_bytes_human(report.uncompressed_bytes_read),
+                        format_bytes_human(report.disk_bytes_read),
+                        report.throughput_mb_per_sec
+                    ),
+                    self.modal_span_style(COLOR_HEADER_FG, false),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!(" {net_str} "),
+                    self.modal_span_style(COLOR_EMERALD, true),
+                ),
+                Span::styled("│ ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(
+                    format!("Redacted: {}", report.secrets_redacted_count),
+                    self.modal_span_style(Color::Cyan, false),
+                ),
+                Span::styled(" │ ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+                Span::styled(
+                    format!("Quarantined: {}", report.prompt_injections_detected),
+                    self.modal_span_style(
+                        if report.prompt_injections_detected > 0 {
+                            COLOR_AMBER
+                        } else {
+                            COLOR_SLATE_MUTED
+                        },
+                        report.prompt_injections_detected > 0,
+                    ),
+                ),
+                Span::styled(
+                    format!(
+                        " │ Brief: {} B (~{} tok)",
+                        report.forensic_brief.byte_len, report.forensic_brief.estimated_tokens
+                    ),
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                ),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(summary_lines).style(overlay_style), chunks[0]);
+
+        // 2. 4-Tab navigation strip
+        let tab_span = |tab: LogForensicsTab, label: String| {
+            if lf.active_tab == tab {
+                Span::styled(format!(" {label} "), self.modal_selected_style())
+            } else {
+                Span::styled(
+                    format!(" {label} "),
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                )
+            }
+        };
+        let spikes_count = report.time_series.iter().filter(|b| b.is_spike).count();
+        let tab_bar = Line::from(vec![
+            Span::styled(" ", overlay_style),
+            tab_span(
+                LogForensicsTab::Alerts,
+                format!("[1] Alerts ({})", report.alerts.len()),
+            ),
+            Span::styled(" ", overlay_style),
+            tab_span(
+                LogForensicsTab::Templates,
+                format!("[2] Templates ({})", report.templates.len()),
+            ),
+            Span::styled(" ", overlay_style),
+            tab_span(
+                LogForensicsTab::Entities,
+                format!("[3] IPs & Paths ({})", report.top_source_ips.len()),
+            ),
+            Span::styled(" ", overlay_style),
+            tab_span(
+                LogForensicsTab::Spikes,
+                format!("[4] Spikes & Summary ({spikes_count} spikes)"),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(tab_bar).style(overlay_style), chunks[1]);
+
+        // 3. Active tab body
+        let mut body_lines: Vec<Line<'static>> = Vec::new();
+        let mut scroll_y: u16 = lf.scroll_offset;
+
+        match lf.active_tab {
+            LogForensicsTab::Alerts => {
+                if report.alerts.is_empty() {
+                    body_lines.push(Line::from(""));
+                    body_lines.push(Line::from(Span::styled(
+                        "  ✓ 0 Tier-1 security alerts triggered across analyzed log stream.",
+                        self.modal_span_style(COLOR_EMERALD, true),
+                    )));
+                    body_lines.push(Line::from(Span::styled(
+                        "  Inspect [2] Templates, [3] IPs & Paths, or [4] Spikes & Summary, or press [A] to attach brief to 3:CHAT.",
+                        self.modal_span_style(COLOR_SLATE_MUTED, false),
+                    )));
+                } else {
+                    let selected = lf.selected_idx.min(report.alerts.len().saturating_sub(1));
+                    let max_list_rows = (chunks[2].height as usize).saturating_sub(8).max(4);
+                    let start = selected.saturating_sub(max_list_rows / 2);
+                    let end = (start + max_list_rows).min(report.alerts.len());
+
+                    for (idx, alert) in report.alerts[start..end].iter().enumerate() {
+                        let real_idx = start + idx;
+                        let is_sel = real_idx == selected;
+                        let marker = if is_sel { " > " } else { "   " };
+                        let sev_c = log_severity_color(alert.severity);
+                        let anchor_tag = alert
+                            .anchors
+                            .first()
+                            .map(|a| format!("[L{} @{}] ", a.line_number, a.byte_offset))
+                            .unwrap_or_default();
+                        let ent_tag = alert
+                            .source_entity
+                            .as_deref()
+                            .map(|e| format!(" ({e})"))
+                            .unwrap_or_default();
+                        let quar_flag = alert.anchors.iter().any(|a| a.quarantined);
+                        let title_style = if is_sel {
+                            self.modal_selected_style()
+                        } else {
+                            self.modal_span_style(COLOR_HEADER_FG, false)
+                        };
+                        let mut spans = vec![
+                            Span::styled(marker, self.modal_span_style(Color::Cyan, true)),
+                            Span::styled(
+                                format!("[{}] ", log_severity_badge(alert.severity)),
+                                self.modal_span_style(sev_c, true),
+                            ),
+                            Span::styled(
+                                format!("[{}] ", alert.rule_id),
+                                self.modal_span_style(Color::Cyan, false),
+                            ),
+                        ];
+                        if quar_flag {
+                            spans.push(Span::styled(
+                                "[QUARANTINED] ",
+                                self.modal_span_style(COLOR_AMBER, true),
+                            ));
+                        }
+                        spans.push(Span::styled(
+                            format!("x{:<4} ", alert.count),
+                            self.modal_span_style(COLOR_AMBER, true),
+                        ));
+                        spans.push(Span::styled(
+                            anchor_tag,
+                            self.modal_span_style(COLOR_SLATE_MUTED, false),
+                        ));
+                        spans.push(Span::styled(
+                            format!("{}{ent_tag}", alert.title),
+                            title_style,
+                        ));
+                        body_lines.push(Line::from(spans));
+                    }
+
+                    if let Some(alert) = report.alerts.get(selected) {
+                        body_lines.push(Line::from(""));
+                        let mitre = alert.mitre_attack.as_deref().unwrap_or("N/A");
+                        body_lines.push(Line::from(vec![
+                            Span::styled(
+                                "  Selected Alert: ",
+                                self.modal_span_style(Color::Cyan, true),
+                            ),
+                            Span::styled(
+                                format!(
+                                    "{} · {} · {} · MITRE: {}",
+                                    alert.category.label(),
+                                    alert.rule_id,
+                                    alert.cwe_id,
+                                    mitre
+                                ),
+                                self.modal_span_style(COLOR_HEADER_FG, true),
+                            ),
+                        ]));
+                        body_lines.push(Line::from(Span::styled(
+                            format!("  Summary : {}", alert.summary),
+                            self.modal_span_style(COLOR_SLATE_MUTED, false),
+                        )));
+                        for anc in alert.anchors.iter().take(2) {
+                            let mut aspans = vec![
+                                Span::styled(
+                                    format!(
+                                        "  Anchor  : [L{} @{}] ",
+                                        anc.line_number, anc.byte_offset
+                                    ),
+                                    self.modal_span_style(COLOR_EMERALD, true),
+                                ),
+                            ];
+                            if anc.quarantined {
+                                aspans.push(Span::styled(
+                                    "[QUARANTINED] ",
+                                    self.modal_span_style(COLOR_AMBER, true),
+                                ));
+                            }
+                            aspans.push(Span::styled(
+                                anc.excerpt.clone(),
+                                self.modal_span_style(COLOR_HEADER_FG, false),
+                            ));
+                            body_lines.push(Line::from(aspans));
+                        }
+                        if let Some(ref cmd) = alert.suggested_containment_cmd {
+                            body_lines.push(Line::from(Span::styled(
+                                format!("  HITL (Read-Only): $ {cmd}"),
+                                self.modal_span_style(COLOR_AMBER, false),
+                            )));
+                        }
+                    }
+                    scroll_y = 0;
+                }
+            }
+            LogForensicsTab::Templates => {
+                if report.templates.is_empty() {
+                    body_lines.push(Line::from(""));
+                    body_lines.push(Line::from(Span::styled(
+                        "  No log templates clustered.",
+                        self.modal_span_style(COLOR_SLATE_MUTED, false),
+                    )));
+                } else {
+                    let selected = lf.selected_idx.min(report.templates.len().saturating_sub(1));
+                    let max_list_rows = (chunks[2].height as usize).saturating_sub(6).max(4);
+                    let start = selected.saturating_sub(max_list_rows / 2);
+                    let end = (start + max_list_rows).min(report.templates.len());
+
+                    for (idx, tpl) in report.templates[start..end].iter().enumerate() {
+                        let real_idx = start + idx;
+                        let is_sel = real_idx == selected;
+                        let marker = if is_sel { " > " } else { "   " };
+                        let (tag, tag_c) = if tpl.is_error_like {
+                            ("[ERR ] ", Color::Red)
+                        } else {
+                            ("[INFO] ", COLOR_SLATE_MUTED)
+                        };
+                        let pat_style = if is_sel {
+                            self.modal_selected_style()
+                        } else {
+                            self.modal_span_style(COLOR_HEADER_FG, false)
+                        };
+                        body_lines.push(Line::from(vec![
+                            Span::styled(marker, self.modal_span_style(Color::Cyan, true)),
+                            Span::styled(tag, self.modal_span_style(tag_c, true)),
+                            Span::styled(
+                                format!("x{:<6} ", tpl.count),
+                                self.modal_span_style(COLOR_AMBER, true),
+                            ),
+                            Span::styled(
+                                format!(
+                                    "[L{} @{}] ",
+                                    tpl.sample_anchor.line_number, tpl.sample_anchor.byte_offset
+                                ),
+                                self.modal_span_style(COLOR_EMERALD, false),
+                            ),
+                            Span::styled(tpl.pattern.clone(), pat_style),
+                        ]));
+                    }
+
+                    if let Some(tpl) = report.templates.get(selected) {
+                        body_lines.push(Line::from(""));
+                        let mut spans = vec![Span::styled(
+                            format!(
+                                "  Sample [L{} @{}]: ",
+                                tpl.sample_anchor.line_number, tpl.sample_anchor.byte_offset
+                            ),
+                            self.modal_span_style(Color::Cyan, true),
+                        )];
+                        if tpl.sample_anchor.quarantined {
+                            spans.push(Span::styled(
+                                "[QUARANTINED] ",
+                                self.modal_span_style(COLOR_AMBER, true),
+                            ));
+                        }
+                        spans.push(Span::styled(
+                            tpl.sample_anchor.excerpt.clone(),
+                            self.modal_span_style(COLOR_HEADER_FG, false),
+                        ));
+                        body_lines.push(Line::from(spans));
+                    }
+                    scroll_y = 0;
+                }
+            }
+            LogForensicsTab::Entities => {
+                body_lines.push(Line::from(Span::styled(
+                    format!("  TOP SOURCE IPs ({})", report.top_source_ips.len()),
+                    self.modal_span_style(Color::Cyan, true),
+                )));
+                if report.top_source_ips.is_empty() {
+                    body_lines.push(Line::from(Span::styled(
+                        "    (no source IPs parsed)",
+                        self.modal_span_style(COLOR_SLATE_MUTED, false),
+                    )));
+                } else {
+                    for ent in report.top_source_ips.iter().take(12) {
+                        let scope = ent.scope.as_deref().unwrap_or("-");
+                        let extra = ent.extra.as_deref().unwrap_or("");
+                        body_lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("    {:<24} ", ent.value),
+                                self.modal_span_style(COLOR_HEADER_FG, true),
+                            ),
+                            Span::styled(
+                                format!("x{:<7} ", ent.count),
+                                self.modal_span_style(COLOR_AMBER, true),
+                            ),
+                            Span::styled(
+                                format!("[{scope}] "),
+                                self.modal_span_style(Color::Cyan, false),
+                            ),
+                            Span::styled(extra.to_string(), self.modal_span_style(COLOR_EMERALD, false)),
+                        ]));
+                    }
+                }
+
+                body_lines.push(Line::from(""));
+                body_lines.push(Line::from(Span::styled(
+                    format!("  TOP PATHS ({})", report.top_paths.len()),
+                    self.modal_span_style(Color::Cyan, true),
+                )));
+                if report.top_paths.is_empty() {
+                    body_lines.push(Line::from(Span::styled(
+                        "    (no HTTP paths parsed)",
+                        self.modal_span_style(COLOR_SLATE_MUTED, false),
+                    )));
+                } else {
+                    for ent in report.top_paths.iter().take(10) {
+                        let extra = ent.extra.as_deref().unwrap_or("");
+                        body_lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("    x{:<7} ", ent.count),
+                                self.modal_span_style(COLOR_AMBER, true),
+                            ),
+                            Span::styled(
+                                ent.value.clone(),
+                                self.modal_span_style(COLOR_HEADER_FG, false),
+                            ),
+                            Span::styled(
+                                if extra.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("  ({extra})")
+                                },
+                                self.modal_span_style(Color::Red, false),
+                            ),
+                        ]));
+                    }
+                }
+
+                if !report.top_users.is_empty() {
+                    body_lines.push(Line::from(""));
+                    body_lines.push(Line::from(Span::styled(
+                        format!("  TOP USERS ({})", report.top_users.len()),
+                        self.modal_span_style(Color::Cyan, true),
+                    )));
+                    for ent in report.top_users.iter().take(8) {
+                        let extra = ent.extra.as_deref().unwrap_or("");
+                        body_lines.push(Line::from(Span::styled(
+                            format!("    {:<20} x{:<7} {extra}", ent.value, ent.count),
+                            self.modal_span_style(COLOR_HEADER_FG, false),
+                        )));
+                    }
+                }
+
+                if !report.top_domains.is_empty() {
+                    body_lines.push(Line::from(""));
+                    body_lines.push(Line::from(Span::styled(
+                        format!("  TOP DOMAINS ({})", report.top_domains.len()),
+                        self.modal_span_style(Color::Cyan, true),
+                    )));
+                    for ent in report.top_domains.iter().take(8) {
+                        let extra = ent.extra.as_deref().unwrap_or("");
+                        body_lines.push(Line::from(Span::styled(
+                            format!("    {:<34} x{:<7} {extra}", ent.value, ent.count),
+                            self.modal_span_style(COLOR_HEADER_FG, false),
+                        )));
+                    }
+                }
+
+                if !report.status_code_counts.is_empty() {
+                    let codes = report
+                        .status_code_counts
+                        .iter()
+                        .map(|(k, v)| format!("{k}:{v}"))
+                        .collect::<Vec<_>>()
+                        .join("  │  ");
+                    body_lines.push(Line::from(""));
+                    body_lines.push(Line::from(vec![
+                        Span::styled(
+                            "  HTTP STATUS : ",
+                            self.modal_span_style(Color::Cyan, true),
+                        ),
+                        Span::styled(codes, self.modal_span_style(COLOR_HEADER_FG, false)),
+                    ]));
+                }
+            }
+            LogForensicsTab::Spikes => {
+                body_lines.push(Line::from(Span::styled(
+                    format!(
+                        "  TIME-SERIES SPARKLINE ({} buckets, {} anomaly spikes)",
+                        report.time_series.len(),
+                        spikes_count
+                    ),
+                    self.modal_span_style(Color::Cyan, true),
+                )));
+
+                if report.time_series.is_empty() {
+                    body_lines.push(Line::from(Span::styled(
+                        "    (no time-series buckets recorded)",
+                        self.modal_span_style(COLOR_SLATE_MUTED, false),
+                    )));
+                } else {
+                    let max_vol = report
+                        .time_series
+                        .iter()
+                        .map(|b| b.total_lines)
+                        .max()
+                        .unwrap_or(1);
+                    let mut spark_spans = vec![Span::styled("    ", overlay_style)];
+                    for bucket in report.time_series.iter().take(80) {
+                        let ch = sparkline_char(bucket.total_lines, max_vol);
+                        let color = if bucket.is_spike {
+                            Color::Red
+                        } else if bucket.http_5xx > 0 || bucket.security_hits > 0 {
+                            COLOR_AMBER
+                        } else {
+                            COLOR_EMERALD
+                        };
+                        spark_spans.push(Span::styled(
+                            ch.to_string(),
+                            self.modal_span_style(color, bucket.is_spike),
+                        ));
+                    }
+                    body_lines.push(Line::from(spark_spans));
+
+                    let spikes: Vec<&TimeBucketMetric> =
+                        report.time_series.iter().filter(|b| b.is_spike).collect();
+                    if !spikes.is_empty() {
+                        body_lines.push(Line::from(""));
+                        body_lines.push(Line::from(Span::styled(
+                            "  SPIKE BUCKETS (z >= 2.0):",
+                            self.modal_span_style(Color::Red, true),
+                        )));
+                        for b in spikes.iter().take(10) {
+                            body_lines.push(Line::from(Span::styled(
+                                format!(
+                                    "    [SPIKE] {:<18} total={:<7} 5xx={:<5} err={:<5} auth={:<5} sec={:<5} z={:.2}",
+                                    b.bucket_label,
+                                    b.total_lines,
+                                    b.http_5xx,
+                                    b.error_lines,
+                                    b.auth_failures,
+                                    b.security_hits,
+                                    b.z_score
+                                ),
+                                self.modal_span_style(COLOR_AMBER, true),
+                            )));
+                        }
+                    }
+                }
+
+                body_lines.push(Line::from(""));
+                body_lines.push(Line::from(Span::styled(
+                    "  FORENSIC INTEGRITY & SUMMARY",
+                    self.modal_span_style(Color::Cyan, true),
+                )));
+                body_lines.push(Line::from(Span::styled(
+                    format!("    Stream SHA-256 : {}", report.stream_sha256),
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                )));
+                if let (Some(ref first), Some(ref last)) =
+                    (&report.first_timestamp, &report.last_timestamp)
+                {
+                    body_lines.push(Line::from(Span::styled(
+                        format!("    Time Span      : {first} -> {last}"),
+                        self.modal_span_style(COLOR_HEADER_FG, false),
+                    )));
+                }
+                body_lines.push(Line::from(Span::styled(
+                    format!(
+                        "    Lines          : {} total ({} matched, {} parsed, {} truncated, {} non-UTF8)",
+                        report.total_lines,
+                        report.matched_lines,
+                        report.parsed_lines,
+                        report.oversized_lines_truncated,
+                        report.invalid_utf8_lines
+                    ),
+                    self.modal_span_style(COLOR_HEADER_FG, false),
+                )));
+                body_lines.push(Line::from(Span::styled(
+                    format!(
+                        "    ForensicBrief  : {} / {} B (~{} tokens, {}/{} alerts, {} ONNX checks, {} quarantined)",
+                        report.forensic_brief.byte_len,
+                        report.forensic_brief.max_bytes_budget,
+                        report.forensic_brief.estimated_tokens,
+                        report.forensic_brief.included_alerts,
+                        report.forensic_brief.total_alerts,
+                        report.forensic_brief.onnx_checks_run,
+                        report.forensic_brief.quarantined_excerpts
+                    ),
+                    self.modal_span_style(COLOR_EMERALD, false),
+                )));
+                if !report.blind_spots.is_empty() {
+                    body_lines.push(Line::from(Span::styled(
+                        format!("    Blind Spots ({}):", report.blind_spots.len()),
+                        self.modal_span_style(COLOR_AMBER, true),
+                    )));
+                    for bs in report.blind_spots.iter().take(4) {
+                        body_lines.push(Line::from(Span::styled(
+                            format!("      - [{}] {}: {}", bs.stage, bs.path, bs.reason),
+                            self.modal_span_style(COLOR_SLATE_MUTED, false),
+                        )));
+                    }
+                }
+                if !report.notes.is_empty() {
+                    for note in report.notes.iter().take(4) {
+                        body_lines.push(Line::from(Span::styled(
+                            format!("    Note: {note}"),
+                            self.modal_span_style(COLOR_SLATE_MUTED, false),
+                        )));
+                    }
+                }
+            }
+        }
+
+        let body = Paragraph::new(body_lines)
+            .style(overlay_style)
+            .scroll((scroll_y, 0))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(body, chunks[2]);
+
+        // 4. Optional status note line
+        if let Some(ref note) = lf.status_note {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!(" {note}"),
+                    self.modal_span_style(COLOR_AMBER, false),
+                )))
+                .style(overlay_style),
+                chunks[3],
+            );
+        }
+
+        // 5. Action footer strip
+        let actions = Paragraph::new(Line::from(Span::styled(
+            " [1-4/Tab] Tabs · [j/k] Nav · [e/Enter] ±25L Slice · [A] Ask 4B -> 3:CHAT · [x] Export (.md/.json/.sarif) · [o] Open · [L/Esc] Close",
+            self.modal_span_style(COLOR_EMERALD, true),
+        )))
+        .style(overlay_style);
+        frame.render_widget(actions, chunks[4]);
+    }
+
     /// `[?]` Complete keybindings overlay (Founder Decision #2 — zero collisions).
     fn render_help_overlay(&self, frame: &mut Frame, area: Rect) {
-        let popup_area = centered_rect(area, 82, 27);
+        let popup_area = centered_rect(area, 82, 28);
         let (overlay_style, block_style) = self.modal_styles();
 
         let lines = vec![
             Line::from("  1 / 2 / 3       Switch mode: [1:LIVE] | [2:STATIC] | [3:CHAT] Air-Gapped 4B"),
             Line::from("  A               Ask 4B about selected finding (attaches redacted ctx -> 3:CHAT)"),
+            Line::from("  L               Log Forensics Workbench (>100GB local/gz/SSH stream, ±25L, 4B)"),
             Line::from("  3:CHAT Ctrl     Ctrl+L Wipe RAM | Ctrl+R RAG | Ctrl+P Redact | Ctrl+G Strict | Ctrl+X Detach"),
             Line::from("  F / I / Enter   Multi-Host Fleet Matrix ([I] import ~/.ssh/config, [Enter] drill)"),
             Line::from("  h               Host / SSH Target & Live Watch control (Local <-> VPS)"),

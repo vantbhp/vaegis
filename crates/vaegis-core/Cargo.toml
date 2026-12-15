@@ -12,13 +12,16 @@ default = []
 onnx-runtime = ["dep:ort", "dep:tokenizers"]
 
 [dependencies]
+aho-corasick.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 crossterm.workspace = true
+flate2.workspace = true
 globset.workspace = true
 hex.workspace = true
 ignore.workspace = true
 jiff.workspace = true
+memchr.workspace = true
 ort = { workspace = true, optional = true }
 ratatui.workspace = true
 regex.workspace = true

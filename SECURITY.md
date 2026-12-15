@@ -84,8 +84,8 @@ For Desktop releases, verify `SHA256SUMS-desktop` with `--bundle SHA256SUMS-desk
 ### 4. Verify GitHub SLSA Build Provenance Attestation
 
 ```bash
-gh attestation verify vaegis-v1.1.2-aarch64-apple-darwin.tar.gz --repo vantbhp/vaegis
-gh attestation verify VAegis-v1.1.2-aarch64-apple-darwin.dmg --repo vantbhp/vaegis
+gh attestation verify vaegis-v1.1.3-aarch64-apple-darwin.tar.gz --repo vantbhp/vaegis
+gh attestation verify VAegis-v1.1.3-aarch64-apple-darwin.dmg --repo vantbhp/vaegis
 ```
 
 ## Security Invariants

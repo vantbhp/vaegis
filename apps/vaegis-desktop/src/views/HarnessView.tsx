@@ -96,6 +96,7 @@ export interface HarnessViewProps {
     ctx: LocalChatAttachedContextDto,
     starterPrompt?: string
   ) => void;
+  onOpenInLogForensics?: (paths: string[]) => void;
 }
 
 const DEFAULT_ROW_LIMIT = 60;
@@ -132,6 +133,7 @@ function buildHarnessExportFilename(format: HarnessExportFormat): string {
 export function HarnessView({
   inspectLocalTrigger = 0,
   onAskInChat,
+  onOpenInLogForensics,
 }: HarnessViewProps) {
   const { t, formatNumber } = useI18n();
   const [mode, setMode] = useState<HarnessMode>("local");
@@ -809,6 +811,15 @@ export function HarnessView({
                 <span className="mono-tech truncate-inline" title={localLogFile}>
                   LOG: {localLogFile}
                 </span>
+                {onOpenInLogForensics && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => onOpenInLogForensics([localLogFile])}
+                  >
+                    {t("harness.openInLogForensics")}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-ghost btn-xs"
@@ -829,6 +840,15 @@ export function HarnessView({
                 >
                   DNS: {localDnsLogFile}
                 </span>
+                {onOpenInLogForensics && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => onOpenInLogForensics([localDnsLogFile])}
+                  >
+                    {t("harness.openInLogForensics")}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-ghost btn-xs"

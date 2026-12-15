@@ -2248,20 +2248,39 @@ pub fn dns_beacon_check(log_content: &str, window_secs: u64) -> DnsBeaconResult 
 // ============================================================================
 
 fn read_local_file_tail_lines(path: &Path) -> Result<Vec<String>, HarnessError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(HarnessError::InvalidRemoteLogPath {
+            path: path.display().to_string(),
+            reason: "local log path must be a regular non-symlink file".to_string(),
+        });
+    }
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len > MAX_LOG_TAIL_BYTES {
         file.seek(SeekFrom::Start(len - MAX_LOG_TAIL_BYTES))?;
     }
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut lines = Vec::new();
     let mut skipped_partial = len > MAX_LOG_TAIL_BYTES;
-    for line_res in reader.lines() {
-        let line = line_res?;
+    let mut buf = Vec::with_capacity(4096);
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
         if skipped_partial {
             skipped_partial = false;
             continue;
         }
+        if buf.ends_with(b"\n") {
+            buf.pop();
+        }
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+        let line = String::from_utf8_lossy(&buf).into_owned();
         lines.push(line);
     }
     Ok(lines)

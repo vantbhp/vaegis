@@ -23,6 +23,11 @@ import type {
   LocalChatTurnResponse,
   LocalLlmExplainResponse,
   LocalLlmStatusResponse,
+  LogAnalyzeRequestDto,
+  LogExportFormat,
+  LogForensicsReportDto,
+  LogSliceRequestDto,
+  LogSliceWindowDto,
   McpInstallPreviewDto,
   McpInstallResultDto,
   PerfProfile,
@@ -506,4 +511,44 @@ export async function getLocalChatSessionStatus(): Promise<LocalChatSessionStatu
     "get_local_chat_session_status",
     {}
   );
+}
+
+export async function pickLogFiles(): Promise<string[]> {
+  return invokeTauri<string[]>("pick_log_files", {});
+}
+
+export async function analyzeLogFiles(
+  request: LogAnalyzeRequestDto
+): Promise<LogForensicsReportDto> {
+  return invokeTauri<LogForensicsReportDto>("analyze_log_files", {
+    request,
+  });
+}
+
+export async function cancelLogAnalysis(
+  requestId?: string | null
+): Promise<boolean> {
+  return invokeTauri<boolean>("cancel_log_analysis", {
+    requestId: requestId ?? undefined,
+  });
+}
+
+export async function sliceLogWindow(
+  request: LogSliceRequestDto
+): Promise<LogSliceWindowDto> {
+  return invokeTauri<LogSliceWindowDto>("slice_log_window", {
+    request,
+  });
+}
+
+export interface ExportLogReportArgs {
+  report: LogForensicsReportDto;
+  format: LogExportFormat;
+  fileName: string;
+}
+
+export async function exportLogReport(
+  args: ExportLogReportArgs
+): Promise<ExportReportResponse> {
+  return invokeTauri<ExportReportResponse>("export_log_report", args);
 }

@@ -397,6 +397,7 @@ export function ScannerView({
       iac: 0,
       mcp: 0,
       live: 0,
+      log: 0,
     };
     if (!scanResult) return counts;
     counts.All = scanResult.alerts.length;
@@ -422,6 +423,8 @@ export function ScannerView({
           return t("scanner.sourceIac");
         case "mcp":
           return t("scanner.sourceMcp");
+        case "log":
+          return "LOG";
         default:
           return "LIVE";
       }

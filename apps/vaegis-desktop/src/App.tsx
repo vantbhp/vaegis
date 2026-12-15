@@ -2,7 +2,11 @@ import { useCallback, useEffect, useState } from "react";
 import { CommandPalette } from "./components/CommandPalette";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
-import { getSystemTelemetry, pickScanDirectory } from "./lib/ipc";
+import {
+  getSystemTelemetry,
+  pickLogFiles,
+  pickScanDirectory,
+} from "./lib/ipc";
 import type {
   LocalChatAttachedContextDto,
   NavTab,
@@ -14,6 +18,7 @@ import { ChatView } from "./views/ChatView";
 import { GuardView } from "./views/GuardView";
 import { HarnessView } from "./views/HarnessView";
 import { KnowledgeView } from "./views/KnowledgeView";
+import { LogForensicsView } from "./views/LogForensicsView";
 import { McpShieldView } from "./views/McpShieldView";
 import { ModelsSystemView } from "./views/ModelsSystemView";
 import { ScannerView } from "./views/ScannerView";
@@ -52,12 +57,14 @@ const SHORTCUT_TAB_MAP: Record<string, NavTab> = {
   "6": "knowledge",
   "7": "system",
   "8": "chat",
+  "9": "logs",
 };
 
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("appliance");
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const [pendingScanPath, setPendingScanPath] = useState<string | null>(null);
+  const [pendingLogPaths, setPendingLogPaths] = useState<string[] | null>(null);
   const [demoScanTrigger, setDemoScanTrigger] = useState<number>(0);
   const [inspectLocalTrigger, setInspectLocalTrigger] = useState<number>(0);
   const [verifyVaultTrigger, setVerifyVaultTrigger] = useState<number>(0);
@@ -130,6 +137,32 @@ export function App() {
         setActiveTab("scanner");
       }
     })();
+  }, []);
+
+  const handlePalettePickAndAnalyzeLogs = useCallback(() => {
+    void (async () => {
+      try {
+        const chosen = await pickLogFiles();
+        if (chosen && chosen.length > 0) {
+          setPendingLogPaths(chosen);
+          setActiveTab("logs");
+        }
+      } catch {
+        setActiveTab("logs");
+      }
+    })();
+  }, []);
+
+  const handleOpenInLogForensics = useCallback((paths: string[]) => {
+    const clean = paths.map((p) => p.trim()).filter((p) => p.length > 0);
+    if (clean.length > 0) {
+      setPendingLogPaths(clean);
+    }
+    setActiveTab("logs");
+  }, []);
+
+  const handleConsumedInitialLogPaths = useCallback(() => {
+    setPendingLogPaths(null);
   }, []);
 
   const handlePaletteRunDemoScan = useCallback(() => {
@@ -257,6 +290,7 @@ export function App() {
               <HarnessView
                 inspectLocalTrigger={inspectLocalTrigger}
                 onAskInChat={handleAskInChat}
+                onOpenInLogForensics={handleOpenInLogForensics}
               />
             </div>
 
@@ -295,6 +329,19 @@ export function App() {
                 onConsumedPending={handleConsumedPendingChat}
               />
             </div>
+
+            <div
+              className={
+                activeTab === "logs" ? "tab-panel" : "tab-panel-hidden"
+              }
+              hidden={activeTab !== "logs"}
+            >
+              <LogForensicsView
+                onAskInChat={handleAskInChat}
+                initialPaths={pendingLogPaths}
+                onConsumeInitialPaths={handleConsumedInitialLogPaths}
+              />
+            </div>
           </div>
         </main>
       </div>
@@ -305,6 +352,7 @@ export function App() {
         onClose={() => setPaletteOpen(false)}
         onSelectTab={setActiveTab}
         onPickAndScan={handlePalettePickAndScan}
+        onPickAndAnalyzeLogs={handlePalettePickAndAnalyzeLogs}
         onRunDemoScan={handlePaletteRunDemoScan}
         onInspectLocalHost={handlePaletteInspectLocalHost}
         onVerifyVaultSha={handlePaletteVerifyVaultSha}

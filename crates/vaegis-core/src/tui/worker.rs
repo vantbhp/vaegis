@@ -15,6 +15,10 @@ use crate::guard_onnx::{
 use crate::local_chat::{
     stream_guarded_chat_turn, ChatTurnOptions, ChatTurnResult, EphemeralChatSession,
 };
+use crate::log_forensics::{
+    analyze_log_files, slice_log_window, LogAnalyzeOptions, LogForensicReport, LogForensicsError,
+    LogProgress, LogSliceWindow, SshLogStreamConfig,
+};
 use crate::models::{ScanSummary, Tier};
 use crate::network_harness::{run_harness, HarnessConfig, HarnessReport};
 use crate::paths::discover_local_models;
@@ -81,6 +85,20 @@ pub enum WorkerCommand {
         options: ChatTurnOptions,
         cancel: Arc<AtomicBool>,
     },
+    AnalyzeLargeLog {
+        sources: Vec<String>,
+        options: LogAnalyzeOptions,
+        guard_model_path: Option<PathBuf>,
+        cancel: Arc<AtomicBool>,
+    },
+    SliceLogWindow {
+        source: String,
+        line_number: u64,
+        byte_offset: Option<u64>,
+        radius: usize,
+        ssh: Option<SshLogStreamConfig>,
+        guard_model_path: Option<PathBuf>,
+    },
     RefreshTelemetry,
     Shutdown,
 }
@@ -131,6 +149,22 @@ pub enum WorkerEvent {
         updated_session: Box<EphemeralChatSession>,
     },
     ChatError {
+        error: String,
+    },
+    LogAnalysisProgress {
+        progress: LogProgress,
+    },
+    LogAnalysisComplete {
+        report: Box<LogForensicReport>,
+    },
+    LogAnalysisFailed {
+        error: String,
+        cancelled: bool,
+    },
+    LogSliceLoaded {
+        window: Box<LogSliceWindow>,
+    },
+    LogSliceFailed {
         error: String,
     },
 }
@@ -409,6 +443,131 @@ fn worker_loop(
                     }
                 }
             }
+            Ok(WorkerCommand::AnalyzeLargeLog {
+                sources,
+                options,
+                guard_model_path,
+                cancel,
+            }) => {
+                let guard_arc = last_guard_engine.clone();
+                let tx = evt_tx.clone();
+                let spawn_res = thread::Builder::new()
+                    .name("vaegis-tui-log-scan".to_string())
+                    .spawn(move || {
+                        let fallback_engine = if guard_arc.is_none() {
+                            resolve_optional_guard_engine(guard_model_path)
+                        } else {
+                            None
+                        };
+                        let effective_guard = guard_arc.as_deref().or(fallback_engine.as_ref());
+                        let prog_tx = tx.clone();
+                        let mut last_progress_sent: Option<Instant> = None;
+                        let throttle = Duration::from_millis(100);
+                        let outcome = analyze_log_files(
+                            &sources,
+                            &options,
+                            effective_guard,
+                            &cancel,
+                            move |progress| {
+                                let is_final = progress
+                                    .percent
+                                    .is_some_and(|pct| pct >= 100.0 - f64::EPSILON);
+                                let should_send = is_final
+                                    || last_progress_sent
+                                        .map(|prev| prev.elapsed() >= throttle)
+                                        .unwrap_or(true);
+                                if should_send {
+                                    last_progress_sent = Some(Instant::now());
+                                    let _ = prog_tx
+                                        .send(WorkerEvent::LogAnalysisProgress { progress });
+                                }
+                            },
+                        );
+                        match outcome {
+                            Ok(report) => {
+                                let _ = tx.send(WorkerEvent::LogAnalysisComplete {
+                                    report: Box::new(report),
+                                });
+                            }
+                            Err(LogForensicsError::Cancelled { lines_processed }) => {
+                                let _ = tx.send(WorkerEvent::LogAnalysisFailed {
+                                    error: format!(
+                                        "Cancelled after {lines_processed} lines"
+                                    ),
+                                    cancelled: true,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(WorkerEvent::LogAnalysisFailed {
+                                    error: err.to_string(),
+                                    cancelled: false,
+                                });
+                            }
+                        }
+                    });
+                if let Err(err) = spawn_res {
+                    if evt_tx
+                        .send(WorkerEvent::LogAnalysisFailed {
+                            error: format!("Failed to spawn log scan worker: {err}"),
+                            cancelled: false,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            Ok(WorkerCommand::SliceLogWindow {
+                source,
+                line_number,
+                byte_offset,
+                radius,
+                ssh,
+                guard_model_path,
+            }) => {
+                let guard_arc = last_guard_engine.clone();
+                let tx = evt_tx.clone();
+                let spawn_res = thread::Builder::new()
+                    .name("vaegis-tui-log-slice".to_string())
+                    .spawn(move || {
+                        let fallback_engine = if guard_arc.is_none() {
+                            resolve_optional_guard_engine(guard_model_path)
+                        } else {
+                            None
+                        };
+                        let effective_guard = guard_arc.as_deref().or(fallback_engine.as_ref());
+                        match slice_log_window(
+                            &source,
+                            line_number,
+                            byte_offset,
+                            radius,
+                            true,
+                            effective_guard,
+                            ssh.as_ref(),
+                        ) {
+                            Ok(window) => {
+                                let _ = tx.send(WorkerEvent::LogSliceLoaded {
+                                    window: Box::new(window),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(WorkerEvent::LogSliceFailed {
+                                    error: err.to_string(),
+                                });
+                            }
+                        }
+                    });
+                if let Err(err) = spawn_res {
+                    if evt_tx
+                        .send(WorkerEvent::LogSliceFailed {
+                            error: format!("Failed to spawn log slice worker: {err}"),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
 
@@ -439,6 +598,17 @@ fn worker_loop(
             }
         }
     }
+}
+
+fn resolve_optional_guard_engine(model_path: Option<PathBuf>) -> Option<AiGuardEngine> {
+    let path = model_path.filter(|p| p.is_file())?;
+    let cfg = AiGuardConfig {
+        model_path: Some(path),
+        expected_sha256: Some(PINNED_GUARD_ONNX_SHA256.to_string()),
+        expected_tokenizer_sha256: Some(PINNED_GUARD_TOKENIZER_SHA256.to_string()),
+        ..Default::default()
+    };
+    AiGuardEngine::new(cfg).ok()
 }
 
 fn reload_guard_engine(

@@ -40,7 +40,8 @@ use vaegis_core::{
     },
     compute_file_sha256, compute_fit_plan, default_vn_compliance_docs,
     deps_audit::{audit_dependencies, export_cyclonedx_sbom, DepsAuditReport},
-    doctor_check, export_report_html, export_sarif, generate_vps_ro_setup_script,
+    doctor_check, export_report_html, export_sarif, export_sarif_with_blind_spots,
+    generate_vps_ro_setup_script,
     generate_watch_cli_command, generate_watch_systemd_unit,
     guard_deterministic::{apply_crown_jewel_policy, sort_alerts_by_priority},
     hw_probe::{detect_performance_cores, probe_hardware, select_profile},
@@ -48,6 +49,15 @@ use vaegis_core::{
     local_chat::{
         stream_guarded_chat_turn, AttachedSecurityContext, ChatStreamChunk, ChatTurnOptions,
         EphemeralChatSession,
+    },
+    log_forensics::{
+        analyze_log_files as core_analyze_log_files, log_report_to_scan_summary,
+        log_report_to_verified_alerts, render_log_report_markdown,
+        slice_log_window as core_slice_log_window, EvidenceAnchor, ForensicBrief, LogAlert,
+        LogAlertCategory, LogAnalyzeOptions, LogForensicReport, LogFormat, LogProgress,
+        LogSliceLine, LogSliceWindow, LogTemplateCluster, SshLogStreamConfig, TimeBucketMetric,
+        TopEntityStat, DEFAULT_FORENSIC_BRIEF_MAX_BYTES, DEFAULT_MAX_DECOMPRESSED_BYTES,
+        DEFAULT_REMOTE_SSH_MAX_BYTES, LOW_RAM_FORENSIC_BRIEF_MAX_BYTES,
     },
     mcp_audit::{
         apply_install_vaegis_mcp, audit_mcp_and_agent_configs,
@@ -784,7 +794,11 @@ static DESKTOP_CHAT_SESSION: LazyLock<Mutex<EphemeralChatSession>> = LazyLock::n
     let profile = InferencePerfProfile::parse_str(&cfg.perf_profile);
     Mutex::new(EphemeralChatSession::new_for_profile(profile))
 });
+type ActiveLogCancelSlot = Option<(String, Arc<AtomicBool>)>;
+
 static DESKTOP_CHAT_CANCEL: LazyLock<Mutex<Option<Arc<AtomicBool>>>> =
+    LazyLock::new(|| Mutex::new(None));
+static LOG_ANALYSIS_CANCEL: LazyLock<Mutex<ActiveLogCancelSlot>> =
     LazyLock::new(|| Mutex::new(None));
 static DESKTOP_SETTINGS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static PII_EMAIL_REGEX: OnceLock<Regex> = OnceLock::new();
@@ -1121,6 +1135,7 @@ fn source_kind_to_str(kind: AlertSourceKind) -> &'static str {
         AlertSourceKind::IacConfig => "iac",
         AlertSourceKind::McpAgent => "mcp",
         AlertSourceKind::LiveHarness => "live",
+        AlertSourceKind::LogForensics => "log",
     }
 }
 
@@ -1130,6 +1145,7 @@ fn parse_source_kind(raw: &str) -> AlertSourceKind {
         "iac" | "iac_config" => AlertSourceKind::IacConfig,
         "mcp" | "mcp_agent" => AlertSourceKind::McpAgent,
         "live" | "live_harness" => AlertSourceKind::LiveHarness,
+        "log" | "log_forensics" => AlertSourceKind::LogForensics,
         _ => AlertSourceKind::StaticSast,
     }
 }
@@ -6060,6 +6076,1144 @@ pub async fn get_local_chat_session_status() -> Result<LocalChatSessionStatusDto
         .map_err(|e| format!("Local chat status task failed: {e}"))?
 }
 
+// ============================================================================
+// Wave 1.1.3: Streaming Large Log Forensics & Read-Only Incident Triage (⌘9)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogAnalyzeRequestDto {
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub format_hint: Option<String>,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub top_n: Option<usize>,
+    #[serde(default)]
+    pub max_raw_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_decompressed_bytes: Option<u64>,
+    #[serde(default)]
+    pub allow_high_compression_ratio: Option<bool>,
+    #[serde(default)]
+    pub force_text: Option<bool>,
+    #[serde(default)]
+    pub truncate_at_limit: Option<bool>,
+    #[serde(default)]
+    pub ssh_target: Option<String>,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
+    pub ssh_key: Option<String>,
+    #[serde(default)]
+    pub known_hosts: Option<String>,
+    #[serde(default)]
+    pub strict_host_key: Option<bool>,
+    #[serde(default)]
+    pub remote_max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogProgressEventDto {
+    pub request_id: String,
+    pub current_source: String,
+    pub file_index: usize,
+    pub file_count: usize,
+    pub bytes_read_disk: u64,
+    pub total_bytes_disk: Option<u64>,
+    pub bytes_read_uncompressed: u64,
+    pub lines_processed: u64,
+    pub alerts_found: usize,
+    pub redactions_applied: u64,
+    pub quarantined_count: u64,
+    pub throughput_mb_per_sec: f64,
+    pub elapsed_ms: u64,
+    pub percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceAnchorDto {
+    pub file_path: String,
+    pub line_number: u64,
+    pub byte_offset: u64,
+    pub timestamp: Option<String>,
+    pub excerpt: String,
+    pub quarantined: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogAlertDto {
+    pub id: String,
+    pub rule_id: String,
+    pub category: String,
+    pub severity: String,
+    pub title: String,
+    pub summary: String,
+    pub count: u64,
+    pub source_entity: Option<String>,
+    pub entity_scope: Option<String>,
+    pub cwe_id: String,
+    pub mitre_attack: Option<String>,
+    pub compliance_tags: Vec<String>,
+    pub first_seen: Option<String>,
+    pub last_seen: Option<String>,
+    pub anchors: Vec<EvidenceAnchorDto>,
+    pub suggested_containment_cmd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogTemplateClusterDto {
+    pub template_id: u64,
+    pub pattern: String,
+    pub count: u64,
+    pub is_error_like: bool,
+    pub sample_anchor: EvidenceAnchorDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeBucketMetricDto {
+    pub bucket_label: String,
+    pub start_epoch_secs: Option<i64>,
+    pub bucket_width_secs: Option<u64>,
+    pub total_lines: u64,
+    pub error_lines: u64,
+    pub http_4xx: u64,
+    pub http_5xx: u64,
+    pub auth_failures: u64,
+    pub security_hits: u64,
+    pub z_score: f64,
+    pub is_spike: bool,
+    pub height_step: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopEntityStatDto {
+    pub value: String,
+    pub count: u64,
+    pub scope: Option<String>,
+    pub extra: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForensicBriefDto {
+    pub markdown: String,
+    pub byte_len: usize,
+    pub estimated_tokens: usize,
+    pub max_bytes_budget: usize,
+    pub included_alerts: usize,
+    pub total_alerts: usize,
+    pub quarantined_excerpts: usize,
+    pub onnx_checks_run: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogForensicsReportDto {
+    pub sources: Vec<String>,
+    pub primary_source: String,
+    pub stream_sha256: String,
+    pub disk_bytes_read: u64,
+    pub uncompressed_bytes_read: u64,
+    pub compressed_gzip_sources: usize,
+    pub remote_ssh_target: Option<String>,
+    pub ssh_tx_bytes: u64,
+    pub ssh_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+    pub detected_format: String,
+    pub total_lines: u64,
+    pub matched_lines: u64,
+    pub parsed_lines: u64,
+    pub oversized_lines_truncated: u64,
+    pub invalid_utf8_lines: u64,
+    pub nul_evasion_lines: u64,
+    pub cardinality_overflow_detected: bool,
+    pub truncated_by_budget: bool,
+    pub secrets_redacted_count: u64,
+    pub prompt_injections_detected: u64,
+    pub first_timestamp: Option<String>,
+    pub last_timestamp: Option<String>,
+    pub elapsed_ms: f64,
+    pub throughput_mb_per_sec: f64,
+    pub lines_per_sec: f64,
+    pub alerts: Vec<LogAlertDto>,
+    pub top_source_ips: Vec<TopEntityStatDto>,
+    pub top_paths: Vec<TopEntityStatDto>,
+    pub top_users: Vec<TopEntityStatDto>,
+    pub top_domains: Vec<TopEntityStatDto>,
+    pub status_code_counts: BTreeMap<u16, u64>,
+    pub templates: Vec<LogTemplateClusterDto>,
+    pub time_series: Vec<TimeBucketMetricDto>,
+    pub blind_spots: Vec<BlindSpotDto>,
+    pub notes: Vec<String>,
+    pub forensic_brief: ForensicBriefDto,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogSliceRequestDto {
+    pub source: String,
+    pub target_line: u64,
+    #[serde(default)]
+    pub byte_offset_hint: Option<u64>,
+    #[serde(default)]
+    pub radius: Option<usize>,
+    #[serde(default)]
+    pub redact: Option<bool>,
+    #[serde(default)]
+    pub ssh_target: Option<String>,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
+    pub ssh_key: Option<String>,
+    #[serde(default)]
+    pub known_hosts: Option<String>,
+    #[serde(default)]
+    pub strict_host_key: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogSliceLineDto {
+    pub line_number: u64,
+    pub byte_offset: u64,
+    pub content: String,
+    pub is_target: bool,
+    pub truncated_line: bool,
+    pub redactions_applied: usize,
+    pub prompt_injection_detected: bool,
+    pub matched_signals: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogSliceWindowDto {
+    pub source: String,
+    pub compressed_gzip: bool,
+    pub remote_ssh_target: Option<String>,
+    pub target_line: u64,
+    pub target_byte_offset: Option<u64>,
+    pub radius: usize,
+    pub used_fast_seek: bool,
+    pub total_redactions: usize,
+    pub prompt_injections_flagged: usize,
+    pub lines: Vec<LogSliceLineDto>,
+}
+
+struct ActiveLogCancelGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl ActiveLogCancelGuard {
+    fn install(request_id: String) -> Self {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut slot = LOG_ANALYSIS_CANCEL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((_, prev)) = slot.replace((request_id, Arc::clone(&flag))) {
+            prev.store(true, Ordering::SeqCst);
+        }
+        Self { flag }
+    }
+
+    fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+}
+
+impl Drop for ActiveLogCancelGuard {
+    fn drop(&mut self) {
+        let mut slot = LOG_ANALYSIS_CANCEL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((_, ref current)) = *slot {
+            if Arc::ptr_eq(current, &self.flag) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+pub fn cancel_log_analysis_impl(request_id: Option<String>) -> Result<bool, String> {
+    let normalized = request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let slot = LOG_ANALYSIS_CANCEL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some((ref active_id, ref flag)) = *slot {
+        if normalized.is_none() || normalized == Some(active_id.as_str()) {
+            flag.store(true, Ordering::SeqCst);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn cancel_active_log_analysis() {
+    let _ = cancel_log_analysis_impl(None);
+}
+
+fn parse_log_format_hint(raw: Option<&str>) -> LogFormat {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("nginx_apache" | "nginx_apache_combined" | "nginx" | "apache") => {
+            LogFormat::NginxApacheCombined
+        }
+        Some("syslog_auth" | "syslog" | "auth") => LogFormat::SyslogAuth,
+        Some("jsonl_suricata" | "suricata" | "eve") => LogFormat::JsonlSuricata,
+        Some("jsonl_wazuh" | "wazuh") => LogFormat::JsonlWazuh,
+        Some("jsonl_cloudtrail" | "cloudtrail") => LogFormat::JsonlCloudTrail,
+        Some("jsonl_generic" | "jsonl" | "json") => LogFormat::JsonlGeneric,
+        Some("generic_text" | "text") => LogFormat::GenericText,
+        _ => LogFormat::Auto,
+    }
+}
+
+fn log_alert_category_to_str(cat: LogAlertCategory) -> &'static str {
+    match cat {
+        LogAlertCategory::SshBruteForce => "ssh_brute_force",
+        LogAlertCategory::PasswordSpray => "password_spray",
+        LogAlertCategory::PrivilegeEscalation => "privilege_escalation",
+        LogAlertCategory::WebSqli => "web_sqli",
+        LogAlertCategory::WebPathTraversal => "web_path_traversal",
+        LogAlertCategory::WebXss => "web_xss",
+        LogAlertCategory::WebSsrf => "web_ssrf",
+        LogAlertCategory::WebCmdInjection => "web_cmd_injection",
+        LogAlertCategory::WebScannerFlood => "web_scanner_flood",
+        LogAlertCategory::ErrorSpike5xx => "error_spike_5xx",
+        LogAlertCategory::SecretLeak => "secret_leak",
+        LogAlertCategory::LogPoisoning => "log_poisoning",
+        LogAlertCategory::DgaDomain => "dga_domain",
+        LogAlertCategory::DnsBeaconing => "dns_beaconing",
+    }
+}
+
+fn parse_log_alert_category(raw: &str) -> LogAlertCategory {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ssh_brute_force" => LogAlertCategory::SshBruteForce,
+        "password_spray" => LogAlertCategory::PasswordSpray,
+        "privilege_escalation" => LogAlertCategory::PrivilegeEscalation,
+        "web_sqli" => LogAlertCategory::WebSqli,
+        "web_path_traversal" => LogAlertCategory::WebPathTraversal,
+        "web_xss" => LogAlertCategory::WebXss,
+        "web_ssrf" => LogAlertCategory::WebSsrf,
+        "web_cmd_injection" => LogAlertCategory::WebCmdInjection,
+        "web_scanner_flood" => LogAlertCategory::WebScannerFlood,
+        "error_spike_5xx" => LogAlertCategory::ErrorSpike5xx,
+        "secret_leak" => LogAlertCategory::SecretLeak,
+        "log_poisoning" => LogAlertCategory::LogPoisoning,
+        "dga_domain" => LogAlertCategory::DgaDomain,
+        "dns_beaconing" => LogAlertCategory::DnsBeaconing,
+        _ => LogAlertCategory::LogPoisoning,
+    }
+}
+
+fn core_anchor_to_dto(a: EvidenceAnchor) -> EvidenceAnchorDto {
+    EvidenceAnchorDto {
+        file_path: a.file_path,
+        line_number: a.line_number,
+        byte_offset: a.byte_offset,
+        timestamp: a.timestamp,
+        excerpt: a.excerpt,
+        quarantined: a.quarantined,
+    }
+}
+
+fn dto_to_core_anchor(a: EvidenceAnchorDto) -> EvidenceAnchor {
+    EvidenceAnchor {
+        file_path: a.file_path,
+        line_number: a.line_number,
+        byte_offset: a.byte_offset,
+        timestamp: a.timestamp,
+        excerpt: a.excerpt,
+        quarantined: a.quarantined,
+    }
+}
+
+fn core_log_report_to_dto(report: LogForensicReport) -> LogForensicsReportDto {
+    LogForensicsReportDto {
+        sources: report.sources,
+        primary_source: report.primary_source,
+        stream_sha256: report.stream_sha256,
+        disk_bytes_read: report.disk_bytes_read,
+        uncompressed_bytes_read: report.uncompressed_bytes_read,
+        compressed_gzip_sources: report.compressed_gzip_sources,
+        remote_ssh_target: report.remote_ssh_target,
+        ssh_tx_bytes: report.ssh_tx_bytes,
+        ssh_rx_bytes: report.ssh_rx_bytes,
+        net_tx_bytes: report.net_tx_bytes,
+        detected_format: report.detected_format.as_label().to_string(),
+        total_lines: report.total_lines,
+        matched_lines: report.matched_lines,
+        parsed_lines: report.parsed_lines,
+        oversized_lines_truncated: report.oversized_lines_truncated,
+        invalid_utf8_lines: report.invalid_utf8_lines,
+        nul_evasion_lines: report.nul_evasion_lines,
+        cardinality_overflow_detected: report.cardinality_overflow_detected,
+        truncated_by_budget: report.truncated_by_budget,
+        secrets_redacted_count: report.secrets_redacted_count,
+        prompt_injections_detected: report.prompt_injections_detected,
+        first_timestamp: report.first_timestamp,
+        last_timestamp: report.last_timestamp,
+        elapsed_ms: report.elapsed_ms,
+        throughput_mb_per_sec: report.throughput_mb_per_sec,
+        lines_per_sec: report.lines_per_sec,
+        alerts: report
+            .alerts
+            .into_iter()
+            .map(|a| LogAlertDto {
+                id: a.id,
+                rule_id: a.rule_id,
+                category: log_alert_category_to_str(a.category).to_string(),
+                severity: severity_to_title_case(a.severity).to_string(),
+                title: a.title,
+                summary: a.summary,
+                count: a.count,
+                source_entity: a.source_entity,
+                entity_scope: a.entity_scope,
+                cwe_id: a.cwe_id,
+                mitre_attack: a.mitre_attack,
+                compliance_tags: a
+                    .compliance_tags
+                    .into_iter()
+                    .map(|t| t.code().to_string())
+                    .collect(),
+                first_seen: a.first_seen,
+                last_seen: a.last_seen,
+                anchors: a.anchors.into_iter().map(core_anchor_to_dto).collect(),
+                suggested_containment_cmd: a.suggested_containment_cmd,
+            })
+            .collect(),
+        top_source_ips: report
+            .top_source_ips
+            .into_iter()
+            .map(|e| TopEntityStatDto {
+                value: e.value,
+                count: e.count,
+                scope: e.scope,
+                extra: e.extra,
+            })
+            .collect(),
+        top_paths: report
+            .top_paths
+            .into_iter()
+            .map(|e| TopEntityStatDto {
+                value: e.value,
+                count: e.count,
+                scope: e.scope,
+                extra: e.extra,
+            })
+            .collect(),
+        top_users: report
+            .top_users
+            .into_iter()
+            .map(|e| TopEntityStatDto {
+                value: e.value,
+                count: e.count,
+                scope: e.scope,
+                extra: e.extra,
+            })
+            .collect(),
+        top_domains: report
+            .top_domains
+            .into_iter()
+            .map(|e| TopEntityStatDto {
+                value: e.value,
+                count: e.count,
+                scope: e.scope,
+                extra: e.extra,
+            })
+            .collect(),
+        status_code_counts: report.status_code_counts,
+        templates: report
+            .templates
+            .into_iter()
+            .map(|t| LogTemplateClusterDto {
+                template_id: t.template_id,
+                pattern: t.pattern,
+                count: t.count,
+                is_error_like: t.is_error_like,
+                sample_anchor: core_anchor_to_dto(t.sample_anchor),
+            })
+            .collect(),
+        time_series: report
+            .time_series
+            .into_iter()
+            .map(|b| TimeBucketMetricDto {
+                bucket_label: b.bucket_label,
+                start_epoch_secs: b.start_epoch_secs,
+                bucket_width_secs: b.bucket_width_secs,
+                total_lines: b.total_lines,
+                error_lines: b.error_lines,
+                http_4xx: b.http_4xx,
+                http_5xx: b.http_5xx,
+                auth_failures: b.auth_failures,
+                security_hits: b.security_hits,
+                z_score: b.z_score,
+                is_spike: b.is_spike,
+                height_step: b.height_step,
+            })
+            .collect(),
+        blind_spots: report
+            .blind_spots
+            .into_iter()
+            .map(|bs| BlindSpotDto {
+                path: bs.path,
+                stage: bs.stage,
+                reason: bs.reason,
+            })
+            .collect(),
+        notes: report.notes,
+        forensic_brief: ForensicBriefDto {
+            markdown: report.forensic_brief.markdown,
+            byte_len: report.forensic_brief.byte_len,
+            estimated_tokens: report.forensic_brief.estimated_tokens,
+            max_bytes_budget: report.forensic_brief.max_bytes_budget,
+            included_alerts: report.forensic_brief.included_alerts,
+            total_alerts: report.forensic_brief.total_alerts,
+            quarantined_excerpts: report.forensic_brief.quarantined_excerpts,
+            onnx_checks_run: report.forensic_brief.onnx_checks_run,
+            truncated: report.forensic_brief.truncated,
+        },
+    }
+}
+
+fn dto_to_core_log_report(dto: LogForensicsReportDto) -> LogForensicReport {
+    LogForensicReport {
+        sources: dto.sources,
+        primary_source: dto.primary_source,
+        stream_sha256: dto.stream_sha256,
+        disk_bytes_read: dto.disk_bytes_read,
+        uncompressed_bytes_read: dto.uncompressed_bytes_read,
+        compressed_gzip_sources: dto.compressed_gzip_sources,
+        remote_ssh_target: dto.remote_ssh_target,
+        ssh_tx_bytes: dto.ssh_tx_bytes,
+        ssh_rx_bytes: dto.ssh_rx_bytes,
+        net_tx_bytes: dto.net_tx_bytes,
+        detected_format: parse_log_format_hint(Some(&dto.detected_format)),
+        total_lines: dto.total_lines,
+        matched_lines: dto.matched_lines,
+        parsed_lines: dto.parsed_lines,
+        oversized_lines_truncated: dto.oversized_lines_truncated,
+        invalid_utf8_lines: dto.invalid_utf8_lines,
+        nul_evasion_lines: dto.nul_evasion_lines,
+        cardinality_overflow_detected: dto.cardinality_overflow_detected,
+        truncated_by_budget: dto.truncated_by_budget,
+        secrets_redacted_count: dto.secrets_redacted_count,
+        prompt_injections_detected: dto.prompt_injections_detected,
+        first_timestamp: dto.first_timestamp,
+        last_timestamp: dto.last_timestamp,
+        elapsed_ms: dto.elapsed_ms,
+        throughput_mb_per_sec: dto.throughput_mb_per_sec,
+        lines_per_sec: dto.lines_per_sec,
+        alerts: dto
+            .alerts
+            .into_iter()
+            .map(|a| LogAlert {
+                id: a.id,
+                rule_id: a.rule_id,
+                category: parse_log_alert_category(&a.category),
+                severity: parse_severity(&a.severity),
+                title: a.title,
+                summary: a.summary,
+                count: a.count,
+                source_entity: a.source_entity,
+                entity_scope: a.entity_scope,
+                cwe_id: a.cwe_id,
+                mitre_attack: a.mitre_attack,
+                compliance_tags: a
+                    .compliance_tags
+                    .iter()
+                    .filter_map(|t| parse_compliance_tag(t))
+                    .collect(),
+                first_seen: a.first_seen,
+                last_seen: a.last_seen,
+                anchors: a.anchors.into_iter().map(dto_to_core_anchor).collect(),
+                suggested_containment_cmd: a.suggested_containment_cmd,
+            })
+            .collect(),
+        top_source_ips: dto
+            .top_source_ips
+            .into_iter()
+            .map(|e| TopEntityStat {
+                value: e.value,
+                count: e.count,
+                scope: e.scope,
+                extra: e.extra,
+            })
+            .collect(),
+        top_paths: dto
+            .top_paths
+            .into_iter()
+            .map(|e| TopEntityStat {
+                value: e.value,
+                count: e.count,
+                scope: e.scope,
+                extra: e.extra,
+            })
+            .collect(),
+        top_users: dto
+            .top_users
+            .into_iter()
+            .map(|e| TopEntityStat {
+                value: e.value,
+                count: e.count,
+                scope: e.scope,
+                extra: e.extra,
+            })
+            .collect(),
+        top_domains: dto
+            .top_domains
+            .into_iter()
+            .map(|e| TopEntityStat {
+                value: e.value,
+                count: e.count,
+                scope: e.scope,
+                extra: e.extra,
+            })
+            .collect(),
+        status_code_counts: dto.status_code_counts,
+        templates: dto
+            .templates
+            .into_iter()
+            .map(|t| LogTemplateCluster {
+                template_id: t.template_id,
+                pattern: t.pattern,
+                count: t.count,
+                is_error_like: t.is_error_like,
+                sample_anchor: dto_to_core_anchor(t.sample_anchor),
+            })
+            .collect(),
+        time_series: dto
+            .time_series
+            .into_iter()
+            .map(|b| TimeBucketMetric {
+                bucket_label: b.bucket_label,
+                start_epoch_secs: b.start_epoch_secs,
+                bucket_width_secs: b.bucket_width_secs,
+                total_lines: b.total_lines,
+                error_lines: b.error_lines,
+                http_4xx: b.http_4xx,
+                http_5xx: b.http_5xx,
+                auth_failures: b.auth_failures,
+                security_hits: b.security_hits,
+                z_score: b.z_score,
+                is_spike: b.is_spike,
+                height_step: b.height_step,
+            })
+            .collect(),
+        blind_spots: dto
+            .blind_spots
+            .into_iter()
+            .map(|bs| BlindSpot {
+                path: bs.path,
+                stage: bs.stage,
+                reason: bs.reason,
+            })
+            .collect(),
+        notes: dto.notes,
+        forensic_brief: ForensicBrief {
+            markdown: dto.forensic_brief.markdown,
+            byte_len: dto.forensic_brief.byte_len,
+            estimated_tokens: dto.forensic_brief.estimated_tokens,
+            max_bytes_budget: dto.forensic_brief.max_bytes_budget,
+            included_alerts: dto.forensic_brief.included_alerts,
+            total_alerts: dto.forensic_brief.total_alerts,
+            quarantined_excerpts: dto.forensic_brief.quarantined_excerpts,
+            onnx_checks_run: dto.forensic_brief.onnx_checks_run,
+            truncated: dto.forensic_brief.truncated,
+        },
+    }
+}
+
+fn core_slice_window_to_dto(win: LogSliceWindow) -> LogSliceWindowDto {
+    LogSliceWindowDto {
+        source: win.source,
+        compressed_gzip: win.compressed_gzip,
+        remote_ssh_target: win.remote_ssh_target,
+        target_line: win.target_line,
+        target_byte_offset: win.target_byte_offset,
+        radius: win.radius,
+        used_fast_seek: win.used_fast_seek,
+        total_redactions: win.total_redactions,
+        prompt_injections_flagged: win.prompt_injections_flagged,
+        lines: win
+            .lines
+            .into_iter()
+            .map(|l: LogSliceLine| LogSliceLineDto {
+                line_number: l.line_number,
+                byte_offset: l.byte_offset,
+                content: l.content,
+                is_target: l.is_target,
+                truncated_line: l.truncated_line,
+                redactions_applied: l.redactions_applied,
+                prompt_injection_detected: l.prompt_injection_detected,
+                matched_signals: l.matched_signals,
+            })
+            .collect(),
+    }
+}
+
+fn build_optional_ssh_log_config(
+    ssh_target: Option<&str>,
+    ssh_port: Option<u16>,
+    ssh_key: Option<&str>,
+    known_hosts: Option<&str>,
+    strict_host_key: Option<bool>,
+    remote_max_bytes: Option<u64>,
+) -> Option<SshLogStreamConfig> {
+    let target = ssh_target.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut cfg = SshLogStreamConfig::new(target);
+    cfg.port = ssh_port.filter(|&p| p > 0);
+    cfg.identity_file = ssh_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_tilde_path);
+    cfg.known_hosts = known_hosts
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_tilde_path);
+    cfg.strict_host_key = strict_host_key.unwrap_or(false);
+    cfg.remote_max_bytes = remote_max_bytes.unwrap_or(DEFAULT_REMOTE_SSH_MAX_BYTES);
+    Some(cfg)
+}
+
+fn dedup_nonempty_paths(raw_lines: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in raw_lines.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn pick_log_files_blocking() -> Result<Vec<String>, String> {
+    let script = concat!(
+        "set chosenFiles to choose file with prompt \"VAegis — Select log file(s) (.log, .gz, .json — Read-Only)\" with multiple selections allowed\n",
+        "set outLines to {}\n",
+        "repeat with f in chosenFiles\n",
+        "  set end of outLines to POSIX path of f\n",
+        "end repeat\n",
+        "set AppleScript's text item delimiters to linefeed\n",
+        "return outLines as text"
+    );
+    let output = std::process::Command::new("osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|e| format!("Failed to open macOS multi-file picker: {e}"))?;
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(dedup_nonempty_paths(&stdout))
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("-128") || stderr.to_lowercase().contains("cancel") {
+            Ok(Vec::new())
+        } else {
+            Err(format!("File picker exited with error: {}", stderr.trim()))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_log_files_blocking() -> Result<Vec<String>, String> {
+    let script = concat!(
+        "Add-Type -AssemblyName System.Windows.Forms; ",
+        "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
+        "$d.Title = 'VAegis — Select log file(s) (Read-Only)'; ",
+        "$d.Multiselect = $true; ",
+        "$d.Filter = 'Log & Archive files (*.log;*.gz;*.json;*.jsonl;*.syslog;*.txt;*.out)|*.log;*.gz;*.json;*.jsonl;*.syslog;*.txt;*.out|All files (*.*)|*.*'; ",
+        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames | ForEach-Object { Write-Output $_ } }"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .map_err(|e| format!("Failed to open Windows multi-file picker: {e}"))?;
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(dedup_nonempty_paths(&stdout))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn pick_log_files_blocking() -> Result<Vec<String>, String> {
+    let prompt = "VAegis — Select log file(s) (Read-Only)";
+    for (bin, args) in [
+        (
+            "zenity",
+            vec![
+                "--file-selection".to_string(),
+                "--multiple".to_string(),
+                "--separator=\n".to_string(),
+                format!("--title={prompt}"),
+                "--file-filter=Log & Archive files | *.log *.gz *.json *.jsonl *.syslog *.txt *.out"
+                    .to_string(),
+                "--file-filter=All files | *".to_string(),
+            ],
+        ),
+        (
+            "kdialog",
+            vec![
+                "--getopenfilename".to_string(),
+                ".".to_string(),
+                "*.log *.gz *.json *.jsonl *.syslog *.txt *.out|Log & Archive files".to_string(),
+                "--multiple".to_string(),
+                "--separate-output".to_string(),
+                "--title".to_string(),
+                prompt.to_string(),
+            ],
+        ),
+    ] {
+        if let Ok(output) = std::process::Command::new(bin).args(&args).output() {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return Ok(dedup_nonempty_paths(&stdout));
+            }
+            return Ok(Vec::new());
+        }
+    }
+    Err("No native multi-file picker (zenity/kdialog) found. Enter log path(s) manually.".to_string())
+}
+
+pub fn analyze_log_files_impl<F>(
+    request: LogAnalyzeRequestDto,
+    mut on_progress: F,
+) -> Result<LogForensicsReportDto, String>
+where
+    F: FnMut(LogProgressEventDto),
+{
+    let ssh_cfg = build_optional_ssh_log_config(
+        request.ssh_target.as_deref(),
+        request.ssh_port,
+        request.ssh_key.as_deref(),
+        request.known_hosts.as_deref(),
+        request.strict_host_key,
+        request.remote_max_bytes,
+    );
+    let is_remote = ssh_cfg.is_some();
+
+    let mut clean_sources = Vec::new();
+    for raw in &request.sources {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_remote {
+            clean_sources.push(trimmed.to_string());
+        } else {
+            clean_sources.push(expand_tilde_path(trimmed).to_string_lossy().into_owned());
+        }
+    }
+    if clean_sources.is_empty() {
+        return Err("At least one log file path is required.".to_string());
+    }
+
+    let req_id = request
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "log-analyze-default".to_string());
+
+    let shared_cfg = load_shared_vaegis_config(None);
+    let profile = InferencePerfProfile::parse_str(&shared_cfg.perf_profile);
+    let brief_max_bytes = match profile {
+        InferencePerfProfile::LowRam => LOW_RAM_FORENSIC_BRIEF_MAX_BYTES,
+        InferencePerfProfile::Balanced | InferencePerfProfile::MaxSpeed => {
+            DEFAULT_FORENSIC_BRIEF_MAX_BYTES
+        }
+    };
+
+    let options = LogAnalyzeOptions {
+        format_hint: parse_log_format_hint(request.format_hint.as_deref()),
+        since: request
+            .since
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        until: request
+            .until
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        filter: request
+            .filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        top_n: request.top_n.unwrap_or(15).clamp(1, 100),
+        max_raw_bytes: request.max_raw_bytes.filter(|&v| v > 0),
+        max_decompressed_bytes: request
+            .max_decompressed_bytes
+            .unwrap_or(DEFAULT_MAX_DECOMPRESSED_BYTES),
+        allow_high_compression_ratio: request.allow_high_compression_ratio.unwrap_or(false),
+        force_text: request.force_text.unwrap_or(false),
+        truncate_at_limit: request.truncate_at_limit.unwrap_or(false),
+        brief_max_bytes,
+        ssh: ssh_cfg,
+        ..LogAnalyzeOptions::default()
+    };
+
+    // Load verified CPU ONNX Guard if present in vault (0 GB VRAM, never auto-downloads;
+    // falls back cleanly to deterministic regex guard when ONNX file is absent).
+    let (guard_engine, _, _) = get_or_load_cached_guard_engine(normalize_guard_threshold(None))?;
+
+    let cancel_guard = ActiveLogCancelGuard::install(req_id.clone());
+    let mut last_emit: Option<Instant> = None;
+    let throttle_interval = Duration::from_millis(100);
+
+    let report = core_analyze_log_files(
+        &clean_sources,
+        &options,
+        Some(guard_engine.as_ref()),
+        cancel_guard.flag(),
+        |prog: LogProgress| {
+            let now = Instant::now();
+            let should_emit = match last_emit {
+                None => true,
+                Some(prev) => now.duration_since(prev) >= throttle_interval,
+            };
+            if should_emit {
+                last_emit = Some(now);
+                on_progress(LogProgressEventDto {
+                    request_id: req_id.clone(),
+                    current_source: prog.current_source,
+                    file_index: prog.file_index,
+                    file_count: prog.file_count,
+                    bytes_read_disk: prog.bytes_read_disk,
+                    total_bytes_disk: prog.total_bytes_disk,
+                    bytes_read_uncompressed: prog.bytes_read_uncompressed,
+                    lines_processed: prog.lines_processed,
+                    alerts_found: prog.alerts_found,
+                    redactions_applied: prog.redactions_applied,
+                    quarantined_count: prog.quarantined_count,
+                    throughput_mb_per_sec: prog.throughput_mb_per_sec,
+                    elapsed_ms: prog.elapsed_ms,
+                    percent: prog.percent,
+                });
+            }
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Privacy-safe metadata-only audit trail entry: stream SHA-256 only, zero raw log bytes.
+    if let Some(audit_path) = local_audit_trail_path() {
+        let spike_count = report.time_series.iter().filter(|b| b.is_spike).count();
+        let _ = append_audit_entry(
+            &audit_path,
+            &AuditEventInput {
+                actor_mode: "desktop".to_string(),
+                action: "log_analyze".to_string(),
+                target_sha256: report.stream_sha256.clone(),
+                verdict_summary: format!(
+                    "log forensics analyzed {} source(s) (format={}, lines={}, alerts={}, spikes={}, remote={})",
+                    report.sources.len(),
+                    report.detected_format.as_label(),
+                    report.total_lines,
+                    report.alerts.len(),
+                    spike_count,
+                    report.remote_ssh_target.is_some()
+                ),
+                redaction_count: usize::try_from(report.secrets_redacted_count)
+                    .unwrap_or(usize::MAX),
+                net_tx_bytes: 0,
+            },
+        );
+    }
+
+    Ok(core_log_report_to_dto(report))
+}
+
+pub fn slice_log_window_impl(request: LogSliceRequestDto) -> Result<LogSliceWindowDto, String> {
+    let ssh_cfg = build_optional_ssh_log_config(
+        request.ssh_target.as_deref(),
+        request.ssh_port,
+        request.ssh_key.as_deref(),
+        request.known_hosts.as_deref(),
+        request.strict_host_key,
+        None,
+    );
+
+    let trimmed = request.source.trim();
+    if trimmed.is_empty() {
+        return Err("Log source path is required for slicing.".to_string());
+    }
+
+    let resolved_source = if let Some(ref cfg) = ssh_cfg {
+        let prefix = format!("{}:", cfg.target);
+        trimmed.strip_prefix(&prefix).unwrap_or(trimmed).to_string()
+    } else {
+        expand_tilde_path(trimmed).to_string_lossy().into_owned()
+    };
+
+    let (guard_engine, _, _) = get_or_load_cached_guard_engine(normalize_guard_threshold(None))?;
+    let radius = request.radius.unwrap_or(25).clamp(1, 200);
+    let redact = request.redact.unwrap_or(true);
+
+    let window = core_slice_log_window(
+        &resolved_source,
+        request.target_line,
+        request.byte_offset_hint,
+        radius,
+        redact,
+        Some(guard_engine.as_ref()),
+        ssh_cfg.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(core_slice_window_to_dto(window))
+}
+
+pub fn export_log_report_to_dir(
+    report: LogForensicsReportDto,
+    format: String,
+    file_name: String,
+    reports_dir: &Path,
+) -> Result<ExportReportResponse, String> {
+    let normalized_format = format.trim().to_ascii_lowercase();
+    let core_report = dto_to_core_log_report(report);
+
+    let payload_str = match normalized_format.as_str() {
+        "md" | "markdown" => render_log_report_markdown(&core_report),
+        "json" => serde_json::to_string_pretty(&core_report)
+            .map_err(|e| format!("failed to serialize log forensics JSON report: {e}"))?,
+        "sarif" => {
+            let verified_alerts = log_report_to_verified_alerts(&core_report);
+            let sarif_json =
+                export_sarif_with_blind_spots(&verified_alerts, &core_report.blind_spots);
+            serde_json::to_string_pretty(&sarif_json)
+                .map_err(|e| format!("failed to serialize log forensics SARIF JSON: {e}"))?
+        }
+        "html" => {
+            let summary = log_report_to_scan_summary(&core_report);
+            export_report_html(&summary)
+        }
+        _ => {
+            return Err(format!(
+                "unsupported log export format '{}': expected 'md', 'json', 'sarif', or 'html'",
+                format
+            ));
+        }
+    };
+
+    let safe_filename = sanitize_report_filename(&file_name, &normalized_format)?;
+    create_secure_dir_all(reports_dir)?;
+    let canonical_reports_dir = fs::canonicalize(reports_dir).map_err(|e| {
+        format!(
+            "failed to canonicalize reports dir '{}': {e}",
+            reports_dir.display()
+        )
+    })?;
+    let dest_path = canonical_reports_dir.join(&safe_filename);
+
+    if dest_path.parent() != Some(canonical_reports_dir.as_path())
+        || !dest_path.starts_with(&canonical_reports_dir)
+    {
+        return Err("resolved report path escaped canonical reports directory".to_string());
+    }
+    if let Ok(meta) = fs::symlink_metadata(&dest_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write report through symlink '{}'",
+                dest_path.display()
+            ));
+        }
+    }
+
+    let bytes = payload_str.as_bytes();
+    write_file_atomically(&dest_path, bytes)?;
+    let sha256 = hex::encode(Sha256::digest(bytes));
+
+    Ok(ExportReportResponse {
+        format: normalized_format,
+        output_path: dest_path.display().to_string(),
+        bytes_written: bytes.len(),
+        sha256,
+    })
+}
+
+pub fn export_log_report_impl(
+    report: LogForensicsReportDto,
+    format: String,
+    file_name: String,
+) -> Result<ExportReportResponse, String> {
+    let reports_dir = resolve_canonical_reports_dir()?;
+    export_log_report_to_dir(report, format, file_name, &reports_dir)
+}
+
+#[tauri::command]
+pub async fn pick_log_files() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(pick_log_files_blocking)
+        .await
+        .map_err(|e| format!("Multi-file log picker task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn analyze_log_files(
+    app: tauri::AppHandle,
+    request: LogAnalyzeRequestDto,
+) -> Result<LogForensicsReportDto, String> {
+    tokio::task::spawn_blocking(move || {
+        analyze_log_files_impl(request, |progress| {
+            let _ = app.emit("vaegis://log-progress", &progress);
+        })
+    })
+    .await
+    .map_err(|e| format!("Log forensics analysis task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn cancel_log_analysis(request_id: Option<String>) -> Result<bool, String> {
+    cancel_log_analysis_impl(request_id)
+}
+
+#[tauri::command]
+pub async fn slice_log_window(request: LogSliceRequestDto) -> Result<LogSliceWindowDto, String> {
+    tokio::task::spawn_blocking(move || slice_log_window_impl(request))
+        .await
+        .map_err(|e| format!("Log evidence slice task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn export_log_report(
+    report: LogForensicsReportDto,
+    format: String,
+    file_name: String,
+) -> Result<ExportReportResponse, String> {
+    tokio::task::spawn_blocking(move || export_log_report_impl(report, format, file_name))
+        .await
+        .map_err(|e| format!("Log report export task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7172,5 +8326,152 @@ mod tests {
             before_data_chat, after_data_chat,
             "zero chat files should ever be written to data dir"
         );
+    }
+
+    /// Pure-Rust minimal RFC 1952 gzip encoder using stored deflate blocks (zero extra crate deps).
+    fn encode_gzip_stored(payload: &[u8]) -> Vec<u8> {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in payload {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        crc = !crc;
+
+        let mut out = Vec::with_capacity(payload.len() + 32);
+        // Gzip header: ID1, ID2, CM=deflate, FLG=0, MTIME=0, XFL=0, OS=255
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+        // Stored deflate blocks (<= 65535 bytes each)
+        if payload.is_empty() {
+            out.push(0x01); // BFINAL=1, BTYPE=00
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(!0u16).to_le_bytes());
+        } else {
+            let chunks: Vec<&[u8]> = payload.chunks(65_535).collect();
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let is_last = idx + 1 == chunks.len();
+                out.push(if is_last { 0x01 } else { 0x00 });
+                let len = chunk.len() as u16;
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(!len).to_le_bytes());
+                out.extend_from_slice(chunk);
+            }
+        }
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn log_forensics_analyze_gzip_slice_and_export_roundtrip() {
+        let dir = tempdir().unwrap();
+        let gz_path = dir.path().join("nginx_access.log.gz");
+        let plain_path = dir.path().join("nginx_access.log");
+
+        let mut log_body = String::new();
+        for i in 0..12 {
+            log_body.push_str(&format!(
+                "203.0.113.42 - - [14/Dec/2026:10:00:{i:02} +0000] \"GET /api/users?id=1%20UNION%20SELECT%20password%20FROM%20users HTTP/1.1\" 500 512 \"-\" \"sqlmap/1.8\"\n"
+            ));
+        }
+        log_body.push_str(
+            "198.51.100.7 - - [14/Dec/2026:10:01:05 +0000] \"POST /login?token=AKIAIOSFODNN7EXAMPLE HTTP/1.1\" 200 128 \"-\" \"Mozilla/5.0\"\n",
+        );
+
+        fs::write(&plain_path, log_body.as_bytes()).unwrap();
+        fs::write(&gz_path, encode_gzip_stored(log_body.as_bytes())).unwrap();
+
+        let report = analyze_log_files_impl(
+            LogAnalyzeRequestDto {
+                sources: vec![gz_path.to_string_lossy().into_owned()],
+                request_id: Some("test-gz-1".to_string()),
+                ..LogAnalyzeRequestDto::default()
+            },
+            |_| {},
+        )
+        .expect("analyze_log_files_impl should stream synthetic .log.gz");
+
+        assert_eq!(report.compressed_gzip_sources, 1);
+        assert_eq!(report.total_lines, 13);
+        assert_eq!(report.net_tx_bytes, 0);
+        assert!(!report.stream_sha256.is_empty());
+        assert!(!report.alerts.is_empty(), "expected SQLi / secret alerts");
+        assert!(report.secrets_redacted_count >= 1);
+        assert!(!report.forensic_brief.markdown.contains("AKIAIOSFODNN7EXAMPLE"));
+
+        // Slice exact ±25L window on both plain (fast seek) and gzip sources.
+        let plain_slice = slice_log_window_impl(LogSliceRequestDto {
+            source: plain_path.to_string_lossy().into_owned(),
+            target_line: 13,
+            byte_offset_hint: None,
+            radius: Some(3),
+            redact: Some(true),
+            ..LogSliceRequestDto::default()
+        })
+        .expect("plain slice should succeed");
+        assert!(!plain_slice.compressed_gzip);
+        let target_row = plain_slice
+            .lines
+            .iter()
+            .find(|l| l.is_target)
+            .expect("target line 13 present");
+        assert_eq!(target_row.line_number, 13);
+        assert!(!target_row.content.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(plain_slice.total_redactions >= 1);
+
+        let gz_slice = slice_log_window_impl(LogSliceRequestDto {
+            source: gz_path.to_string_lossy().into_owned(),
+            target_line: 5,
+            byte_offset_hint: None,
+            radius: Some(2),
+            redact: Some(true),
+            ..LogSliceRequestDto::default()
+        })
+        .expect("gzip slice should succeed");
+        assert!(gz_slice.compressed_gzip);
+        assert!(gz_slice.lines.iter().any(|l| l.is_target && l.line_number == 5));
+
+        // Verify all 4 export formats (MD, JSON, SARIF, HTML) write safely to canonical dir.
+        let reports_dir = dir.path().join("reports");
+        for (fmt, name) in [
+            ("md", "log-report.md"),
+            ("json", "log-report.json"),
+            ("sarif", "log-report.sarif.json"),
+            ("html", "log-report.html"),
+        ] {
+            let exported = export_log_report_to_dir(
+                report.clone(),
+                fmt.to_string(),
+                name.to_string(),
+                &reports_dir,
+            )
+            .expect("log export should succeed");
+            assert!(exported.bytes_written > 0);
+            assert_eq!(exported.sha256.len(), 64);
+            assert!(Path::new(&exported.output_path).is_file());
+        }
+    }
+
+    #[test]
+    fn log_forensics_cancel_analysis_signals_active_flag() {
+        let guard = ActiveLogCancelGuard::install("req-cancel-test".to_string());
+        assert!(!guard.flag().load(Ordering::SeqCst));
+
+        // Non-matching request_id must not flip the flag.
+        let wrong = cancel_log_analysis_impl(Some("other-req".to_string())).unwrap();
+        assert!(!wrong);
+        assert!(!guard.flag().load(Ordering::SeqCst));
+
+        // Matching request_id flips the flag immediately.
+        let hit = cancel_log_analysis_impl(Some("req-cancel-test".to_string())).unwrap();
+        assert!(hit);
+        assert!(guard.flag().load(Ordering::SeqCst));
+
+        drop(guard);
+        // After drop, slot is cleared cleanly.
+        let after = cancel_log_analysis_impl(None).unwrap();
+        assert!(!after);
     }
 }

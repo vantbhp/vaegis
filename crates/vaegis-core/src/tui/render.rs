@@ -96,6 +96,7 @@ impl TuiApp {
             AlertSourceKind::IacConfig => COLOR_AMBER,
             AlertSourceKind::McpAgent => Color::LightMagenta,
             AlertSourceKind::LiveHarness => COLOR_EMERALD,
+            AlertSourceKind::LogForensics => Color::LightYellow,
             AlertSourceKind::StaticSast => Color::Cyan,
         }
     }
@@ -2439,26 +2440,37 @@ impl TuiApp {
         frame.render_widget(input_box, chunks[3]);
     }
 
+    /// Formats line counters into compact `N / X.XK / X.XM` text.
+    fn format_lines_compact(lines: u64) -> String {
+        if lines >= 1_000_000 {
+            format!("{:.1}M", lines as f64 / 1_000_000.0)
+        } else if lines >= 1_000 {
+            format!("{:.1}K", lines as f64 / 1_000.0)
+        } else {
+            lines.to_string()
+        }
+    }
+
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let width = area.width as usize;
         let nav_bar = if self.mode == TuiMode::Chat {
             if width >= 132 {
-                "[1/2/3] Mode [Enter] Send [Esc] Cancel/Scroll [i] Focus [Ctrl+L] Wipe RAM [Ctrl+R] RAG [Ctrl+P] Redact [Ctrl+G] Strict [Ctrl+X] Detach [?] Help [q] Quit"
+                "[1/2/3] Mode [L] Logs [Enter] Send [Esc] Cancel/Scroll [i] Focus [Ctrl+L] Wipe [Ctrl+R] RAG [Ctrl+P] Redact [Ctrl+G] Strict [?] Help [q] Quit"
             } else if width >= 92 {
-                "[1/2/3] Mode [Enter] Send [Esc] Scroll [Ctrl+L] Wipe [Ctrl+R] RAG [Ctrl+G] Strict [?] Help [q] Quit"
+                "[1/2/3] [L] Logs [Enter] Send [Esc] Scroll [Ctrl+L] Wipe [Ctrl+R] RAG [?] Help [q] Quit"
             } else {
                 "[1/2/3] [i] Type [Esc] Scroll [Ctrl+L] Wipe [?] Help [q] Quit"
             }
         } else if width >= 156 {
-            "[1/2/3] Mode [A] Ask 4B [F] Fleet [h] Host/SSH [v] View [Tab] Pane [Space] Freeze [/f] Filter [g] Guard [e] ±25L [r] Redact [t] Trace [c] Copy [m] Mute [x] Export [d] Doctor [R] Poll [s] Settings [?] Help [q] Quit"
+            "[1/2/3] Mode [A] Ask 4B [L] Logs [F] Fleet [h] Host/SSH [v] View [Tab] Pane [Space] Freeze [/f] Filter [g] Guard [e] ±25L [r] Redact [t] Trace [c] Copy [m] Mute [x] Export [d] Doctor [s] Settings [?] Help [q] Quit"
         } else if width >= 120 {
-            "[1/2/3] Mode [A] Ask 4B [F] Fleet [h] Host [v] View [Tab] Pane [/f] Filter [g] Guard [e] ±25L [t] Trace [m] Mute [x] Export [d] Doctor [s] Settings [?] Help [q] Quit"
+            "[1/2/3] [A] 4B [L] Logs [F] Fleet [h] Host [v] View [Tab] [/f] Filter [g] Guard [x] Export [d] Doctor [?] Help [q] Quit"
         } else if width >= 96 {
-            "[1/2/3] Mode [A] Ask 4B [F] Fleet [h] Host [v] View [Tab] Pane [/f] Filter [g] Guard [m] Mute [x] Export [d] Doctor [?] Help [q] Quit"
+            "[1/2/3] [A] 4B [L] Logs [F] Fleet [h] Host [Tab] [/f] Filter [g] Guard [x] Export [?] Help [q] Quit"
         } else if width >= 74 {
-            "[1/2/3] Mode [A] Ask 4B [F] Fleet [h] Host [v] View [Tab] Pane [g] Guard [s] Settings [?] Help [q] Quit"
+            "[1/2/3] [A] 4B [L] Logs [F] Fleet [h] Host [g] Guard [?] Help [q] Quit"
         } else {
-            "[1/2/3] [A] 4B [F] Fleet [h] Host [j/k] Nav [?] Help [q] Quit"
+            "[1/2/3] [A] 4B [L] Logs [h] Host [j/k] Nav [?] Help [q] Quit"
         };
 
         let is_vi = self.config.locale == "vi";
@@ -2498,9 +2510,26 @@ impl TuiApp {
             "Ready — Read-Only mode | Air-Gapped".to_string()
         };
 
+        let mut status_spans = Vec::new();
+        if self.log_forensics.scanning && self.log_forensics.backgrounded {
+            let badge = match self.log_forensics.progress.as_ref() {
+                Some(p) if p.percent.is_some() => format!(
+                    "[LOG SCAN {:.0}%] ",
+                    p.percent.unwrap_or(0.0).clamp(0.0, 100.0)
+                ),
+                Some(p) => format!(
+                    "[LOG SCAN {} lines] ",
+                    Self::format_lines_compact(p.lines_processed)
+                ),
+                None => "[LOG SCAN ...] ".to_string(),
+            };
+            status_spans.push(Span::styled(badge, self.style_fg_bold(COLOR_AMBER)));
+        }
+        status_spans.push(Span::styled(status, self.style_fg(Color::Cyan)));
+
         let footer = Paragraph::new(vec![
             Line::from(Span::styled(nav_bar, self.style_fg(COLOR_BORDER_DIM))),
-            Line::from(Span::styled(status, self.style_fg(Color::Cyan))),
+            Line::from(status_spans),
         ]);
         frame.render_widget(footer, area);
     }

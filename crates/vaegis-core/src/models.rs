@@ -174,6 +174,7 @@ pub enum AlertSourceKind {
     IacConfig,
     McpAgent,
     LiveHarness,
+    LogForensics,
 }
 
 impl AlertSourceKind {
@@ -184,6 +185,7 @@ impl AlertSourceKind {
             AlertSourceKind::IacConfig => "IAC",
             AlertSourceKind::McpAgent => "MCP",
             AlertSourceKind::LiveHarness => "LIVE",
+            AlertSourceKind::LogForensics => "LOGS",
         }
     }
 }

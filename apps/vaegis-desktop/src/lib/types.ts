@@ -11,19 +11,22 @@ export type NavTab =
   | "harness"
   | "knowledge"
   | "system"
-  | "chat";
+  | "chat"
+  | "logs";
 
 export type ViewStatus = "loading" | "empty" | "error" | "populated";
 
 export type AlertSeverity = "Critical" | "High" | "Medium" | "Low" | "Info";
 
-export type AlertSourceKind = "sast" | "deps" | "iac" | "mcp" | "live";
+export type AlertSourceKind = "sast" | "deps" | "iac" | "mcp" | "live" | "log";
 
 export type VaultModelCategory = "gguf" | "onnx" | "safetensors";
 
 export type ExportReportFormat = "sarif" | "html" | "md" | "sbom";
 
 export type HarnessExportFormat = "json" | "html";
+
+export type LogExportFormat = "md" | "json" | "sarif" | "html";
 
 export interface HardwareInfo {
   os: string;
@@ -1000,4 +1003,189 @@ export interface LocalChatSessionStatusDto {
   contextPercentUsed: number;
   attachedContextTitle: string | null;
   llmStatus: LocalLlmStatusResponse;
+}
+
+export interface LogAnalyzeRequestDto {
+  sources: string[];
+  requestId?: string | null;
+  formatHint?: string | null;
+  since?: string | null;
+  until?: string | null;
+  filter?: string | null;
+  topN?: number;
+  maxRawBytes?: number;
+  maxDecompressedBytes?: number;
+  allowHighCompressionRatio?: boolean;
+  forceText?: boolean;
+  truncateAtLimit?: boolean;
+  sshTarget?: string | null;
+  sshPort?: number | null;
+  sshKey?: string | null;
+  knownHosts?: string | null;
+  strictHostKey?: boolean;
+  remoteMaxBytes?: number;
+}
+
+export interface LogProgressEventDto {
+  requestId: string;
+  currentSource: string;
+  fileIndex: number;
+  fileCount: number;
+  bytesReadDisk: number;
+  totalBytesDisk: number | null;
+  bytesReadUncompressed: number;
+  linesProcessed: number;
+  alertsFound: number;
+  redactionsApplied: number;
+  quarantinedCount: number;
+  throughputMbPerSec: number;
+  elapsedMs: number;
+  percent: number | null;
+}
+
+export interface EvidenceAnchorDto {
+  filePath: string;
+  lineNumber: number;
+  byteOffset: number;
+  timestamp: string | null;
+  excerpt: string;
+  quarantined: boolean;
+}
+
+export interface LogAlertDto {
+  id: string;
+  ruleId: string;
+  category: string;
+  severity: AlertSeverity;
+  title: string;
+  summary: string;
+  count: number;
+  sourceEntity: string | null;
+  entityScope: string | null;
+  cweId: string;
+  mitreAttack: string | null;
+  complianceTags: string[];
+  firstSeen: string | null;
+  lastSeen: string | null;
+  anchors: EvidenceAnchorDto[];
+  suggestedContainmentCmd: string | null;
+}
+
+export interface LogTemplateClusterDto {
+  templateId: number;
+  pattern: string;
+  count: number;
+  isErrorLike: boolean;
+  sampleAnchor: EvidenceAnchorDto;
+}
+
+export interface TimeBucketMetricDto {
+  bucketLabel: string;
+  startEpochSecs: number | null;
+  bucketWidthSecs: number | null;
+  totalLines: number;
+  errorLines: number;
+  http4xx: number;
+  http5xx: number;
+  authFailures: number;
+  securityHits: number;
+  zScore: number;
+  isSpike: boolean;
+  heightStep: number;
+}
+
+export interface TopEntityStatDto {
+  value: string;
+  count: number;
+  scope: string | null;
+  extra: string | null;
+}
+
+export interface ForensicBriefDto {
+  markdown: string;
+  byteLen: number;
+  estimatedTokens: number;
+  maxBytesBudget: number;
+  includedAlerts: number;
+  totalAlerts: number;
+  quarantinedExcerpts: number;
+  onnxChecksRun: number;
+  truncated: boolean;
+}
+
+export interface LogForensicsReportDto {
+  sources: string[];
+  primarySource: string;
+  streamSha256: string;
+  diskBytesRead: number;
+  uncompressedBytesRead: number;
+  compressedGzipSources: number;
+  remoteSshTarget: string | null;
+  sshTxBytes: number;
+  sshRxBytes: number;
+  netTxBytes: number;
+  detectedFormat: string;
+  totalLines: number;
+  matchedLines: number;
+  parsedLines: number;
+  oversizedLinesTruncated: number;
+  invalidUtf8Lines: number;
+  nulEvasionLines: number;
+  cardinalityOverflowDetected: boolean;
+  truncatedByBudget: boolean;
+  secretsRedactedCount: number;
+  promptInjectionsDetected: number;
+  firstTimestamp: string | null;
+  lastTimestamp: string | null;
+  elapsedMs: number;
+  throughputMbPerSec: number;
+  linesPerSec: number;
+  alerts: LogAlertDto[];
+  topSourceIps: TopEntityStatDto[];
+  topPaths: TopEntityStatDto[];
+  topUsers: TopEntityStatDto[];
+  topDomains: TopEntityStatDto[];
+  statusCodeCounts: Record<string, number>;
+  templates: LogTemplateClusterDto[];
+  timeSeries: TimeBucketMetricDto[];
+  blindSpots: BlindSpotDto[];
+  notes: string[];
+  forensicBrief: ForensicBriefDto;
+}
+
+export interface LogSliceRequestDto {
+  source: string;
+  targetLine: number;
+  byteOffsetHint?: number | null;
+  radius?: number;
+  redact?: boolean;
+  sshTarget?: string | null;
+  sshPort?: number | null;
+  sshKey?: string | null;
+  knownHosts?: string | null;
+  strictHostKey?: boolean;
+}
+
+export interface LogSliceLineDto {
+  lineNumber: number;
+  byteOffset: number;
+  content: string;
+  isTarget: boolean;
+  truncatedLine: boolean;
+  redactionsApplied: number;
+  promptInjectionDetected: boolean;
+  matchedSignals: string[];
+}
+
+export interface LogSliceWindowDto {
+  source: string;
+  compressedGzip: boolean;
+  remoteSshTarget: string | null;
+  targetLine: number;
+  targetByteOffset: number | null;
+  radius: number;
+  usedFastSeek: boolean;
+  totalRedactions: number;
+  promptInjectionsFlagged: number;
+  lines: LogSliceLineDto[];
 }

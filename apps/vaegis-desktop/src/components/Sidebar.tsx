@@ -7,6 +7,7 @@ import {
   Network,
   Plug,
   ScanSearch,
+  ScrollText,
   Server,
   ShieldAlert,
 } from "lucide-react";
@@ -31,6 +32,7 @@ export const NAV_ITEMS: NavItemConfig[] = [
   { id: "knowledge", labelKey: "nav.knowledge", shortcutKey: "6", icon: BookOpen },
   { id: "system", labelKey: "nav.system", shortcutKey: "7", icon: Cpu },
   { id: "chat", labelKey: "nav.chat", shortcutKey: "8", icon: MessageSquare },
+  { id: "logs", labelKey: "nav.logs", shortcutKey: "9", icon: ScrollText },
 ];
 
 function formatNavShortcut(shortcutKey: string, osFamily: OsFamily): string {

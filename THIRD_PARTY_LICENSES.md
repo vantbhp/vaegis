@@ -1,6 +1,6 @@
 # VAegis Community Third-Party Software & AI Model Licenses (`THIRD_PARTY_LICENSES.md`)
 
-> **Generated Deterministically:** `2026-12-13` from real `cargo metadata --format-version 1` and `apps/vaegis-desktop/node_modules/.pnpm` manifests (zero fabricated entries).
+> **Generated Deterministically:** `2026-12-15` from real `cargo metadata --format-version 1` and `apps/vaegis-desktop/node_modules/.pnpm` manifests (zero fabricated entries).
 > **Workspaces Audited:** `Cargo.toml` (`vaegis-public`), `apps/vaegis-desktop/src-tauri/Cargo.toml`, and `apps/vaegis-desktop/package.json` (`pnpm-lock.yaml`).
 
 ---
@@ -9,9 +9,9 @@
 
 | Scope | Unique Third-Party Packages | GPL / AGPL / SSPL (Non-Permissive) | Pure MPL-2.0 (Unmodified) | Unicode-3.0 | CC-BY-4.0 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Rust Crates (`vaegis-public`: 423, `vaegis-desktop/src-tauri`: 679) | **696** | **0** | **6** | **19** | **0** |
+| Rust Crates (`vaegis-public`: 523, `vaegis-desktop/src-tauri`: 686) | **702** | **0** | **6** | **19** | **0** |
 | JavaScript / TypeScript (`apps/vaegis-desktop` pnpm store) | **26** | **0** | **2** | **0** | **0** |
-| **Total Audited Software Dependencies** | **722** | **0** | **8** | **19** | **0** |
+| **Total Audited Software Dependencies** | **728** | **0** | **8** | **19** | **0** |
 
 - **Strong Copyleft Gate (`GPL` / `AGPL` / `SSPL`):** **PASS (`0` runtime crates / `0` JS packages).**
 - **Permissive Election on Multi-Licensed Crates:** Where an upstream crate offers a multi-license choice including a weak-copyleft option, VAegis Community explicitly elects the permissive **MIT** or **Apache-2.0** license:
@@ -138,7 +138,7 @@ Verbatim upstream license texts and provenance metadata are archived in [`docs/l
 
 | Crate | Version | License | Workspaces | Repository |
 | :--- | :--- | :--- | :--- | :--- |
-| `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | vaegis-desktop/src-tauri | https://github.com/oyvindln/adler2 |
+| `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/oyvindln/adler2 |
 | `ahash` | `0.8.17` | `MIT OR Apache-2.0` | vaegis-desktop/src-tauri | https://github.com/tkaitchuck/ahash |
 | `aho-corasick` | `1.1.5` | `Unlicense OR MIT` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/BurntSushi/aho-corasick |
 | `alloc-no-stdlib` | `3.0.0` | `BSD-3-Clause` | vaegis-desktop/src-tauri | https://github.com/dropbox/rust-alloc-no-stdlib |
@@ -293,7 +293,7 @@ Verbatim upstream license texts and provenance metadata are archived in [`docs/l
 | `find-msvc-tools` | `0.1.18` | `MIT OR Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/rust-lang/cc-rs |
 | `finl_unicode` | `1.5.1` | `(MIT OR Apache-2.0) AND Unicode-DFS-2016` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/dahosek/finl_unicode |
 | `fixedbitset` | `0.4.2` | `MIT/Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/petgraph/fixedbitset |
-| `flate2` | `1.1.11` | `MIT OR Apache-2.0` | vaegis-desktop/src-tauri | https://github.com/rust-lang/flate2-rs |
+| `flate2` | `1.1.11` | `MIT OR Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/rust-lang/flate2-rs |
 | `fnv` | `1.0.7` | `Apache-2.0 / MIT` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/servo/rust-fnv |
 | `foldhash` | `0.1.5` | `Zlib` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/orlp/foldhash |
 | `foldhash` | `0.2.0` | `Zlib` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/orlp/foldhash |
@@ -437,7 +437,7 @@ Verbatim upstream license texts and provenance metadata are archived in [`docs/l
 | `mime` | `0.3.18` | `MIT OR Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/hyperium/mime |
 | `minimal-lexical` | `0.2.1` | `MIT/Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/Alexhuszagh/minimal-lexical |
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` | vaegis-desktop/src-tauri | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
-| `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | vaegis-desktop/src-tauri | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
+| `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | `mio` | `1.2.6` | `MIT` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/tokio-rs/mio |
 | `muda` | `0.22.2` | `Apache-2.0 OR MIT` | vaegis-desktop/src-tauri | https://github.com/tauri-apps/muda |
 | `murmurhash32` | `0.3.1` | `MIT` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/quickwit-inc/murmurhash32 |
@@ -619,7 +619,7 @@ Verbatim upstream license texts and provenance metadata are archived in [`docs/l
 | `signal-hook` | `0.3.18` | `Apache-2.0/MIT` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/vorner/signal-hook |
 | `signal-hook-mio` | `0.2.5` | `MIT OR Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/vorner/signal-hook |
 | `signal-hook-registry` | `1.4.9` | `MIT OR Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/vorner/signal-hook |
-| `simd-adler32` | `0.3.10` | `MIT` | vaegis-desktop/src-tauri | https://github.com/mcountryman/simd-adler32 |
+| `simd-adler32` | `0.3.10` | `MIT` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/mcountryman/simd-adler32 |
 | `simd_cesu8` | `1.2.1` | `Apache-2.0 OR MIT` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/seancroach/simd_cesu8 |
 | `simdutf8` | `0.1.5` | `MIT OR Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/rusticstuff/simdutf8 |
 | `siphasher` | `1.0.5` | `MIT OR Apache-2.0` | vaegis-desktop/src-tauri, vaegis-public | https://github.com/jedisct1/rust-siphash |

@@ -27,6 +27,7 @@ pub fn run() {
                     let _ = window.hide();
                 } else {
                     tray::stop_background_watch_on_exit();
+                    commands::cancel_active_log_analysis();
                     commands::shutdown_managed_local_llm();
                 }
             }
@@ -82,12 +83,18 @@ pub fn run() {
             commands::cancel_local_chat,
             commands::reset_local_chat_session,
             commands::get_local_chat_session_status,
+            commands::pick_log_files,
+            commands::analyze_log_files,
+            commands::cancel_log_analysis,
+            commands::slice_log_window,
+            commands::export_log_report,
         ])
         .build(tauri::generate_context!())
         .expect("error while building VAegis Community Desktop")
         .run(|_app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 tray::stop_background_watch_on_exit();
+                commands::cancel_active_log_analysis();
                 commands::shutdown_managed_local_llm();
             }
         });

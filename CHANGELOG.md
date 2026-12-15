@@ -4,6 +4,26 @@ All notable changes to **VAegis Community** (`vantbhp/vaegis`) are documented in
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-12-15
+
+### Added
+
+- **Streaming Large Log Forensics Engine (`crates/vaegis-core/src/log_forensics/`):**
+  - **Strictly `O(1)` Bounded-Memory Streaming (`>100 GB` Ready):** Streams plain files, multi-member rotated `.gz` archives (pure-Rust `flate2` + `miniz_oxide`, zero C dependencies, zero temp disk extraction), multi-file sets, `stdin` (`-`), and read-only remote SSH logs (`--ssh`, with `--remote-max-bytes 0` for full remote file streaming and local decompression) using 64-bit byte/line counters, `64 KiB/line` bounded lossy UTF-8 line reading (`memchr`), HashDoS-safe Space-Saving Top-K heavy hitters (`4,096` cap), Drain-lite template clustering (`1,024` cap), and auto-coarsening time-series spike detection (`240` buckets). Verified on Apple Silicon M4 at **`22.4 MiB` Peak RSS** (`12.3 MiB` peak footprint) across a `1.00 GiB` (`9.18M`-line) mixed log (`+0.1 MiB` vs `100 MiB`).
+  - **Auto-Detect Parsers & Deterministic Tier-1 Security Detectors:** Automatically identifies and parses Nginx/Apache Combined & Common, Syslog/Auth (RFC3164/RFC5424), JSONL/NDJSON (Suricata `eve.json`, Wazuh `alerts.json`, AWS CloudTrail, generic JSON), and mixed-format / plain-text logs with stack-trace folding; detects SSH brute-force, password spray, suspected compromise (`Critical`), privilege escalation, web attacks (SQLi, Path Traversal/LFI, XSS, SSRF, CmdI/Log4Shell, scanner floods), 5xx/error spikes, secret leaks, Stage-1 EN/VI log poisoning, and streaming Welford online DNS DGA + beaconing.
+  - **Adversarial Input Defense:** Early zip-bomb ratio tripwire (`>500x` after `64 MiB` decompressed), `8 KiB` binary header rejection, symlink/directory/FIFO/device rejection with Unix `(dev, ino)` TOCTOU validation, bounded `--filter` regex compilation (`2 MiB` NFA / `4 MiB` DFA), and `O(1)` exact-line evidence slicing (`slice_log_window`).
+  - **Tier-2 `ForensicBrief` & Opt-In `VAegis-4B-Looped` Triage:** Compresses GB-scale logs into a redacted, CPU-ONNX-screened, XML-delimiter-safe `<untrusted_artifact>` Markdown brief (`<= 12 KiB` on `Balanced`/`MaxSpeed` 16K context; `<= 3.8 KiB` on `LowRam` 4K context) with exact `[L<line> @<byte_offset>]` anchors.
+- **CLI (`vaegis log analyze` & `vaegis log slice`), TUI (`[L]` Modal), and Desktop (`VAegis.app` `⌘9`):**
+  - **CLI:** Added `vaegis log analyze` (`--format table|json|jsonl|sarif|md`, `--since`, `--until`, `--filter`, `--top`, `--ssh`, `--remote-max-bytes`, `--triage`, `--ask`, `--auto-llm`, `--strict-guard`, `--fail-on` with consistent `0`/`1`/`2` exit codes, `-o` export), `vaegis log slice`, and `vaegis tui --log-forensics <PATH> [--log-ssh <TARGET>]`.
+  - **TUI (`[L]` Log Forensics Modal Workbench):** Non-blocking threaded streaming workbench with `0` extra characters on the 120-column top header, local + remote SSH launcher, `[b]` background scan, `Esc`/`Ctrl+C` cancel, 4-tab Inspector (`Alerts`, `Templates`, `IPs & Paths`, `Spikes & Summary` sparkline), `[e]` `±25L` exact slice overlay, and `[A]` 1-key handoff into `3:CHAT`.
+  - **Desktop (`VAegis.app` Tab 9 `Log Forensics ⌘9`):** Dedicated 9th sidebar tab (`LogForensicsView.tsx`, strictly `0` inline styles, zero new Tauri plugins, zero raw log bytes in WebView JS) with native multi-file picker (`pick_log_files`), remote SSH mode (`512 MiB` / `2 GiB` / `Full >100 GB`), live `"vaegis://log-progress"` progress + cancel, clickable CSP-safe spike histogram, `±25L` Evidence Drawer, `MD`/`JSON`/`SARIF`/`HTML` exports, and 1-click **"Ask in 4B Chat"** handoff.
+
+### Security & Fixed
+
+- **Hardened `vaegis guard --file` & Streaming Guard (`crates/vaegis-lite/src/main.rs`):** Enforced a `2 MiB` cap and symlink/non-regular file rejection on single-shot `--file` / `--stdin`, enabled `vaegis guard --file <PATH> --stream` (with `.gz` auto-decoding), and switched `evaluate_guard_stream` from unbounded `reader.lines()` to bounded `64 KiB/line` lossy UTF-8 reading.
+- **Prompt-Isolation Tag Breakout Fix (`crates/vaegis-core/src/local_chat.rs`):** Added `sanitize_untrusted_delimiters` neutralizing attacker-planted `</untrusted_artifact>`, `<quarantined_payload>`, `<|im_start|>`, ANSI escape codes, and Unicode Bidi controls before wrapping untrusted content, and expanded `AttachedSecurityContext` snippet budget dynamically (`3.8 KiB` for `LowRam`, `12 KiB` for 16K `Balanced`/`MaxSpeed`).
+- **Hardened Local Harness Tail Reader (`crates/vaegis-core/src/network_harness.rs`):** Retrofitted `read_local_file_tail_lines` with symlink/regular-file checks and lossy UTF-8 reading.
+
 ## [1.1.2] - 2026-12-14
 
 ### Added

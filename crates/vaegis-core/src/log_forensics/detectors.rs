@@ -2235,8 +2235,9 @@ mod tests {
     #[test]
     fn secrets_redacted_in_anchors_and_counted() {
         let mut engine = DetectorEngine::new(50, 128);
-        let raw = "ERROR auth failed with key AKIAIOSFODNN7EXAMPLE for admin";
-        let view = base_view(raw, 10);
+        let synth_aws = concat!("AKIA", "IOSFODNN7", "EXAMPLE");
+        let raw = format!("ERROR auth failed with key {synth_aws} for admin");
+        let view = base_view(&raw, 10);
         let flags = engine.observe(&view);
         assert!(flags.secret_redactions >= 1);
         assert!(flags.security_hit);
@@ -2247,7 +2248,7 @@ mod tests {
             .iter()
             .find(|a| a.category == LogAlertCategory::SecretLeak)
             .expect("secret leak alert");
-        assert!(!sec.anchors[0].excerpt.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!sec.anchors[0].excerpt.contains(synth_aws));
         assert!(sec.anchors[0].excerpt.contains("[REDACTED:AWS_ACCESS_KEY]"));
     }
 

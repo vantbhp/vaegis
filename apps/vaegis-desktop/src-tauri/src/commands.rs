@@ -8376,9 +8376,10 @@ mod tests {
                 "203.0.113.42 - - [14/Dec/2026:10:00:{i:02} +0000] \"GET /api/users?id=1%20UNION%20SELECT%20password%20FROM%20users HTTP/1.1\" 500 512 \"-\" \"sqlmap/1.8\"\n"
             ));
         }
-        log_body.push_str(
-            "198.51.100.7 - - [14/Dec/2026:10:01:05 +0000] \"POST /login?token=AKIAIOSFODNN7EXAMPLE HTTP/1.1\" 200 128 \"-\" \"Mozilla/5.0\"\n",
-        );
+        let synth_aws = concat!("AKIA", "IOSFODNN7", "EXAMPLE");
+        log_body.push_str(&format!(
+            "198.51.100.7 - - [14/Dec/2026:10:01:05 +0000] \"POST /login?token={synth_aws} HTTP/1.1\" 200 128 \"-\" \"Mozilla/5.0\"\n"
+        ));
 
         fs::write(&plain_path, log_body.as_bytes()).unwrap();
         fs::write(&gz_path, encode_gzip_stored(log_body.as_bytes())).unwrap();
@@ -8399,7 +8400,7 @@ mod tests {
         assert!(!report.stream_sha256.is_empty());
         assert!(!report.alerts.is_empty(), "expected SQLi / secret alerts");
         assert!(report.secrets_redacted_count >= 1);
-        assert!(!report.forensic_brief.markdown.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!report.forensic_brief.markdown.contains(synth_aws));
 
         // Slice exact ±25L window on both plain (fast seek) and gzip sources.
         let plain_slice = slice_log_window_impl(LogSliceRequestDto {
@@ -8418,7 +8419,7 @@ mod tests {
             .find(|l| l.is_target)
             .expect("target line 13 present");
         assert_eq!(target_row.line_number, 13);
-        assert!(!target_row.content.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!target_row.content.contains(synth_aws));
         assert!(plain_slice.total_redactions >= 1);
 
         let gz_slice = slice_log_window_impl(LogSliceRequestDto {

@@ -3769,3 +3769,184 @@ textarea:focus-visible,
     grid-template-columns: 1fr;
   }
 }
+
+/* ==========================================================================
+   VAegis v1.1.4 Additions — Zero Inline Styles (Strict CSP style-src 'self')
+   ========================================================================== */
+
+.m-0 {
+  margin: 0;
+}
+
+.mt-xs {
+  margin-top: 4px;
+}
+
+.panel-subtitle-sm {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.panel-subtitle-xs {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.fleet-group-input {
+  width: 96px;
+}
+
+.fleet-row-selected {
+  background: rgba(0, 240, 255, 0.06);
+}
+
+/* MCP Runtime Firewall (Inline L7 AI-Client Guard) */
+.mcp-proxy-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.mcp-proxy-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mcp-proxy-snippet-box {
+  max-height: 240px;
+  overflow: auto;
+  margin: 0;
+}
+
+/* Unified Exposure Graph & Top-K Choke Points */
+.exposure-panel {
+  border-color: var(--accent-copper-border);
+}
+
+.exposure-metrics-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.exposure-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+}
+
+.exposure-metric-pill strong {
+  color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.exposure-path-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+}
+
+.exposure-node-chain {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-primary);
+  word-break: break-word;
+}
+
+/* Counter-AOF Category Badges (Log Forensics) */
+.badge-aof-canary {
+  background: rgba(220, 38, 38, 0.16);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+}
+
+.badge-aof-killchain {
+  background: rgba(234, 88, 12, 0.16);
+  border: 1px solid rgba(249, 115, 22, 0.45);
+  color: #fdba74;
+}
+
+.badge-aof-mutation {
+  background: rgba(217, 119, 6, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+}
+
+.badge-aof-cadence {
+  background: rgba(147, 51, 234, 0.16);
+  border: 1px solid rgba(192, 132, 252, 0.45);
+  color: #d8b4fe;
+}
+
+/* Passive Canaries & Tarpit Deception Collapsible Panel */
+.canary-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 128px;
+  gap: 10px;
+  align-items: end;
+}
+
+.canary-output-pre {
+  max-height: 220px;
+  overflow: auto;
+  margin: 0;
+}
+
+.canary-entry-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+}
+
+.canary-marker-text {
+  font-size: 11.5px;
+  word-break: break-all;
+  color: var(--ink-primary);
+}
+
+/* Cross-Host Fleet Correlation Alert Card */
+.fleet-corr-panel {
+  border-color: rgba(239, 68, 68, 0.42);
+  background: rgba(220, 38, 38, 0.05);
+}
+
+.fleet-corr-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+}
+
+.fleet-corr-cmd {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  word-break: break-all;
+}
+
+@media (max-width: 1080px) {
+  .mcp-proxy-grid,
+  .canary-form-grid {
+    grid-template-columns: 1fr;
+  }
+}

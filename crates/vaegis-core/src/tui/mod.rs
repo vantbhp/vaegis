@@ -2314,4 +2314,408 @@ mod tests {
             .iter()
             .any(|l| l.is_target && l.line_number == anchor.line_number));
     }
+
+    #[test]
+    fn exposure_graph_modal_key_g_builds_renders_tabs_empty_and_closes() {
+        use crate::fleet::{
+            FleetCorrelationFinding, FleetCorrelationKind, FleetHostEntry, FleetHostStatus,
+            FleetNodeReport, FleetReport,
+        };
+        use crate::log_forensics::{analyze_log_reader, LogAnalyzeOptions};
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicBool;
+
+        let mut app = TuiApp::new(
+            Tier::Enterprise,
+            sample_rich_static_alerts(),
+            sample_telemetry(),
+        )
+        .with_guard_mode(GuardEngineMode::OnnxCpu)
+        .with_harness_report(sample_harness_report());
+
+        // Attach a FleetReport with a cross-host correlation
+        let fleet_host = FleetHostEntry {
+            id: "prod-api-1".to_string(),
+            label: "prod-api-1".to_string(),
+            ssh_target: "ops@10.0.0.10".to_string(),
+            group: "prod".to_string(),
+            strict_host_key: true,
+            enabled: true,
+            log_file: None,
+        };
+        let fleet = FleetReport {
+            inspected_at: "2026-12-15T20:00:00Z".to_string(),
+            total_hosts: 2,
+            online_count: 1,
+            degraded_count: 1,
+            offline_count: 0,
+            total_findings: 1,
+            urgent_findings: 1,
+            total_security_updates: 2,
+            total_ssh_tx_bytes: 0,
+            telemetry_egress_bytes: 0,
+            elapsed_ms: 120.0,
+            nodes: vec![FleetNodeReport {
+                host: fleet_host.clone(),
+                status: FleetHostStatus::Degraded,
+                error: None,
+                elapsed_ms: 85.0,
+                report: Some(sample_harness_report()),
+            }],
+            correlations: vec![FleetCorrelationFinding {
+                id: "FLEET-CORR-001".to_string(),
+                kind: FleetCorrelationKind::CoordinatedMultiHostIp,
+                severity: Severity::Critical,
+                indicator: "198.51.100.77".to_string(),
+                affected_hosts: vec!["ops@10.0.0.10".to_string(), "ops@10.0.0.11".to_string()],
+                summary: "Coordinated attacker IP targeting 2 fleet hosts".to_string(),
+                mitre_attack: "T1110".to_string(),
+                suggested_containment_cmd: "sudo nft add element inet filter blocklist { 198.51.100.77 }".to_string(),
+            }],
+        };
+        app = app.with_fleet_report(vec![fleet_host], fleet);
+
+        // Attach a LogForensicReport with a Canary tripwire hit
+        let canary_marker = concat!("vaegis_cnry_", "01234567", "89abcdef", "01234567");
+        let log_payload = format!(
+            "203.0.113.55 - - [15/Dec/2026:12:00:01 +0000] \"GET /api/export?token={canary_marker} HTTP/1.1\" 403 128 \"-\" \"curl/8.0\"\n"
+        );
+        let mut log_opts = LogAnalyzeOptions::default();
+        log_opts.canary_markers.push(canary_marker.to_string());
+        let cancel = AtomicBool::new(false);
+        let log_report = analyze_log_reader(
+            Cursor::new(log_payload.into_bytes()),
+            "canary-access.log",
+            None,
+            &log_opts,
+            None,
+            &cancel,
+            |_| {},
+        )
+        .expect("log report with canary hit");
+        app.log_forensics.report = Some(Box::new(log_report));
+
+        // 1. Typing 'G' inside '/' filter input does NOT open ExposureGraph
+        app.handle_key(KeyCode::Char('/'));
+        app.handle_key(KeyCode::Char('G'));
+        assert_eq!(app.active_modal, ActiveModal::None);
+        assert_eq!(app.filter_query, "G");
+        app.handle_key(KeyCode::Esc); // clear filter
+
+        // 2. Lowercase 'g' still opens QuarantineInspector (zero collision with 'G')
+        app.handle_key(KeyCode::Char('g'));
+        assert!(matches!(
+            app.active_modal,
+            ActiveModal::QuarantineInspector { .. }
+        ));
+        app.handle_key(KeyCode::Esc);
+        assert_eq!(app.active_modal, ActiveModal::None);
+
+        // 3. Uppercase 'G' builds ExposureGraphReport and opens ActiveModal::ExposureGraph
+        app.handle_key(KeyCode::Char('G'));
+        assert_eq!(app.active_modal, ActiveModal::ExposureGraph);
+        assert_eq!(app.exposure_graph_tab, 0);
+        let report = app
+            .exposure_graph
+            .as_ref()
+            .expect("exposure_graph report must be built");
+        assert_eq!(report.net_tx_bytes, 0);
+        assert!(!report.nodes.is_empty());
+        assert!(!report.attack_paths.is_empty());
+        assert!(!report.choke_points.is_empty());
+
+        // 4. Render Tab 0 (Top Choke Points) on TestBackend::new(120, 32)
+        let tab0 = app.render_to_string(120, 32);
+        assert!(tab0.contains("EXPOSURE GRAPH & CHOKE POINTS [READ-ONLY | NET TX: 0 B]"));
+        assert!(tab0.contains("Nodes:"));
+        assert!(tab0.contains("Attack Paths:"));
+        assert!(tab0.contains("Entrypoints:"));
+        assert!(tab0.contains("Crown Jewels:"));
+        assert!(tab0.contains("Active Attackers:"));
+        assert!(tab0.contains("Rank"));
+        assert!(tab0.contains("Paths Broken"));
+        assert!(tab0.contains("Coverage %"));
+        assert!(tab0.contains("HITL Fix"));
+        assert!(tab0.contains("#1"));
+
+        // 5. Switch Tab 0 -> 1 -> 2 -> 0 via Tab and verify each tab renders cleanly
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.exposure_graph_tab, 1);
+        let tab1 = app.render_to_string(120, 32);
+        assert!(tab1.contains("PATH-001"));
+        assert!(tab1.contains("MITRE:"));
+
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.exposure_graph_tab, 2);
+        let tab2 = app.render_to_string(120, 32);
+        assert!(tab2.contains("INC-001"));
+        assert!(tab2.contains("Top Choke Pt"));
+
+        app.handle_key(KeyCode::Down);
+        assert_eq!(app.exposure_graph_scroll, 1);
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.exposure_graph_scroll, 0);
+
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.exposure_graph_tab, 0);
+
+        // 6. Close modal with Esc
+        app.handle_key(KeyCode::Esc);
+        assert_eq!(app.active_modal, ActiveModal::None);
+
+        // 7. Empty session renders explicit empty message and honors NO_COLOR on 120x32
+        let mut empty_app = TuiApp::new(Tier::Community, vec![], sample_telemetry())
+            .with_no_color(true);
+        empty_app.handle_key(KeyCode::Char('G'));
+        assert_eq!(empty_app.active_modal, ActiveModal::ExposureGraph);
+        let empty_frame = empty_app.render_to_string(120, 32);
+        assert!(empty_frame.contains(
+            "0 attack paths detected in current session — run a scan, inspect host/fleet, or [L] Log Forensics first"
+        ));
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| empty_app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                assert_eq!(buf[(x, y)].fg, Color::Reset);
+                assert_eq!(buf[(x, y)].bg, Color::Reset);
+            }
+        }
+    }
+
+    #[test]
+    fn footer_width_stays_within_120_cols_and_top_bar_untouched() {
+        let mut app = TuiApp::new(Tier::Enterprise, sample_alerts(), sample_telemetry())
+            .with_guard_mode(GuardEngineMode::OnnxCpu);
+
+        for mode in [TuiMode::Static, TuiMode::Live, TuiMode::Chat] {
+            app.mode = mode;
+            let frame = app.render_to_string(120, 32);
+            let top_bar = frame.lines().next().unwrap_or("");
+            assert!(
+                top_bar.trim_end().chars().count() <= 120,
+                "top bar must fit 120 cols in {:?}, got {}",
+                mode,
+                top_bar.trim_end().chars().count()
+            );
+            assert!(top_bar.contains("MODE: [1:LIVE(0) / 2:STATIC(2) / 3:CHAT]"));
+
+            let footer_nav = frame.lines().nth(30).unwrap_or("");
+            assert!(
+                footer_nav.trim_end().chars().count() <= 120,
+                "footer nav must stay <= 120 chars in {:?}, got {} ('{}')",
+                mode,
+                footer_nav.trim_end().chars().count(),
+                footer_nav.trim_end()
+            );
+            assert!(
+                footer_nav.contains("[G] Graph"),
+                "footer nav must include [G] Graph in {:?}: '{}'",
+                mode,
+                footer_nav
+            );
+            assert!(
+                footer_nav.contains("[L] Logs"),
+                "footer nav must keep [L] Logs in {:?}: '{}'",
+                mode,
+                footer_nav
+            );
+        }
+    }
+
+    #[test]
+    fn log_forensics_counter_aof_badges_and_fleet_correlations_render() {
+        use crate::fleet::{
+            FleetCorrelationFinding, FleetCorrelationKind, FleetHostEntry, FleetHostStatus,
+            FleetNodeReport, FleetReport,
+        };
+        use crate::log_forensics::{
+            EvidenceAnchor, ForensicBrief, LogAlert, LogAlertCategory, LogForensicReport,
+            LogFormat,
+        };
+        use std::collections::BTreeMap;
+
+        // 1. Verify all 4 Counter-AOF category badges render in [L] Log Forensics Alerts tab
+        let make_alert = |rule_id: &str, cat: LogAlertCategory, sev: Severity, title: &str| LogAlert {
+            id: format!("ALERT-{rule_id}"),
+            rule_id: rule_id.to_string(),
+            category: cat,
+            severity: sev,
+            title: title.to_string(),
+            summary: format!("Detected {title}"),
+            cwe_id: "CWE-200".to_string(),
+            mitre_attack: Some("T1190".to_string()),
+            compliance_tags: vec![],
+            source_entity: Some("203.0.113.88".to_string()),
+            entity_scope: Some("PUBLIC_INTERNET".to_string()),
+            first_seen: Some("2026-12-15T12:00:00Z".to_string()),
+            last_seen: Some("2026-12-15T12:00:05Z".to_string()),
+            count: 5,
+            suggested_containment_cmd: Some("sudo ufw deny from 203.0.113.88".to_string()),
+            anchors: vec![EvidenceAnchor {
+                file_path: "aof.log".to_string(),
+                line_number: 10,
+                byte_offset: 120,
+                timestamp: Some("2026-12-15T12:00:00Z".to_string()),
+                excerpt: "GET /probe HTTP/1.1 403".to_string(),
+                quarantined: false,
+            }],
+        };
+
+        let log_rep = LogForensicReport {
+            sources: vec!["aof.log".to_string()],
+            primary_source: "aof.log".to_string(),
+            remote_ssh_target: None,
+            detected_format: LogFormat::NginxApacheCombined,
+            total_lines: 500,
+            matched_lines: 500,
+            parsed_lines: 500,
+            oversized_lines_truncated: 0,
+            invalid_utf8_lines: 0,
+            nul_evasion_lines: 0,
+            cardinality_overflow_detected: false,
+            disk_bytes_read: 64_000,
+            uncompressed_bytes_read: 64_000,
+            compressed_gzip_sources: 0,
+            elapsed_ms: 12.0,
+            throughput_mb_per_sec: 120.0,
+            lines_per_sec: 41_666.0,
+            net_tx_bytes: 0,
+            ssh_tx_bytes: 0,
+            ssh_rx_bytes: 0,
+            stream_sha256: "0".repeat(64),
+            first_timestamp: None,
+            last_timestamp: None,
+            secrets_redacted_count: 0,
+            prompt_injections_detected: 0,
+            alerts: vec![
+                make_alert("VAEGIS-LOG-CANARY-001", LogAlertCategory::CanaryTripwire, Severity::Critical, "Canary hit"),
+                make_alert("VAEGIS-LOG-KC-001", LogAlertCategory::KillChainProgression, Severity::Critical, "Multi-stage kill chain"),
+                make_alert("VAEGIS-LOG-MUT-001", LogAlertCategory::IterativePayloadMutation, Severity::High, "Iterative payload mutation"),
+                make_alert("VAEGIS-LOG-CAD-001", LogAlertCategory::MachineCadenceBurst, Severity::Medium, "Machine-speed cadence burst"),
+            ],
+            templates: vec![],
+            top_source_ips: vec![],
+            top_paths: vec![],
+            top_users: vec![],
+            top_domains: vec![],
+            status_code_counts: BTreeMap::new(),
+            time_series: vec![],
+            blind_spots: vec![],
+            notes: vec![],
+            truncated_by_budget: false,
+            forensic_brief: ForensicBrief {
+                markdown: "# Brief".to_string(),
+                byte_len: 7,
+                estimated_tokens: 2,
+                max_bytes_budget: 12_288,
+                included_alerts: 4,
+                total_alerts: 4,
+                onnx_checks_run: 0,
+                quarantined_excerpts: 0,
+                truncated: false,
+            },
+        };
+
+        let mut app = TuiApp::new(Tier::Enterprise, sample_alerts(), sample_telemetry());
+        app.log_forensics.report = Some(Box::new(log_rep));
+        app.log_forensics.editing_launcher = false;
+        app.set_modal(ActiveModal::LogForensics);
+        let log_frame = app.render_to_string(120, 36);
+        assert!(log_frame.contains("[CANARY]"));
+        assert!(log_frame.contains("[KILLCHAIN]"));
+        assert!(log_frame.contains("[MUTATION]"));
+        assert!(log_frame.contains("[CADENCE]"));
+        app.handle_key(KeyCode::Esc);
+
+        // 2. Verify Fleet Correlations banner + max 3 lines in 1:LIVE Fleet View
+        let host = FleetHostEntry {
+            id: "node-1".to_string(),
+            label: "node-1".to_string(),
+            ssh_target: "ops@10.0.0.1".to_string(),
+            group: "prod".to_string(),
+            strict_host_key: true,
+            enabled: true,
+            log_file: None,
+        };
+        let fleet = FleetReport {
+            inspected_at: "2026-12-15T12:10:00Z".to_string(),
+            total_hosts: 3,
+            online_count: 2,
+            degraded_count: 1,
+            offline_count: 0,
+            total_findings: 4,
+            urgent_findings: 2,
+            total_security_updates: 0,
+            total_ssh_tx_bytes: 0,
+            telemetry_egress_bytes: 0,
+            elapsed_ms: 210.0,
+            nodes: vec![FleetNodeReport {
+                host: host.clone(),
+                status: FleetHostStatus::Degraded,
+                error: None,
+                elapsed_ms: 50.0,
+                report: Some(sample_harness_report()),
+            }],
+            correlations: vec![
+                FleetCorrelationFinding {
+                    id: "CORR-1".to_string(),
+                    kind: FleetCorrelationKind::CoordinatedMultiHostIp,
+                    severity: Severity::Critical,
+                    indicator: "198.51.100.77".to_string(),
+                    affected_hosts: vec!["node-1".to_string(), "node-2".to_string(), "node-3".to_string()],
+                    summary: "IP hitting 3 hosts".to_string(),
+                    mitre_attack: "T1110".to_string(),
+                    suggested_containment_cmd: "ufw deny from 198.51.100.77".to_string(),
+                },
+                FleetCorrelationFinding {
+                    id: "CORR-2".to_string(),
+                    kind: FleetCorrelationKind::SharedC2OrDgaDomain,
+                    severity: Severity::High,
+                    indicator: "c2-beacon.example.invalid".to_string(),
+                    affected_hosts: vec!["node-1".to_string(), "node-2".to_string()],
+                    summary: "Shared C2 domain".to_string(),
+                    mitre_attack: "T1071.004".to_string(),
+                    suggested_containment_cmd: "sinkhole domain".to_string(),
+                },
+                FleetCorrelationFinding {
+                    id: "CORR-3".to_string(),
+                    kind: FleetCorrelationKind::LateralSshPivot,
+                    severity: Severity::Critical,
+                    indicator: "10.0.0.1".to_string(),
+                    affected_hosts: vec!["node-1".to_string(), "node-2".to_string()],
+                    summary: "Lateral SSH pivot".to_string(),
+                    mitre_attack: "T1021.004".to_string(),
+                    suggested_containment_cmd: "audit ssh keys".to_string(),
+                },
+                FleetCorrelationFinding {
+                    id: "CORR-4".to_string(),
+                    kind: FleetCorrelationKind::SharedSuspiciousBinaryHash,
+                    severity: Severity::High,
+                    indicator: "overflow-fourth-indicator-hidden".to_string(),
+                    affected_hosts: vec!["node-2".to_string(), "node-3".to_string()],
+                    summary: "Fourth correlation should be capped".to_string(),
+                    mitre_attack: "T1105".to_string(),
+                    suggested_containment_cmd: "quarantine binary".to_string(),
+                },
+            ],
+        };
+        let mut fleet_app = TuiApp::new(Tier::Enterprise, vec![], sample_telemetry())
+            .with_fleet_report(vec![host], fleet);
+        let fleet_frame = fleet_app.render_to_string(140, 36);
+        assert!(fleet_frame.contains("[CORRELATIONS: 4 cross-host campaign(s)]"));
+        assert!(fleet_frame.contains("COORDINATED_MULTI_HOST_IP"));
+        assert!(fleet_frame.contains("198.51.100.77"));
+        assert!(fleet_frame.contains("3 host(s)"));
+        assert!(fleet_frame.contains("T1110"));
+        assert!(fleet_frame.contains("SHARED_C2_OR_DGA_DOMAIN"));
+        assert!(fleet_frame.contains("c2-beacon.example.invalid"));
+        assert!(fleet_frame.contains("LATERAL_SSH_PIVOT"));
+        assert!(fleet_frame.contains("T1021.004"));
+        assert!(
+            !fleet_frame.contains("overflow-fourth-indicator-hidden"),
+            "Fleet view should list at most 3 correlation lines"
+        );
+    }
 }

@@ -58,6 +58,16 @@ impl PlatformPaths {
         self.config_dir.join("fleet.toml")
     }
 
+    /// Canonical local canary/honeytoken tripwire registry (`canaries.json`, `0o600`).
+    pub fn canary_registry_path(&self) -> PathBuf {
+        self.data_dir.join("canaries.json")
+    }
+
+    /// Canonical cryptographic SHA-256 MCP tool-schema pin ledger (`mcp_schema_pins.json`, `0o600`).
+    pub fn mcp_pin_registry_path(&self) -> PathBuf {
+        self.data_dir.join("mcp_schema_pins.json")
+    }
+
     /// Canonical PID file for opt-in managed local loopback `llama-server`.
     pub fn llm_pid_file_path(&self) -> PathBuf {
         self.data_dir.join("llm_server.pid")

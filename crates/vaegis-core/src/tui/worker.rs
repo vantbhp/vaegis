@@ -6,6 +6,7 @@
 //! - Optionally polls live host/network harness checks when `LiveWatchConfig` is attached.
 //! - Shuts down cleanly on `Drop` via `WorkerCommand::Shutdown`.
 
+use crate::canary::active_canary_markers;
 use crate::fleet::{run_fleet_harness, FleetHostEntry, FleetReport};
 use crate::guard_deterministic::{DeterministicScanner, ScanOptions};
 use crate::guard_onnx::{
@@ -21,7 +22,7 @@ use crate::log_forensics::{
 };
 use crate::models::{ScanSummary, Tier};
 use crate::network_harness::{run_harness, HarnessConfig, HarnessReport};
-use crate::paths::discover_local_models;
+use crate::paths::{default_platform_paths, discover_local_models};
 use crate::rag_offline::{default_vn_compliance_docs, OfflineRagIndex};
 use crate::runtime::probe_local_llm_health;
 use std::path::PathBuf;
@@ -445,7 +446,7 @@ fn worker_loop(
             }
             Ok(WorkerCommand::AnalyzeLargeLog {
                 sources,
-                options,
+                mut options,
                 guard_model_path,
                 cancel,
             }) => {
@@ -454,6 +455,14 @@ fn worker_loop(
                 let spawn_res = thread::Builder::new()
                     .name("vaegis-tui-log-scan".to_string())
                     .spawn(move || {
+                        let paths = default_platform_paths();
+                        if let Ok(markers) = active_canary_markers(&paths.canary_registry_path()) {
+                            for marker in markers {
+                                if !options.canary_markers.contains(&marker) {
+                                    options.canary_markers.push(marker);
+                                }
+                            }
+                        }
                         let fallback_engine = if guard_arc.is_none() {
                             resolve_optional_guard_engine(guard_model_path)
                         } else {

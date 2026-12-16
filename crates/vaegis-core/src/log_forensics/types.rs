@@ -134,6 +134,14 @@ pub enum LogAlertCategory {
     LogPoisoning,
     DgaDomain,
     DnsBeaconing,
+    /// Machine-speed automated burst or sub-5s / 2-25s AOF cadence (e.g. ARTEX/PentAGI).
+    MachineCadenceBurst,
+    /// Rapid 4xx/5xx/WAF block followed by structurally mutated payloads on the same endpoint.
+    IterativePayloadMutation,
+    /// Multi-stage attack progression (Recon -> Probe -> Exploit -> PrivEsc/LOLBin -> Lateral/Exfil).
+    KillChainProgression,
+    /// Zero-false-positive detection of a registered canary token, decoy route, or Unicode trap.
+    CanaryTripwire,
 }
 
 impl LogAlertCategory {
@@ -153,6 +161,10 @@ impl LogAlertCategory {
             LogAlertCategory::LogPoisoning => "LOG_POISONING",
             LogAlertCategory::DgaDomain => "DGA_DOMAIN",
             LogAlertCategory::DnsBeaconing => "DNS_BEACONING",
+            LogAlertCategory::MachineCadenceBurst => "MACHINE_CADENCE_BURST",
+            LogAlertCategory::IterativePayloadMutation => "ITERATIVE_PAYLOAD_MUTATION",
+            LogAlertCategory::KillChainProgression => "KILL_CHAIN_PROGRESSION",
+            LogAlertCategory::CanaryTripwire => "CANARY_TRIPWIRE",
         }
     }
 }
@@ -369,6 +381,10 @@ pub struct LogAnalyzeOptions {
     /// Optional remote read-only SSH streaming target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshLogStreamConfig>,
+    /// Optional registered canary/honeytoken markers (tokens, decoy routes, Unicode markers)
+    /// matched with zero-FP Critical priority during streaming analysis.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canary_markers: Vec<String>,
 }
 
 fn default_top_n() -> usize {
@@ -424,6 +440,7 @@ impl Default for LogAnalyzeOptions {
             brief_max_bytes: DEFAULT_FORENSIC_BRIEF_MAX_BYTES,
             progress_interval_lines: 16_384,
             ssh: None,
+            canary_markers: Vec::new(),
         }
     }
 }

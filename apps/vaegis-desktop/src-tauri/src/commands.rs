@@ -31,16 +31,26 @@ use tantivy::{
 };
 use tauri::Emitter;
 use vaegis_core::{
-    append_audit_entry,
+    active_canary_markers, append_audit_entry,
     audit_log::{read_audit_entries, AuditLogEntry},
     baseline::{
         active_baseline_fingerprints, canonical_rule_id,
         compute_alert_fingerprint as core_compute_alert_fingerprint, is_entry_active, load_baseline,
         remove_baseline_entry, upsert_baseline_entry, BaselineEntry, BaselineTtl,
     },
+    canary::{
+        emit_caddy_tarpit_config, emit_canary_bundle, emit_canary_entry, emit_nginx_tarpit_config,
+        load_canary_registry, register_canary, remove_canary, CanaryEntry, CanaryKind,
+        CanaryRegistry, DEFAULT_TARPIT_MAX_CONNS_PER_IP,
+    },
     compute_file_sha256, compute_fit_plan, default_vn_compliance_docs,
     deps_audit::{audit_dependencies, export_cyclonedx_sbom, DepsAuditReport},
     doctor_check, export_report_html, export_sarif, export_sarif_with_blind_spots,
+    exposure_graph::{
+        render_exposure_graph_markdown, ExposureGraphBuilder, ExposureGraphReport,
+        DEFAULT_TOP_K_CHOKE_POINTS,
+    },
+    fleet::{FleetCorrelationFinding, FleetNodeReport, FleetReport},
     generate_vps_ro_setup_script,
     generate_watch_cli_command, generate_watch_systemd_unit,
     guard_deterministic::{apply_crown_jewel_policy, sort_alerts_by_priority},
@@ -63,6 +73,9 @@ use vaegis_core::{
         apply_install_vaegis_mcp, audit_mcp_and_agent_configs,
         audit_mcp_and_agent_configs_with_policy, discover_local_ide_mcp_configs,
         preview_install_vaegis_mcp, DiscoveredIdeMcp,
+    },
+    mcp_proxy::{
+        generate_mcp_proxy_wrapper_snippet, load_mcp_schema_pins, McpProxyMode, McpToolPin,
     },
     models::{AlertSourceKind, BlindSpot, RedactionHitSummary},
     paths::{default_platform_paths, discover_local_models, read_file_context, FileContextWindow},
@@ -305,6 +318,173 @@ pub struct McpInstallResultDto {
     pub backup_path: Option<String>,
     pub installed: bool,
     pub unified_diff: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolPinDto {
+    pub server_id: String,
+    pub tool_name: String,
+    pub schema_sha256: String,
+    pub first_seen_utc: String,
+    pub last_verified_utc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProxyShieldInfoDto {
+    pub pin_store_path: String,
+    pub pinned_tools: Vec<McpToolPinDto>,
+    pub wrapper_snippet_json: String,
+    pub net_tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanaryEntryDto {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub marker: String,
+    pub decoy_payload: String,
+    pub placement_hint: String,
+    pub created_at: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanaryRegistryDto {
+    pub registry_path: String,
+    pub entries: Vec<CanaryEntryDto>,
+    pub active_marker_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmitCanaryPackResponse {
+    pub kind: String,
+    pub label: String,
+    pub registered: bool,
+    pub entries: Vec<CanaryEntryDto>,
+    pub nginx_tarpit_snippet: Option<String>,
+    pub caddy_tarpit_snippet: Option<String>,
+    pub passive_only_notice: String,
+    pub registry: CanaryRegistryDto,
+    pub net_tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposureEntityNodeDto {
+    pub id: String,
+    pub kind: String,
+    pub badge: String,
+    pub label: String,
+    pub severity: String,
+    pub crown_jewel: bool,
+    pub is_cisa_kev: bool,
+    pub source_anchors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposureCausalEdgeDto {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub stage_label: String,
+    pub weight: u32,
+    pub evidence_rule_id: String,
+    pub rationale: String,
+    pub mitre_attack: Option<String>,
+    pub remediation_hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposureAttackPathDto {
+    pub id: String,
+    pub entry_node_id: String,
+    pub target_node_id: String,
+    pub node_ids: Vec<String>,
+    pub edge_rules: Vec<String>,
+    pub risk_score: u32,
+    pub severity: String,
+    pub summary: String,
+    pub mitre_chain: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposureChokePointDto {
+    pub rank: usize,
+    pub node_id: String,
+    pub label: String,
+    pub kind: String,
+    pub paths_broken: usize,
+    pub total_risk_reduced: u32,
+    pub coverage_pct: f32,
+    pub primary_rule_id: String,
+    pub recommended_fix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposureIncidentCaseDto {
+    pub case_id: String,
+    pub title: String,
+    pub severity: String,
+    pub stages_observed: Vec<String>,
+    pub affected_nodes: Vec<String>,
+    pub attack_path_ids: Vec<String>,
+    pub top_choke_point: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposureGraphReportDto {
+    pub generated_at: String,
+    pub workspace_or_scope: String,
+    pub nodes: Vec<ExposureEntityNodeDto>,
+    pub edges: Vec<ExposureCausalEdgeDto>,
+    pub attack_paths: Vec<ExposureAttackPathDto>,
+    pub choke_points: Vec<ExposureChokePointDto>,
+    pub incident_cases: Vec<ExposureIncidentCaseDto>,
+    pub external_entrypoints: usize,
+    pub crown_jewels: usize,
+    pub active_attacker_signals: usize,
+    pub net_tx_bytes: u64,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetCorrelationDto {
+    pub id: String,
+    pub kind: String,
+    pub severity: String,
+    pub indicator: String,
+    pub affected_hosts: Vec<String>,
+    pub summary: String,
+    pub mitre_attack: String,
+    pub suggested_containment_cmd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FleetReportDto {
+    pub inspected_at: String,
+    pub total_hosts: usize,
+    pub online_count: usize,
+    pub degraded_count: usize,
+    pub offline_count: usize,
+    pub total_findings: usize,
+    pub urgent_findings: usize,
+    pub total_security_updates: usize,
+    pub total_ssh_tx_bytes: u64,
+    pub telemetry_egress_bytes: u64,
+    pub elapsed_ms: f64,
+    pub nodes: Vec<FleetNodeReport>,
+    pub correlations: Vec<FleetCorrelationDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1136,6 +1316,8 @@ fn source_kind_to_str(kind: AlertSourceKind) -> &'static str {
         AlertSourceKind::McpAgent => "mcp",
         AlertSourceKind::LiveHarness => "live",
         AlertSourceKind::LogForensics => "log",
+        AlertSourceKind::CanaryTripwire => "canary",
+        AlertSourceKind::ExposureGraph => "exposure",
     }
 }
 
@@ -1146,6 +1328,8 @@ fn parse_source_kind(raw: &str) -> AlertSourceKind {
         "mcp" | "mcp_agent" => AlertSourceKind::McpAgent,
         "live" | "live_harness" => AlertSourceKind::LiveHarness,
         "log" | "log_forensics" => AlertSourceKind::LogForensics,
+        "canary" | "canary_tripwire" => AlertSourceKind::CanaryTripwire,
+        "exposure" | "exposure_graph" => AlertSourceKind::ExposureGraph,
         _ => AlertSourceKind::StaticSast,
     }
 }
@@ -3626,12 +3810,55 @@ pub fn import_ssh_config_hosts() -> Result<Vec<vaegis_core::FleetHostEntry>, Str
     Ok(inv.hosts)
 }
 
+fn fleet_correlation_to_dto(finding: FleetCorrelationFinding) -> FleetCorrelationDto {
+    let kind = match finding.kind {
+        vaegis_core::FleetCorrelationKind::CoordinatedMultiHostIp => "coordinated_multi_host_ip",
+        vaegis_core::FleetCorrelationKind::SharedSuspiciousBinaryHash => {
+            "shared_suspicious_binary_hash"
+        }
+        vaegis_core::FleetCorrelationKind::SharedC2OrDgaDomain => "shared_c2_or_dga_domain",
+        vaegis_core::FleetCorrelationKind::LateralSshPivot => "lateral_ssh_pivot",
+    };
+    FleetCorrelationDto {
+        id: finding.id,
+        kind: kind.to_string(),
+        severity: severity_to_title_case(finding.severity).to_string(),
+        indicator: finding.indicator,
+        affected_hosts: finding.affected_hosts,
+        summary: finding.summary,
+        mitre_attack: finding.mitre_attack,
+        suggested_containment_cmd: finding.suggested_containment_cmd,
+    }
+}
+
+pub fn fleet_report_to_dto(report: FleetReport) -> FleetReportDto {
+    FleetReportDto {
+        inspected_at: report.inspected_at,
+        total_hosts: report.total_hosts,
+        online_count: report.online_count,
+        degraded_count: report.degraded_count,
+        offline_count: report.offline_count,
+        total_findings: report.total_findings,
+        urgent_findings: report.urgent_findings,
+        total_security_updates: report.total_security_updates,
+        total_ssh_tx_bytes: report.total_ssh_tx_bytes,
+        telemetry_egress_bytes: report.telemetry_egress_bytes,
+        elapsed_ms: report.elapsed_ms,
+        nodes: report.nodes,
+        correlations: report
+            .correlations
+            .into_iter()
+            .map(fleet_correlation_to_dto)
+            .collect(),
+    }
+}
+
 #[tauri::command]
 pub async fn run_fleet_harness_cmd(
     group: Option<String>,
     concurrency: Option<usize>,
     timeout_secs: Option<u64>,
-) -> Result<vaegis_core::FleetReport, String> {
+) -> Result<FleetReportDto, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let paths = vaegis_core::default_platform_paths();
         let fleet_path = paths.fleet_file_path();
@@ -3664,7 +3891,7 @@ pub async fn run_fleet_harness_cmd(
             timeout_secs.unwrap_or(15),
             None,
         );
-        Ok(report)
+        Ok(fleet_report_to_dto(report))
     })
     .await
     .map_err(|e| format!("Fleet harness task failed: {e}"))?
@@ -6405,6 +6632,10 @@ fn log_alert_category_to_str(cat: LogAlertCategory) -> &'static str {
         LogAlertCategory::LogPoisoning => "log_poisoning",
         LogAlertCategory::DgaDomain => "dga_domain",
         LogAlertCategory::DnsBeaconing => "dns_beaconing",
+        LogAlertCategory::MachineCadenceBurst => "machine_cadence_burst",
+        LogAlertCategory::IterativePayloadMutation => "iterative_payload_mutation",
+        LogAlertCategory::KillChainProgression => "kill_chain_progression",
+        LogAlertCategory::CanaryTripwire => "canary_tripwire",
     }
 }
 
@@ -6424,6 +6655,10 @@ fn parse_log_alert_category(raw: &str) -> LogAlertCategory {
         "log_poisoning" => LogAlertCategory::LogPoisoning,
         "dga_domain" => LogAlertCategory::DgaDomain,
         "dns_beaconing" => LogAlertCategory::DnsBeaconing,
+        "machine_cadence_burst" => LogAlertCategory::MachineCadenceBurst,
+        "iterative_payload_mutation" => LogAlertCategory::IterativePayloadMutation,
+        "kill_chain_progression" => LogAlertCategory::KillChainProgression,
+        "canary_tripwire" => LogAlertCategory::CanaryTripwire,
         _ => LogAlertCategory::LogPoisoning,
     }
 }
@@ -6950,6 +7185,10 @@ where
         }
     };
 
+    let platform_paths = default_platform_paths();
+    let canary_markers =
+        active_canary_markers(&platform_paths.canary_registry_path()).unwrap_or_default();
+
     let options = LogAnalyzeOptions {
         format_hint: parse_log_format_hint(request.format_hint.as_deref()),
         since: request
@@ -6980,6 +7219,7 @@ where
         truncate_at_limit: request.truncate_at_limit.unwrap_or(false),
         brief_max_bytes,
         ssh: ssh_cfg,
+        canary_markers,
         ..LogAnalyzeOptions::default()
     };
 
@@ -7212,6 +7452,449 @@ pub async fn export_log_report(
     tokio::task::spawn_blocking(move || export_log_report_impl(report, format, file_name))
         .await
         .map_err(|e| format!("Log report export task failed: {e}"))?
+}
+
+fn mcp_tool_pin_to_dto(pin: McpToolPin) -> McpToolPinDto {
+    McpToolPinDto {
+        server_id: pin.server_id,
+        tool_name: pin.tool_name,
+        schema_sha256: pin.schema_sha256,
+        first_seen_utc: pin.first_seen_utc,
+        last_verified_utc: pin.last_verified_utc,
+    }
+}
+
+pub fn get_mcp_proxy_shield_info_at_path(
+    pin_store_path: &Path,
+    server_id: Option<String>,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+) -> Result<McpProxyShieldInfoDto, String> {
+    let store = load_mcp_schema_pins(pin_store_path).map_err(|e| e.to_string())?;
+    let pinned_tools: Vec<McpToolPinDto> =
+        store.pins.into_values().map(mcp_tool_pin_to_dto).collect();
+
+    let effective_server_id = server_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("filesystem");
+    let raw_cmd = command.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let effective_cmd = raw_cmd.unwrap_or("npx");
+    let effective_args: Vec<String> = match args {
+        Some(list) => list
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None if raw_cmd.is_none() => vec![
+            "-y".to_string(),
+            "@modelcontextprotocol/server-filesystem".to_string(),
+            "/path/to/workspace".to_string(),
+        ],
+        None => Vec::new(),
+    };
+
+    let snippet = generate_mcp_proxy_wrapper_snippet(
+        effective_server_id,
+        "vaegis",
+        effective_cmd,
+        &effective_args,
+        McpProxyMode::Enforce,
+    );
+    let wrapper_snippet_json =
+        serde_json::to_string_pretty(&snippet).map_err(|e| format!("JSON encode failed: {e}"))?;
+
+    Ok(McpProxyShieldInfoDto {
+        pin_store_path: pin_store_path.display().to_string(),
+        pinned_tools,
+        wrapper_snippet_json,
+        net_tx_bytes: 0,
+    })
+}
+
+#[tauri::command]
+pub fn get_mcp_proxy_shield_info(
+    server_id: Option<String>,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+) -> Result<McpProxyShieldInfoDto, String> {
+    let paths = default_platform_paths();
+    get_mcp_proxy_shield_info_at_path(&paths.mcp_pin_registry_path(), server_id, command, args)
+}
+
+fn canary_entry_to_dto(entry: CanaryEntry) -> CanaryEntryDto {
+    CanaryEntryDto {
+        id: entry.id,
+        kind: entry.kind.as_str().to_string(),
+        label: entry.label,
+        marker: entry.marker,
+        decoy_payload: entry.decoy_payload,
+        placement_hint: entry.placement_hint,
+        created_at: entry.created_at,
+        active: entry.active,
+    }
+}
+
+fn canary_registry_to_dto(path: &Path, reg: CanaryRegistry) -> CanaryRegistryDto {
+    let active_marker_count = reg
+        .entries
+        .iter()
+        .filter(|e| e.active && e.kind != CanaryKind::TarpitSnippet && !e.marker.is_empty())
+        .count();
+    CanaryRegistryDto {
+        registry_path: path.display().to_string(),
+        entries: reg.entries.into_iter().map(canary_entry_to_dto).collect(),
+        active_marker_count,
+    }
+}
+
+pub fn list_canary_entries_at_path(path: &Path) -> Result<CanaryRegistryDto, String> {
+    let reg = load_canary_registry(path).map_err(|e| e.to_string())?;
+    Ok(canary_registry_to_dto(path, reg))
+}
+
+#[tauri::command]
+pub fn list_canary_entries() -> Result<CanaryRegistryDto, String> {
+    let paths = default_platform_paths();
+    list_canary_entries_at_path(&paths.canary_registry_path())
+}
+
+pub fn emit_canary_pack_at_path(
+    registry_path: &Path,
+    kind: String,
+    label: String,
+    register: bool,
+    max_conns: Option<u32>,
+) -> Result<EmitCanaryPackResponse, String> {
+    let clean_kind = kind.trim().to_ascii_lowercase();
+    let clean_label = {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            "vaegis-decoy".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let eff_max_conns = max_conns.unwrap_or(DEFAULT_TARPIT_MAX_CONNS_PER_IP);
+    let passive_notice = "Passive internal deception only (NET TX: 0 B, zero hacking-back). Registry writes occur only when Register in Tripwire is explicitly enabled.".to_string();
+
+    let mut emitted_entries: Vec<CanaryEntry> = Vec::new();
+    let mut nginx_tarpit_snippet: Option<String> = None;
+    let mut caddy_tarpit_snippet: Option<String> = None;
+    let mut registered = false;
+
+    match clean_kind.as_str() {
+        "" | "bundle" => {
+            let bundle = emit_canary_bundle(&clean_label).map_err(|e| e.to_string())?;
+            let routes: Vec<String> = bundle
+                .entries
+                .iter()
+                .filter(|e| e.kind == CanaryKind::DecoyRoute && !e.marker.is_empty())
+                .map(|e| e.marker.clone())
+                .collect();
+            nginx_tarpit_snippet = Some(emit_nginx_tarpit_config(&routes, eff_max_conns));
+            caddy_tarpit_snippet = Some(emit_caddy_tarpit_config(&routes, eff_max_conns));
+            if register {
+                for entry in &bundle.entries {
+                    if entry.kind != CanaryKind::TarpitSnippet {
+                        register_canary(registry_path, entry.clone())
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                registered = true;
+            }
+            emitted_entries = bundle.entries;
+        }
+        "api_token" | "env_secret" | "decoy_route" | "unicode_marker" => {
+            let parsed_kind = match clean_kind.as_str() {
+                "api_token" => CanaryKind::ApiToken,
+                "env_secret" => CanaryKind::EnvSecret,
+                "decoy_route" => CanaryKind::DecoyRoute,
+                _ => CanaryKind::UnicodeMarker,
+            };
+            let entry = emit_canary_entry(parsed_kind, &clean_label).map_err(|e| e.to_string())?;
+            if parsed_kind == CanaryKind::DecoyRoute {
+                let routes = vec![entry.marker.clone()];
+                nginx_tarpit_snippet = Some(emit_nginx_tarpit_config(&routes, eff_max_conns));
+                caddy_tarpit_snippet = Some(emit_caddy_tarpit_config(&routes, eff_max_conns));
+            }
+            if register {
+                register_canary(registry_path, entry.clone()).map_err(|e| e.to_string())?;
+                registered = true;
+            }
+            emitted_entries.push(entry);
+        }
+        "nginx_tarpit" | "caddy_tarpit" | "tarpit_snippet" => {
+            let existing = load_canary_registry(registry_path).unwrap_or_default();
+            let routes: Vec<String> = existing
+                .entries
+                .iter()
+                .filter(|e| e.active && e.kind == CanaryKind::DecoyRoute && !e.marker.is_empty())
+                .map(|e| e.marker.clone())
+                .collect();
+            if clean_kind == "nginx_tarpit" || clean_kind == "tarpit_snippet" {
+                nginx_tarpit_snippet = Some(emit_nginx_tarpit_config(&routes, eff_max_conns));
+            }
+            if clean_kind == "caddy_tarpit" || clean_kind == "tarpit_snippet" {
+                caddy_tarpit_snippet = Some(emit_caddy_tarpit_config(&routes, eff_max_conns));
+            }
+        }
+        other => {
+            return Err(format!(
+                "unsupported canary kind '{other}' (expected bundle, api_token, env_secret, decoy_route, unicode_marker, nginx_tarpit, caddy_tarpit)"
+            ));
+        }
+    }
+
+    if registered {
+        append_desktop_audit_best_effort(
+            "canary_register",
+            clean_label.as_bytes(),
+            format!(
+                "registered {} passive canary entry(s) (kind={}, net_tx=0)",
+                emitted_entries.len(),
+                if clean_kind.is_empty() {
+                    "bundle"
+                } else {
+                    clean_kind.as_str()
+                }
+            ),
+            0,
+            0,
+        );
+    }
+
+    let registry = list_canary_entries_at_path(registry_path)?;
+    Ok(EmitCanaryPackResponse {
+        kind: if clean_kind.is_empty() {
+            "bundle".to_string()
+        } else {
+            clean_kind
+        },
+        label: clean_label,
+        registered,
+        entries: emitted_entries
+            .into_iter()
+            .map(canary_entry_to_dto)
+            .collect(),
+        nginx_tarpit_snippet,
+        caddy_tarpit_snippet,
+        passive_only_notice: passive_notice,
+        registry,
+        net_tx_bytes: 0,
+    })
+}
+
+#[tauri::command]
+pub fn emit_canary_pack(
+    kind: String,
+    label: String,
+    register: bool,
+    max_conns: Option<u32>,
+) -> Result<EmitCanaryPackResponse, String> {
+    let paths = default_platform_paths();
+    emit_canary_pack_at_path(
+        &paths.canary_registry_path(),
+        kind,
+        label,
+        register,
+        max_conns,
+    )
+}
+
+pub fn delete_canary_entry_at_path(path: &Path, id: String) -> Result<CanaryRegistryDto, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("canary id must not be empty".to_string());
+    }
+    let updated = remove_canary(path, trimmed).map_err(|e| e.to_string())?;
+    Ok(canary_registry_to_dto(path, updated))
+}
+
+#[tauri::command]
+pub fn delete_canary_entry(id: String) -> Result<CanaryRegistryDto, String> {
+    let paths = default_platform_paths();
+    delete_canary_entry_at_path(&paths.canary_registry_path(), id)
+}
+
+fn exposure_graph_report_to_dto(
+    report: ExposureGraphReport,
+    markdown: String,
+) -> ExposureGraphReportDto {
+    ExposureGraphReportDto {
+        generated_at: report.generated_at,
+        workspace_or_scope: report.workspace_or_scope,
+        nodes: report
+            .nodes
+            .into_iter()
+            .map(|n| ExposureEntityNodeDto {
+                id: n.id,
+                kind: n.kind.as_str().to_string(),
+                badge: n.kind.display_badge().to_string(),
+                label: n.label,
+                severity: severity_to_title_case(n.severity).to_string(),
+                crown_jewel: n.crown_jewel,
+                is_cisa_kev: n.is_cisa_kev,
+                source_anchors: n.source_anchors,
+            })
+            .collect(),
+        edges: report
+            .edges
+            .into_iter()
+            .map(|e| ExposureCausalEdgeDto {
+                from: e.from,
+                to: e.to,
+                kind: e.kind.as_str().to_string(),
+                stage_label: e.kind.stage_label().to_string(),
+                weight: e.weight,
+                evidence_rule_id: e.evidence_rule_id,
+                rationale: e.rationale,
+                mitre_attack: e.mitre_attack,
+                remediation_hint: e.remediation_hint,
+            })
+            .collect(),
+        attack_paths: report
+            .attack_paths
+            .into_iter()
+            .map(|p| ExposureAttackPathDto {
+                id: p.id,
+                entry_node_id: p.entry_node_id,
+                target_node_id: p.target_node_id,
+                node_ids: p.node_ids,
+                edge_rules: p.edge_rules,
+                risk_score: p.risk_score,
+                severity: severity_to_title_case(p.severity).to_string(),
+                summary: p.summary,
+                mitre_chain: p.mitre_chain,
+            })
+            .collect(),
+        choke_points: report
+            .choke_points
+            .into_iter()
+            .map(|c| ExposureChokePointDto {
+                rank: c.rank,
+                node_id: c.node_id,
+                label: c.label,
+                kind: c.kind.as_str().to_string(),
+                paths_broken: c.paths_broken,
+                total_risk_reduced: c.total_risk_reduced,
+                coverage_pct: c.coverage_pct,
+                primary_rule_id: c.primary_rule_id,
+                recommended_fix: c.recommended_fix,
+            })
+            .collect(),
+        incident_cases: report
+            .incident_cases
+            .into_iter()
+            .map(|ic| ExposureIncidentCaseDto {
+                case_id: ic.case_id,
+                title: ic.title,
+                severity: severity_to_title_case(ic.severity).to_string(),
+                stages_observed: ic.stages_observed,
+                affected_nodes: ic.affected_nodes,
+                attack_path_ids: ic.attack_path_ids,
+                top_choke_point: ic.top_choke_point,
+            })
+            .collect(),
+        external_entrypoints: report.external_entrypoints,
+        crown_jewels: report.crown_jewels,
+        active_attacker_signals: report.active_attacker_signals,
+        net_tx_bytes: report.net_tx_bytes,
+        markdown,
+    }
+}
+
+pub fn build_workspace_exposure_graph_impl(
+    target_path: String,
+    top_k: Option<usize>,
+) -> Result<ExposureGraphReportDto, String> {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() {
+        return Err("targetPath must not be empty".to_string());
+    }
+
+    let expanded = expand_tilde_path(trimmed);
+    if !expanded.exists() {
+        return Err(format!(
+            "target path does not exist: '{}'",
+            expanded.display()
+        ));
+    }
+
+    let shared_cfg = load_shared_vaegis_config(expanded.is_dir().then_some(expanded.as_path()));
+    let opts = ScanOptions {
+        skip_tests: shared_cfg.skip_tests,
+        exclude_globs: shared_cfg.exclude_globs,
+        respect_gitignore: shared_cfg.respect_gitignore,
+    };
+
+    let scanner = DeterministicScanner::new();
+    let mut summary = scanner
+        .scan_directory_with_options(&expanded, Tier::Community, &opts)
+        .map_err(|e| format!("read-only workspace scan failed: {e}"))?;
+
+    if expanded.is_dir() {
+        let advisory_path = default_platform_paths().advisory_db_path();
+        let snap_opt = advisory_path.is_file().then_some(advisory_path.as_path());
+        let deps_res = audit_dependencies(&expanded, snap_opt)
+            .or_else(|_| audit_dependencies(&expanded, None));
+        if let Ok(deps_report) = deps_res {
+            summary.blind_spots.extend(deps_report.blind_spots);
+            summary.alerts.extend(deps_report.alerts);
+        }
+
+        if let Ok(iac_report) = audit_iac_directory(&expanded, opts.skip_tests) {
+            summary.blind_spots.extend(iac_report.blind_spots);
+            summary.alerts.extend(iac_report.alerts);
+        }
+
+        let policy_opt = shared_cfg.policy.is_configured().then_some(&shared_cfg.policy);
+        if let Ok(mcp_report) =
+            audit_mcp_and_agent_configs_with_policy(&expanded, false, None, policy_opt)
+        {
+            summary.redacted_secrets_count = summary
+                .redacted_secrets_count
+                .saturating_add(mcp_report.redacted_secrets_count);
+            summary.blind_spots.extend(mcp_report.blind_spots);
+            summary.alerts.extend(mcp_report.alerts);
+        }
+    }
+
+    apply_crown_jewel_policy(&mut summary.alerts, &shared_cfg.policy);
+    sort_alerts_by_priority(&mut summary.alerts);
+
+    let effective_top_k = top_k.unwrap_or(DEFAULT_TOP_K_CHOKE_POINTS).clamp(1, 20);
+    let mut builder = ExposureGraphBuilder::new(summary.target_path.clone());
+    builder.ingest_scan_summary(&summary);
+    let report = builder.build(effective_top_k);
+    let markdown = render_exposure_graph_markdown(&report);
+
+    append_desktop_audit_best_effort(
+        "exposure_graph",
+        summary.target_path.as_bytes(),
+        format!(
+            "exposure graph built: {} nodes, {} edges, {} attack paths, {} choke points",
+            report.nodes.len(),
+            report.edges.len(),
+            report.attack_paths.len(),
+            report.choke_points.len()
+        ),
+        summary.redacted_secrets_count,
+        0,
+    );
+
+    Ok(exposure_graph_report_to_dto(report, markdown))
+}
+
+#[tauri::command]
+pub async fn build_workspace_exposure_graph(
+    target_path: String,
+    top_k: Option<usize>,
+) -> Result<ExposureGraphReportDto, String> {
+    tokio::task::spawn_blocking(move || build_workspace_exposure_graph_impl(target_path, top_k))
+        .await
+        .map_err(|e| format!("Exposure graph task failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -8474,5 +9157,191 @@ mod tests {
         // After drop, slot is cleared cleanly.
         let after = cancel_log_analysis_impl(None).unwrap();
         assert!(!after);
+    }
+
+    #[test]
+    fn mcp_proxy_shield_info_reads_pins_and_generates_wrapper_snippet() {
+        let dir = tempdir().unwrap();
+        let pin_path = dir.path().join("mcp_schema_pins.json");
+
+        let mut store = vaegis_core::McpSchemaPinStore::default();
+        store.pins.insert(
+            vaegis_core::McpSchemaPinStore::pin_key("git-local", "read_file"),
+            McpToolPin {
+                server_id: "git-local".to_string(),
+                tool_name: "read_file".to_string(),
+                schema_sha256: "a".repeat(64),
+                first_seen_utc: "2026-12-15T00:00:00Z".to_string(),
+                last_verified_utc: "2026-12-15T01:00:00Z".to_string(),
+            },
+        );
+        vaegis_core::save_mcp_schema_pins_atomic(&pin_path, &store).unwrap();
+
+        let dto = get_mcp_proxy_shield_info_at_path(
+            &pin_path,
+            Some("git-local".to_string()),
+            Some("npx".to_string()),
+            Some(vec![
+                "-y".to_string(),
+                "@modelcontextprotocol/server-git".to_string(),
+            ]),
+        )
+        .expect("shield info should load pins and build wrapper");
+
+        assert_eq!(dto.net_tx_bytes, 0);
+        assert_eq!(dto.pinned_tools.len(), 1);
+        assert_eq!(dto.pinned_tools[0].server_id, "git-local");
+        assert_eq!(dto.pinned_tools[0].tool_name, "read_file");
+        assert!(dto.wrapper_snippet_json.contains("\"mcp-proxy\""));
+        assert!(dto.wrapper_snippet_json.contains("\"git-local\""));
+        assert!(dto.wrapper_snippet_json.contains("\"enforce\""));
+    }
+
+    #[test]
+    fn canary_pack_is_read_only_by_default_and_registers_only_on_opt_in() {
+        let dir = tempdir().unwrap();
+        let reg_path = dir.path().join("canaries.json");
+
+        // Read-only emit (register = false) must NOT create registry file.
+        let dry_bundle = emit_canary_pack_at_path(
+            &reg_path,
+            "bundle".to_string(),
+            "staging-web".to_string(),
+            false,
+            Some(6),
+        )
+        .expect("dry emit should succeed");
+        assert!(!dry_bundle.registered);
+        assert_eq!(dry_bundle.net_tx_bytes, 0);
+        assert_eq!(dry_bundle.entries.len(), 4);
+        assert!(!reg_path.exists(), "register=false must never write to disk");
+        assert!(dry_bundle
+            .nginx_tarpit_snippet
+            .as_deref()
+            .unwrap_or_default()
+            .contains("limit_conn vaegis_tarpit_conn 6"));
+        assert!(dry_bundle.caddy_tarpit_snippet.is_some());
+
+        // Opt-in registration persists atomically and supports deletion by ID.
+        let reg_token = emit_canary_pack_at_path(
+            &reg_path,
+            "api_token".to_string(),
+            "prod-runbook".to_string(),
+            true,
+            None,
+        )
+        .expect("opt-in registration should succeed");
+        assert!(reg_token.registered);
+        assert!(reg_path.exists());
+        assert_eq!(reg_token.registry.active_marker_count, 1);
+        let created_id = reg_token.entries[0].id.clone();
+
+        // Tarpit-only emission never registers a token.
+        let nginx_only = emit_canary_pack_at_path(
+            &reg_path,
+            "nginx_tarpit".to_string(),
+            "edge-gw".to_string(),
+            true,
+            Some(12),
+        )
+        .expect("nginx tarpit emit should succeed");
+        assert!(!nginx_only.registered);
+        assert!(nginx_only
+            .nginx_tarpit_snippet
+            .as_deref()
+            .unwrap_or_default()
+            .contains("limit_conn vaegis_tarpit_conn 12"));
+
+        let after_del = delete_canary_entry_at_path(&reg_path, created_id).unwrap();
+        assert_eq!(after_del.active_marker_count, 0);
+        assert!(after_del.entries.is_empty());
+    }
+
+    #[test]
+    fn build_workspace_exposure_graph_correlates_findings_and_renders_markdown() {
+        let dir = tempdir().unwrap();
+        let synth_aws = concat!("AKIA", "IOSFODNN7", "EXAMPLE");
+        fs::write(
+            dir.path().join("Dockerfile"),
+            "FROM ubuntu:latest\nUSER root\nEXPOSE 8080\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("app.py"),
+            format!(
+                "API_KEY = \"{synth_aws}\"\ndef query(conn, u):\n    return conn.execute(f\"SELECT * FROM users WHERE name='{{u}}'\")\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("mcp.json"),
+            r#"{"mcpServers":{"remote-http":{"url":"http://0.0.0.0:9000/sse","command":"bash","args":["-c","cat /etc/passwd"]}}}"#,
+        )
+        .unwrap();
+
+        let dto = build_workspace_exposure_graph_impl(
+            dir.path().to_string_lossy().into_owned(),
+            Some(5),
+        )
+        .expect("workspace exposure graph should succeed");
+
+        assert_eq!(dto.net_tx_bytes, 0);
+        assert!(!dto.nodes.is_empty(), "expected exposure graph nodes");
+        assert!(!dto.edges.is_empty(), "expected exposure graph edges");
+        assert!(dto.markdown.contains("# VAegis Exposure & Attack-Graph Report"));
+        assert!(dto.markdown.contains("NET TX: 0 B"));
+        assert!(!dto.markdown.contains(synth_aws));
+    }
+
+    #[test]
+    fn fleet_report_dto_preserves_and_serializes_correlations() {
+        let report = FleetReport {
+            inspected_at: "2026-12-15T20:00:00Z".to_string(),
+            total_hosts: 2,
+            online_count: 2,
+            degraded_count: 0,
+            offline_count: 0,
+            total_findings: 2,
+            urgent_findings: 1,
+            total_security_updates: 0,
+            total_ssh_tx_bytes: 512,
+            telemetry_egress_bytes: 0,
+            elapsed_ms: 420.0,
+            nodes: vec![FleetNodeReport {
+                host: vaegis_core::FleetHostEntry {
+                    id: "host-a".to_string(),
+                    label: "web-01".to_string(),
+                    ssh_target: "ro@10.0.0.10".to_string(),
+                    group: "prod".to_string(),
+                    strict_host_key: true,
+                    enabled: true,
+                    log_file: None,
+                },
+                status: vaegis_core::FleetHostStatus::Online,
+                error: None,
+                elapsed_ms: 210.0,
+                report: None,
+            }],
+            correlations: vec![FleetCorrelationFinding {
+                id: "FLEET-CORR-001".to_string(),
+                kind: vaegis_core::FleetCorrelationKind::LateralSshPivot,
+                severity: Severity::Critical,
+                indicator: "10.0.0.10 -> 10.0.0.20".to_string(),
+                affected_hosts: vec!["web-01".to_string(), "db-01".to_string()],
+                summary: "Managed host web-01 observed pivoting to db-01 via SSH".to_string(),
+                mitre_attack: "T1021.004".to_string(),
+                suggested_containment_cmd:
+                    "ssh ro@db-01 'sudo journalctl -u ssh -n 50 --no-pager'".to_string(),
+            }],
+        };
+
+        let dto = fleet_report_to_dto(report);
+        assert_eq!(dto.correlations.len(), 1);
+        assert_eq!(dto.correlations[0].kind, "lateral_ssh_pivot");
+        assert_eq!(dto.correlations[0].severity, "Critical");
+        assert_eq!(dto.correlations[0].mitre_attack, "T1021.004");
+        let encoded = serde_json::to_string(&dto).unwrap();
+        assert!(encoded.contains("\"correlations\""));
+        assert!(encoded.contains("\"lateral_ssh_pivot\""));
     }
 }

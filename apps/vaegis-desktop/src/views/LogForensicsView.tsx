@@ -3,6 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   Eye,
@@ -15,22 +17,30 @@ import {
   Plus,
   ScrollText,
   Server,
+  Shield,
   ShieldAlert,
   Square,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import {
   analyzeLogFiles,
   cancelLogAnalysis,
+  deleteCanaryEntry,
+  emitCanaryPack,
   exportLogReport,
   isTauriRuntime,
+  listCanaryEntries,
   pickLogFiles,
   sliceLogWindow,
 } from "../lib/ipc";
 import type {
   AlertSeverity,
+  CanaryKind,
+  CanaryRegistryDto,
+  EmitCanaryPackResponse,
   EvidenceAnchorDto,
   ExportReportResponse,
   LocalChatAttachedContextDto,
@@ -77,6 +87,35 @@ function severityBadgeClass(sev: AlertSeverity | string): string {
   if (lower === "medium") return "badge badge-medium";
   if (lower === "low") return "badge badge-low";
   return "badge badge-info";
+}
+
+function counterAofCategoryMeta(
+  category: string
+): { labelKey: "logs.catCanaryTripwire" | "logs.catKillChain" | "logs.catPayloadMutation" | "logs.catMachineCadence"; className: string } | null {
+  switch (category) {
+    case "canary_tripwire":
+      return {
+        labelKey: "logs.catCanaryTripwire",
+        className: "badge badge-aof-canary mono-tech",
+      };
+    case "kill_chain_progression":
+      return {
+        labelKey: "logs.catKillChain",
+        className: "badge badge-aof-killchain mono-tech",
+      };
+    case "iterative_payload_mutation":
+      return {
+        labelKey: "logs.catPayloadMutation",
+        className: "badge badge-aof-mutation mono-tech",
+      };
+    case "machine_cadence_burst":
+      return {
+        labelKey: "logs.catMachineCadence",
+        className: "badge badge-aof-cadence mono-tech",
+      };
+    default:
+      return null;
+  }
 }
 
 function statusCodeBadgeClass(codeStr: string): string {
@@ -197,6 +236,20 @@ export function LogForensicsView({
   const [drawerWindow, setDrawerWindow] = useState<LogSliceWindowDto | null>(null);
   const [drawerTitleMeta, setDrawerTitleMeta] = useState<string>("");
 
+  // v1.1.4 Passive Canaries & Offloaded Tarpit Deception state
+  const [canaryOpen, setCanaryOpen] = useState<boolean>(false);
+  const [canaryRegistry, setCanaryRegistry] = useState<CanaryRegistryDto | null>(
+    null
+  );
+  const [canaryLabel, setCanaryLabel] = useState<string>("prod-decoy");
+  const [canaryMaxConns, setCanaryMaxConns] = useState<string>("4");
+  const [canaryRegister, setCanaryRegister] = useState<boolean>(false);
+  const [canaryLoading, setCanaryLoading] = useState<boolean>(false);
+  const [canaryError, setCanaryError] = useState<string | null>(null);
+  const [emittedPack, setEmittedPack] = useState<EmitCanaryPackResponse | null>(
+    null
+  );
+
   const activeRequestIdRef = useRef<string | null>(null);
 
   const markCopied = useCallback((key: string, text: string) => {
@@ -205,6 +258,56 @@ export function LogForensicsView({
     window.setTimeout(() => {
       setCopiedKey((prev) => (prev === key ? null : prev));
     }, 1500);
+  }, []);
+
+  const loadCanaryRegistryState = useCallback(async () => {
+    try {
+      const reg = await listCanaryEntries();
+      setCanaryRegistry(reg);
+    } catch {
+      // Non-fatal in non-Tauri preview
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCanaryRegistryState();
+  }, [loadCanaryRegistryState]);
+
+  const handleEmitCanary = useCallback(
+    async (kind: CanaryKind) => {
+      setCanaryLoading(true);
+      setCanaryError(null);
+      try {
+        const parsedMax = Number.parseInt(canaryMaxConns.trim(), 10);
+        const effMaxConns =
+          Number.isFinite(parsedMax) && parsedMax > 0
+            ? Math.min(64, parsedMax)
+            : 4;
+        const res = await emitCanaryPack({
+          kind,
+          label: canaryLabel.trim() || "vaegis-decoy",
+          register: canaryRegister,
+          maxConns: effMaxConns,
+        });
+        setEmittedPack(res);
+        setCanaryRegistry(res.registry);
+      } catch (err) {
+        setCanaryError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setCanaryLoading(false);
+      }
+    },
+    [canaryLabel, canaryMaxConns, canaryRegister]
+  );
+
+  const handleDeleteCanary = useCallback(async (id: string) => {
+    setCanaryError(null);
+    try {
+      const updated = await deleteCanaryEntry(id);
+      setCanaryRegistry(updated);
+    } catch (err) {
+      setCanaryError(err instanceof Error ? err.message : String(err));
+    }
   }, []);
 
   // Subscribe to throttled Rust progress events ("vaegis://log-progress")
@@ -802,6 +905,294 @@ export function LogForensicsView({
         </div>
       </section>
 
+      {/* Collapsible Passive Canaries & Offloaded Tarpit Deception Panel */}
+      <section className="panel">
+        <div className="panel-body stack-sm">
+          <button
+            type="button"
+            className="collapsible-toggle"
+            onClick={() => setCanaryOpen((prev) => !prev)}
+            aria-expanded={canaryOpen}
+          >
+            <span className="collapsible-toggle-left">
+              {canaryOpen ? (
+                <ChevronDown size={14} aria-hidden="true" />
+              ) : (
+                <ChevronRight size={14} aria-hidden="true" />
+              )}
+              <Shield size={14} className="icon-accent" aria-hidden="true" />
+              <span>{t("logs.canaryTitle")}</span>
+            </span>
+            <span className="badge badge-safe mono-tech">
+              {t("logs.canaryActiveCount", {
+                count: canaryRegistry?.activeMarkerCount ?? 0,
+              })}
+            </span>
+          </button>
+
+          {canaryOpen && (
+            <div className="stack-md border-top-divider">
+              <p className="text-secondary panel-subtitle-xs">
+                {t("logs.canarySubtitle")}
+              </p>
+
+              <div className="canary-form-grid">
+                <label className="log-field-group">
+                  <span className="log-field-label">
+                    {t("logs.canaryLabelPlaceholder")}
+                  </span>
+                  <input
+                    type="text"
+                    className="input-field mono-tech"
+                    value={canaryLabel}
+                    onChange={(e) => setCanaryLabel(e.target.value)}
+                    placeholder={t("logs.canaryLabelPlaceholder")}
+                    disabled={canaryLoading}
+                  />
+                </label>
+                <label className="log-field-group">
+                  <span className="log-field-label">
+                    {t("logs.canaryMaxConnsLabel")}
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={64}
+                    className="input-field mono-tech"
+                    value={canaryMaxConns}
+                    onChange={(e) => setCanaryMaxConns(e.target.value)}
+                    disabled={canaryLoading}
+                  />
+                </label>
+              </div>
+
+              <div className="row-between-wrap">
+                <label className="inline-check-label">
+                  <input
+                    type="checkbox"
+                    className="inline-check-input"
+                    checked={canaryRegister}
+                    onChange={(e) => setCanaryRegister(e.target.checked)}
+                    disabled={canaryLoading}
+                  />
+                  <span>{t("logs.canaryRegisterCheck")}</span>
+                </label>
+
+                <div className="row-wrap">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    disabled={canaryLoading}
+                    onClick={() => void handleEmitCanary("bundle")}
+                  >
+                    <Shield size={12} aria-hidden="true" />
+                    <span>
+                      {canaryLoading
+                        ? t("logs.canaryEmitting")
+                        : t("logs.canaryEmitBundleBtn")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    disabled={canaryLoading}
+                    onClick={() => void handleEmitCanary("nginx_tarpit")}
+                  >
+                    <Terminal size={12} aria-hidden="true" />
+                    <span>{t("logs.canaryEmitNginxBtn")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    disabled={canaryLoading}
+                    onClick={() => void handleEmitCanary("caddy_tarpit")}
+                  >
+                    <Terminal size={12} aria-hidden="true" />
+                    <span>{t("logs.canaryEmitCaddyBtn")}</span>
+                  </button>
+                </div>
+              </div>
+
+              {canaryError && (
+                <div role="alert" className="export-banner export-banner-err">
+                  <span className="text-crimson">{canaryError}</span>
+                </div>
+              )}
+
+              {emittedPack && (
+                <div className="stack-sm">
+                  <div className="row-between-wrap">
+                    <span
+                      className={
+                        emittedPack.registered
+                          ? "badge badge-safe"
+                          : "badge badge-neutral"
+                      }
+                    >
+                      {emittedPack.registered
+                        ? t("logs.canaryRegisteredBadge")
+                        : t("logs.canaryDryRunBadge")}
+                    </span>
+                    <span className="mono-xs text-muted">
+                      NET TX: {emittedPack.netTxBytes} B
+                    </span>
+                  </div>
+
+                  {emittedPack.entries.map((entry) => (
+                    <article key={entry.id} className="canary-entry-card">
+                      <div className="row-between-wrap">
+                        <div className="pill-row">
+                          <span className="badge badge-info mono-tech">
+                            {entry.kind}
+                          </span>
+                          <span className="mono-tech mono-xs text-muted">
+                            {entry.id}
+                          </span>
+                          <span className="font-semibold">{entry.label}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={() =>
+                            markCopied(`canary-decoy-${entry.id}`, entry.decoyPayload)
+                          }
+                        >
+                          {copiedKey === `canary-decoy-${entry.id}` ? (
+                            <Check size={11} aria-hidden="true" />
+                          ) : (
+                            <Copy size={11} aria-hidden="true" />
+                          )}
+                          <span>
+                            {copiedKey === `canary-decoy-${entry.id}`
+                              ? t("cta.copied")
+                              : t("logs.canaryCopyPayload")}
+                          </span>
+                        </button>
+                      </div>
+                      <pre className="diff-block canary-output-pre mono-tech">
+                        {entry.decoyPayload}
+                      </pre>
+                      <span className="text-secondary panel-subtitle-xs">
+                        {entry.placementHint}
+                      </span>
+                    </article>
+                  ))}
+
+                  {emittedPack.nginxTarpitSnippet && (
+                    <div className="stack-sm">
+                      <div className="row-between-wrap">
+                        <span className="field-label">Nginx Passive Tarpit</span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={() =>
+                            markCopied(
+                              "canary-nginx",
+                              emittedPack.nginxTarpitSnippet ?? ""
+                            )
+                          }
+                        >
+                          {copiedKey === "canary-nginx" ? (
+                            <Check size={11} aria-hidden="true" />
+                          ) : (
+                            <Copy size={11} aria-hidden="true" />
+                          )}
+                          <span>
+                            {copiedKey === "canary-nginx"
+                              ? t("cta.copied")
+                              : t("logs.canaryCopyNginx")}
+                          </span>
+                        </button>
+                      </div>
+                      <pre className="diff-block canary-output-pre mono-tech">
+                        {emittedPack.nginxTarpitSnippet}
+                      </pre>
+                    </div>
+                  )}
+
+                  {emittedPack.caddyTarpitSnippet && (
+                    <div className="stack-sm">
+                      <div className="row-between-wrap">
+                        <span className="field-label">Caddy Passive Tarpit</span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={() =>
+                            markCopied(
+                              "canary-caddy",
+                              emittedPack.caddyTarpitSnippet ?? ""
+                            )
+                          }
+                        >
+                          {copiedKey === "canary-caddy" ? (
+                            <Check size={11} aria-hidden="true" />
+                          ) : (
+                            <Copy size={11} aria-hidden="true" />
+                          )}
+                          <span>
+                            {copiedKey === "canary-caddy"
+                              ? t("cta.copied")
+                              : t("logs.canaryCopyCaddy")}
+                          </span>
+                        </button>
+                      </div>
+                      <pre className="diff-block canary-output-pre mono-tech">
+                        {emittedPack.caddyTarpitSnippet}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Registered Tripwire Entries */}
+              <div className="stack-sm border-top-divider">
+                <span className="field-label">
+                  {t("logs.canaryRegistryTitle", {
+                    count: canaryRegistry?.entries.length ?? 0,
+                  })}
+                </span>
+                {!canaryRegistry || canaryRegistry.entries.length === 0 ? (
+                  <p className="text-secondary panel-subtitle-xs">
+                    {t("logs.canaryRegistryEmpty")}
+                  </p>
+                ) : (
+                  <div className="stack-sm">
+                    {canaryRegistry.entries.map((entry) => (
+                      <div key={entry.id} className="canary-entry-card">
+                        <div className="row-between-wrap">
+                          <div className="pill-row">
+                            <span className="badge badge-aof-canary mono-tech">
+                              {entry.kind}
+                            </span>
+                            <span className="mono-tech mono-xs">
+                              {entry.id}
+                            </span>
+                            <span className="font-semibold">{entry.label}</span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-danger-ghost btn-xs"
+                            onClick={() => void handleDeleteCanary(entry.id)}
+                          >
+                            <Trash2 size={11} aria-hidden="true" />
+                            <span>{t("logs.canaryDeleteBtn")}</span>
+                          </button>
+                        </div>
+                        <span className="canary-marker-text mono-tech">
+                          {entry.kind === "unicode_marker"
+                            ? `[Zero-Width Unicode Watermark · ${entry.marker.length} chars]`
+                            : entry.marker}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Error Banner */}
       {error && (
         <div className="chat-error-banner" role="alert">
@@ -1090,6 +1481,7 @@ export function LogForensicsView({
                   ) : (
                     filteredAlerts.map((alert) => {
                       const primaryAnchor = alert.anchors[0];
+                      const aofBadge = counterAofCategoryMeta(alert.category);
                       return (
                         <article key={alert.id} className="log-alert-card">
                           <div className="log-alert-head">
@@ -1097,6 +1489,11 @@ export function LogForensicsView({
                               <span className={severityBadgeClass(alert.severity)}>
                                 {alert.severity}
                               </span>
+                              {aofBadge && (
+                                <span className={aofBadge.className}>
+                                  {t(aofBadge.labelKey)}
+                                </span>
+                              )}
                               <span className="badge badge-neutral mono-tech">
                                 {alert.ruleId}
                               </span>

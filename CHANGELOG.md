@@ -4,6 +4,26 @@ All notable changes to **VAegis Community** (`vantbhp/vaegis`) are documented in
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.4] - 2026-12-16
+
+### Added
+
+- **MCP Runtime Firewall — Inline L7 AI-Client Guard (`crates/vaegis-core/src/mcp_proxy.rs`, `vaegis mcp-proxy`, Desktop `⌘4`):**
+  - **2-Way Stdio JSON-RPC 2.0 Firewall (`NET TX: 0 B`, `0 GB VRAM`):** Wraps any upstream MCP server behind `vaegis mcp-proxy --server-id <id> -- <cmd> <args...>` (supporting both newline-delimited JSON and LSP `Content-Length` framing with bounded message limits and zero `sh -c`). Clearly scoped as an opt-in Inline L7 AI-Client Guard with zero host OS or firewall mutation.
+  - **Cryptographic SHA-256 Schema Pinning (`OWASP MCP03` Rug-Pull Defense):** Canonical recursive JSON SHA-256 pinning (`mcp_schema_pins.json`, `0o600`, anti-symlink) blocks silent mid-session tool descriptor mutations with JSON-RPC error `-32003`.
+  - **Bidirectional Inspection & Audit Trail:** Enforces allow/deny tool wildcards (`-32001`), blocks path traversal and enforces `--allow-root` jails (`-32001`), blocks outbound secret exfiltration in `tools/call` arguments (`-32002`), blocks Unicode Bidi/zero-width & prompt-injection Tool Poisoning on `tools/list` (`-32004`; CPU ONNX classifier runs exclusively on extracted prose descriptions to prevent JSON-schema false positives), quarantines or hard-blocks Indirect Prompt Injection in `tools/call` outputs (`<vaegis_quarantined_tool_output>`), and logs every security event into the hash-chained `audit_trail.jsonl` (`actor_mode = "mcp_proxy"`). Includes `--snippet` IDE wrapper generator and Desktop `MCP Shield (⌘4)` Schema Pins & Snippet UI.
+- **Counter-AOF Behavioral Log Detectors & Cross-Host Fleet Correlation (`log_forensics/detectors.rs`, `fleet.rs`):**
+  - **Sub-5s Machine Cadence & Agentic Burst (`MachineCadenceBurst`):** Bounded `O(1)`-RAM per-IP sliding cadence windows and Welford inter-arrival tracking detecting high-velocity sub-5s fuzzing bursts and `2–25s` automated stage cadences typical of autonomous offensive frameworks (ARTEX/PentAGI).
+  - **Iterative Payload Mutation & 2-Pass URL Decode (`IterativePayloadMutation`):** Detects `4xx/5xx` error → structurally mutated payload retries on the same base endpoint (upgrading to `Critical` on subsequent `200`/`201`/`302` WAF bypass) plus bounded 2-pass `%`-decoding for double-encoding evasion (`%252e%252e%252f`).
+  - **5-Stage Kill-Chain Progression FSM (`KillChainProgression`):** Tracks per-IP compressed multi-stage progression (`Recon -> Auth Probe -> Exploit -> Post-Exploit/LOLBin -> Lateral/Exfil`) with chronological evidence anchors. Verified on Apple Silicon M4 scanning `100.0 MiB` (`753,063` lines) in **`1.77 s`** (`59.1 MB/s`) at **`21.4 MiB` Peak RSS** (`11.2 MiB` footprint), detecting all `7/7` planted Counter-AOF & web classes with `0` false positives and `NET TX: 0 B`.
+  - **Cross-Host Fleet Campaign Correlation (`correlate_fleet_nodes`):** Automatically detects `CoordinatedMultiHostIp`, `SharedSuspiciousBinaryHash`, `SharedC2OrDgaDomain`, and `LateralSshPivot` across `run_fleet_harness` nodes, surfaced across `vaegis fleet` (including `--fail-on`), TUI `1:LIVE` Fleet View, and Desktop `Harness & Fleet (⌘5)`.
+- **Passive Internal Deception — Canaries, Unicode Watermarks & Offloaded Tarpits (`crates/vaegis-core/src/canary.rs`, `vaegis canary`):**
+  - **Read-Only by Default (`--emit`, opt-in `--register`):** Emits synthetic `vaegis_cnry_*` API tokens, decoy `.env` fixtures, decoy HTTP routes, 16-bit-checksummed Unicode Zero-Width deception watermarks (exposing LLM/agent copy-paste exfiltration), and resource-capped Nginx/Caddy AI Tarpit snippets (`limit_conn`, `limit_req`, strict body/timeout caps; strictly internal passive deception — zero hacking-back).
+  - **Zero-FP Canary Tripwire (`CanaryTripwire`):** Registered markers in `canaries.json` (`0o600`, anti-symlink) and `--canary` flags automatically trigger `Critical` alerts (`VAEGIS-LOG-CANARY-001`) across `vaegis log analyze`, TUI `[L]`, and Desktop `Log Forensics (⌘9)`.
+- **Unified Defense-Side Exposure & Attack-Graph Engine (`crates/vaegis-core/src/exposure_graph.rs`, `vaegis graph`, MCP tool, TUI `[G]`, Desktop `⌘2`):**
+  - Unifies SAST, Deps/CISA KEV, IaC, MCP, Host/Fleet, and Log Forensics into a deterministic directed graph (`EntityNode`, `CausalEdge`, `AttackPath`, `ChokePoint`, `IncidentCase`) with cycle-safe shortest-path analysis (`max_depth = 6`) and greedy hitting-set **Top-K Choke-Point** ranking (`paths_broken`, `coverage_pct`, Read-Only HITL remediation).
+  - Available via `vaegis graph` (`ascii|md|json|sarif|html`, `--fail-on` `0`/`1`/`2`), MCP tool `vaegis_exposure_graph`, TUI `[G]` modal (`0` extra characters on the 120-column top bar; footer `<= 120` cols), and Desktop `Scanner (⌘2)`.
+
 ## [1.1.3] - 2026-12-15
 
 ### Added

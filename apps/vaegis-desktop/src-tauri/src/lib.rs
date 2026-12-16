@@ -88,6 +88,11 @@ pub fn run() {
             commands::cancel_log_analysis,
             commands::slice_log_window,
             commands::export_log_report,
+            commands::get_mcp_proxy_shield_info,
+            commands::list_canary_entries,
+            commands::emit_canary_pack,
+            commands::delete_canary_entry,
+            commands::build_workspace_exposure_graph,
         ])
         .build(tauri::generate_context!())
         .expect("error while building VAegis Community Desktop")

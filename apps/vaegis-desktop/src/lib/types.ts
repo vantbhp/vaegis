@@ -18,7 +18,15 @@ export type ViewStatus = "loading" | "empty" | "error" | "populated";
 
 export type AlertSeverity = "Critical" | "High" | "Medium" | "Low" | "Info";
 
-export type AlertSourceKind = "sast" | "deps" | "iac" | "mcp" | "live" | "log";
+export type AlertSourceKind =
+  | "sast"
+  | "deps"
+  | "iac"
+  | "mcp"
+  | "live"
+  | "log"
+  | "canary"
+  | "exposure";
 
 export type VaultModelCategory = "gguf" | "onnx" | "safetensors";
 
@@ -234,6 +242,132 @@ export interface McpInstallResultDto {
   backupPath: string | null;
   installed: boolean;
   unifiedDiff: string;
+}
+
+export interface McpToolPinDto {
+  serverId: string;
+  toolName: string;
+  schemaSha256: string;
+  firstSeenUtc: string;
+  lastVerifiedUtc: string;
+}
+
+export interface McpProxyShieldInfoDto {
+  pinStorePath: string;
+  pinnedTools: McpToolPinDto[];
+  wrapperSnippetJson: string;
+  netTxBytes: number;
+}
+
+export type CanaryKind =
+  | "bundle"
+  | "api_token"
+  | "env_secret"
+  | "decoy_route"
+  | "unicode_marker"
+  | "nginx_tarpit"
+  | "caddy_tarpit"
+  | "tarpit_snippet";
+
+export interface CanaryEntryDto {
+  id: string;
+  kind: string;
+  label: string;
+  marker: string;
+  decoyPayload: string;
+  placementHint: string;
+  createdAt: string;
+  active: boolean;
+}
+
+export interface CanaryRegistryDto {
+  registryPath: string;
+  entries: CanaryEntryDto[];
+  activeMarkerCount: number;
+}
+
+export interface EmitCanaryPackResponse {
+  kind: string;
+  label: string;
+  registered: boolean;
+  entries: CanaryEntryDto[];
+  nginxTarpitSnippet: string | null;
+  caddyTarpitSnippet: string | null;
+  passiveOnlyNotice: string;
+  registry: CanaryRegistryDto;
+  netTxBytes: number;
+}
+
+export interface ExposureEntityNodeDto {
+  id: string;
+  kind: string;
+  badge: string;
+  label: string;
+  severity: AlertSeverity | string;
+  crownJewel: boolean;
+  isCisaKev: boolean;
+  sourceAnchors: string[];
+}
+
+export interface ExposureCausalEdgeDto {
+  from: string;
+  to: string;
+  kind: string;
+  stageLabel: string;
+  weight: number;
+  evidenceRuleId: string;
+  rationale: string;
+  mitreAttack: string | null;
+  remediationHint: string;
+}
+
+export interface ExposureAttackPathDto {
+  id: string;
+  entryNodeId: string;
+  targetNodeId: string;
+  nodeIds: string[];
+  edgeRules: string[];
+  riskScore: number;
+  severity: AlertSeverity | string;
+  summary: string;
+  mitreChain: string[];
+}
+
+export interface ExposureChokePointDto {
+  rank: number;
+  nodeId: string;
+  label: string;
+  kind: string;
+  pathsBroken: number;
+  totalRiskReduced: number;
+  coveragePct: number;
+  primaryRuleId: string;
+  recommendedFix: string;
+}
+
+export interface ExposureIncidentCaseDto {
+  caseId: string;
+  title: string;
+  severity: AlertSeverity | string;
+  stagesObserved: string[];
+  affectedNodes: string[];
+  attackPathIds: string[];
+  topChokePoint: string | null;
+}
+
+export interface ExposureGraphReportDto {
+  generatedAt: string;
+  workspaceOrScope: string;
+  nodes: ExposureEntityNodeDto[];
+  edges: ExposureCausalEdgeDto[];
+  attackPaths: ExposureAttackPathDto[];
+  chokePoints: ExposureChokePointDto[];
+  incidentCases: ExposureIncidentCaseDto[];
+  externalEntrypoints: number;
+  crownJewels: number;
+  activeAttackerSignals: number;
+  netTxBytes: number;
+  markdown: string;
 }
 
 export interface ImportModelResponse {
@@ -900,6 +1034,23 @@ export interface FleetNodeReport {
   report: HarnessReport | null;
 }
 
+export type FleetCorrelationKind =
+  | "coordinated_multi_host_ip"
+  | "shared_suspicious_binary_hash"
+  | "shared_c2_or_dga_domain"
+  | "lateral_ssh_pivot";
+
+export interface FleetCorrelationDto {
+  id: string;
+  kind: FleetCorrelationKind | string;
+  severity: AlertSeverity | string;
+  indicator: string;
+  affected_hosts: string[];
+  summary: string;
+  mitre_attack: string;
+  suggested_containment_cmd: string;
+}
+
 export interface FleetReport {
   inspected_at: string;
   total_hosts: number;
@@ -913,6 +1064,7 @@ export interface FleetReport {
   telemetry_egress_bytes: number;
   elapsed_ms: number;
   nodes: FleetNodeReport[];
+  correlations: FleetCorrelationDto[];
 }
 
 export interface HarnessTemplatesResponse {
@@ -1052,10 +1204,30 @@ export interface EvidenceAnchorDto {
   quarantined: boolean;
 }
 
+export type LogAlertCategory =
+  | "ssh_brute_force"
+  | "password_spray"
+  | "privilege_escalation"
+  | "web_sqli"
+  | "web_path_traversal"
+  | "web_xss"
+  | "web_ssrf"
+  | "web_cmd_injection"
+  | "web_scanner_flood"
+  | "error_spike_5xx"
+  | "secret_leak"
+  | "log_poisoning"
+  | "dga_domain"
+  | "dns_beaconing"
+  | "machine_cadence_burst"
+  | "iterative_payload_mutation"
+  | "kill_chain_progression"
+  | "canary_tripwire";
+
 export interface LogAlertDto {
   id: string;
   ruleId: string;
-  category: string;
+  category: LogAlertCategory | string;
   severity: AlertSeverity;
   title: string;
   summary: string;

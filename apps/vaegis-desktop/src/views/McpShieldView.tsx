@@ -18,6 +18,7 @@ import { useI18n } from "../i18n";
 import {
   applyInstallVaegisMcp,
   discoverAndAuditIdeMcp,
+  getMcpProxyShieldInfo,
   pickScanDirectory,
   previewInstallVaegisMcp,
   readAuditTrail,
@@ -27,6 +28,7 @@ import type {
   DiscoveredIdeMcpDto,
   IdeMcpAuditResponse,
   McpInstallPreviewDto,
+  McpProxyShieldInfoDto,
   ViewStatus,
 } from "../lib/types";
 
@@ -80,6 +82,17 @@ export function McpShieldView() {
   const [pickingFolder, setPickingFolder] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  // v1.1.4 MCP Runtime Firewall (vaegis mcp-proxy) state
+  const [proxyServerId, setProxyServerId] = useState<string>("filesystem");
+  const [proxyCommand, setProxyCommand] = useState<string>("npx");
+  const [proxyArgsInput, setProxyArgsInput] = useState<string>(
+    "-y @modelcontextprotocol/server-filesystem /path/to/workspace"
+  );
+  const [proxyShieldInfo, setProxyShieldInfo] =
+    useState<McpProxyShieldInfoDto | null>(null);
+  const [proxyLoading, setProxyLoading] = useState<boolean>(false);
+  const [proxyError, setProxyError] = useState<string | null>(null);
+
   // HITL Install Preview Modal state
   const [previewingIde, setPreviewingIde] = useState<string | null>(null);
   const [installPreview, setInstallPreview] =
@@ -98,6 +111,30 @@ export function McpShieldView() {
       // Non-fatal in non-Tauri preview
     }
   }, []);
+
+  const loadProxyShieldInfo = useCallback(
+    async (opts?: { serverId?: string; command?: string; argsText?: string }) => {
+      setProxyLoading(true);
+      setProxyError(null);
+      try {
+        const effServer = (opts?.serverId ?? proxyServerId).trim() || "filesystem";
+        const effCmd = (opts?.command ?? proxyCommand).trim() || "npx";
+        const rawArgs = (opts?.argsText ?? proxyArgsInput).trim();
+        const parsedArgs = rawArgs.length > 0 ? rawArgs.split(/\s+/) : [];
+        const info = await getMcpProxyShieldInfo({
+          serverId: effServer,
+          command: effCmd,
+          args: parsedArgs,
+        });
+        setProxyShieldInfo(info);
+      } catch (err) {
+        setProxyError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setProxyLoading(false);
+      }
+    },
+    [proxyArgsInput, proxyCommand, proxyServerId]
+  );
 
   const runAudit = useCallback(
     async (wsOverride?: string) => {
@@ -119,6 +156,7 @@ export function McpShieldView() {
 
   useEffect(() => {
     void runAudit();
+    void loadProxyShieldInfo();
     // Initial mount discovery only
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -212,7 +250,7 @@ export function McpShieldView() {
               <Plug size={15} className="icon-accent" />
               <span>{t("mcp.title")}</span>
             </h2>
-            <p className="text-secondary" style={{ margin: 0, fontSize: "12.5px" }}>
+            <p className="text-secondary panel-subtitle-sm">
               {t("mcp.subtitle")}
             </p>
           </div>
@@ -440,7 +478,7 @@ export function McpShieldView() {
                           )}
 
                           {finding.remediationSummary && (
-                            <p className="detail-body" style={{ margin: 0 }}>
+                            <p className="detail-body m-0">
                               {finding.remediationSummary}
                             </p>
                           )}
@@ -452,7 +490,208 @@ export function McpShieldView() {
               </div>
             </section>
 
-            {/* 3. Recent actor_mode === "mcp" Audit Trail Events */}
+            {/* 3. MCP Runtime Firewall (vaegis mcp-proxy) — Inline L7 AI-Client Guard */}
+            <section className="panel">
+              <div className="panel-header">
+                <div className="stack-sm">
+                  <h3 className="panel-title panel-heading-inline">
+                    <ShieldCheck size={15} className="icon-emerald" />
+                    <span>{t("mcp.proxyTitle")}</span>
+                  </h3>
+                  <p className="text-secondary panel-subtitle-xs">
+                    {t("mcp.proxySubtitle")}
+                  </p>
+                </div>
+                <div className="row-wrap">
+                  <span className="badge badge-safe">
+                    <Lock size={11} />
+                    <span>{t("mcp.proxyBadge")}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    disabled={proxyLoading}
+                    onClick={() => void loadProxyShieldInfo()}
+                  >
+                    <RefreshCw
+                      size={11}
+                      className={proxyLoading ? "spin-inline" : undefined}
+                    />
+                    <span>{t("cta.refresh")}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="panel-body stack-md">
+                {proxyError && (
+                  <div role="alert" className="export-banner export-banner-err">
+                    <span className="text-crimson">{proxyError}</span>
+                  </div>
+                )}
+
+                {/* Cryptographic SHA-256 Schema Pins (OWASP MCP03) */}
+                <div className="stack-sm">
+                  <div className="row-between-wrap">
+                    <span className="field-label">
+                      {t("mcp.proxyPinsTitle", {
+                        count: proxyShieldInfo?.pinnedTools.length ?? 0,
+                      })}
+                    </span>
+                    {proxyShieldInfo && (
+                      <span className="mono-tech mono-xs text-muted">
+                        {t("mcp.proxyStorePathLabel")}:{" "}
+                        {proxyShieldInfo.pinStorePath}
+                      </span>
+                    )}
+                  </div>
+
+                  {!proxyShieldInfo || proxyShieldInfo.pinnedTools.length === 0 ? (
+                    <div className="export-banner">
+                      <span className="text-secondary panel-subtitle-xs">
+                        {t("mcp.proxyPinsEmpty")}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="table-wrap table-scroll-bounded">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>{t("mcp.proxyPinColServer")}</th>
+                            <th>{t("mcp.proxyPinColTool")}</th>
+                            <th>{t("mcp.proxyPinColSha")}</th>
+                            <th>{t("mcp.proxyPinColVerified")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {proxyShieldInfo.pinnedTools.map((pin) => (
+                            <tr key={`${pin.serverId}::${pin.toolName}`}>
+                              <td>
+                                <span className="badge badge-info mono-tech">
+                                  {pin.serverId}
+                                </span>
+                              </td>
+                              <td className="font-semibold mono-tech">
+                                {pin.toolName}
+                              </td>
+                              <td
+                                className="mono-tech mono-xs text-emerald"
+                                title={pin.schemaSha256}
+                              >
+                                {pin.schemaSha256.slice(0, 20)}...
+                              </td>
+                              <td className="mono-xs text-muted">
+                                {pin.lastVerifiedUtc
+                                  .replace("T", " ")
+                                  .slice(0, 19)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Wrapper JSON Snippet Generator */}
+                <div className="stack-sm border-top-divider">
+                  <div className="row-between-wrap">
+                    <span className="field-label">{t("mcp.proxyGenTitle")}</span>
+                    {proxyShieldInfo && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() =>
+                          void handleCopy(
+                            "mcp-proxy-snippet",
+                            proxyShieldInfo.wrapperSnippetJson
+                          )
+                        }
+                      >
+                        {copiedId === "mcp-proxy-snippet" ? (
+                          <Check size={11} />
+                        ) : (
+                          <Copy size={11} />
+                        )}
+                        <span>
+                          {copiedId === "mcp-proxy-snippet"
+                            ? t("cta.copied")
+                            : t("mcp.proxyCopySnippet")}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  <form
+                    className="stack-sm"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void loadProxyShieldInfo();
+                    }}
+                  >
+                    <div className="mcp-proxy-grid">
+                      <label className="mcp-proxy-field">
+                        <span className="field-label">
+                          {t("mcp.proxyServerIdLabel")}
+                        </span>
+                        <input
+                          type="text"
+                          className="input-field mono-tech"
+                          value={proxyServerId}
+                          onChange={(e) => setProxyServerId(e.target.value)}
+                          placeholder="filesystem"
+                        />
+                      </label>
+                      <label className="mcp-proxy-field">
+                        <span className="field-label">
+                          {t("mcp.proxyCommandLabel")}
+                        </span>
+                        <input
+                          type="text"
+                          className="input-field mono-tech"
+                          value={proxyCommand}
+                          onChange={(e) => setProxyCommand(e.target.value)}
+                          placeholder="npx"
+                        />
+                      </label>
+                      <label className="mcp-proxy-field">
+                        <span className="field-label">
+                          {t("mcp.proxyArgsLabel")}
+                        </span>
+                        <input
+                          type="text"
+                          className="input-field mono-tech"
+                          value={proxyArgsInput}
+                          onChange={(e) => setProxyArgsInput(e.target.value)}
+                          placeholder="-y @modelcontextprotocol/server-filesystem /workspace"
+                        />
+                      </label>
+                    </div>
+                    <div className="row-between-wrap">
+                      <span className="mono-xs text-muted">
+                        NET TX: {proxyShieldInfo?.netTxBytes ?? 0} B · OWASP MCP03
+                        SHA-256 Pinning
+                      </span>
+                      <button
+                        type="submit"
+                        className="btn btn-primary btn-xs"
+                        disabled={proxyLoading}
+                      >
+                        <Plug size={11} />
+                        <span>{t("mcp.proxyGenerateBtn")}</span>
+                      </button>
+                    </div>
+                  </form>
+
+                  {proxyShieldInfo && (
+                    <pre className="diff-block mcp-proxy-snippet-box mono-tech">
+                      {proxyShieldInfo.wrapperSnippetJson}
+                    </pre>
+                  )}
+                </div>
+              </div>
+            </section>
+
+            {/* 4. Recent actor_mode === "mcp" Audit Trail Events */}
             <section className="panel">
               <div className="panel-header">
                 <h3 className="panel-title panel-heading-inline">
@@ -546,7 +785,7 @@ export function McpShieldView() {
               </button>
             </div>
             <div className="modal-body-scroll">
-              <p className="text-secondary" style={{ margin: 0 }}>
+              <p className="text-secondary m-0">
                 {t("mcp.modalHint")}
               </p>
               <div className="vault-path-box mono-tech">

@@ -84,8 +84,8 @@ For Desktop releases, verify `SHA256SUMS-desktop` with `--bundle SHA256SUMS-desk
 ### 4. Verify GitHub SLSA Build Provenance Attestation
 
 ```bash
-gh attestation verify vaegis-v1.1.3-aarch64-apple-darwin.tar.gz --repo vantbhp/vaegis
-gh attestation verify VAegis-v1.1.3-aarch64-apple-darwin.dmg --repo vantbhp/vaegis
+gh attestation verify vaegis-v1.1.4-aarch64-apple-darwin.tar.gz --repo vantbhp/vaegis
+gh attestation verify VAegis-v1.1.4-aarch64-apple-darwin.dmg --repo vantbhp/vaegis
 ```
 
 ## Security Invariants
@@ -94,7 +94,7 @@ VAegis Community enforces the following architectural invariants across CLI, TUI
 
 - **Air-Gapped by Default (`NET TX: 0 B`):** Zero telemetry, zero background phone-home, and strict loopback binding (`127.0.0.1`) for local proxy and services. Outbound transport activates only when explicitly requested by the user (for example `--ssh`, `--webhook-url` over HTTPS/loopback, or explicit model `pull`).
 - **Model Weight Supply-Chain Safety (`CVE-2026-15976`):** Only SHA-256-verified `.safetensors`, `.gguf`, and `.onnx` model artifacts are permitted. Pickle and legacy checkpoint extensions (`.bin`, `.pt`, `.pth`, `.ckpt`, `.pkl`, `.pickle`) are unconditionally rejected.
-- **Read-Only Inspection Harness & Non-Agentic Community Boundary:** Local and Zero-Agent SSH host/network inspections execute read-only allowlisted probes only; VAegis Community never exposes autonomous shell execution, offensive network probing, or LLM function-calling write tools (`bash -c` / `sh -c` execution is forbidden). Local 4B Security Chat operates strictly in ephemeral RAM-only HITL mode (zero chat history written to disk).
+- **Read-Only Inspection Harness & Inline L7 AI-Client Guard Boundary:** Local and Zero-Agent SSH host/network inspections execute read-only allowlisted probes only; VAegis Community never exposes autonomous shell execution, offensive network probing, or LLM function-calling write tools (`bash -c` / `sh -c` execution is forbidden). Local 4B Security Chat operates strictly in ephemeral RAM-only HITL mode (zero chat history written to disk). The opt-in `vaegis mcp-proxy` firewall acts strictly as an **Inline L7 AI-Client Guard** on stdio JSON-RPC (`NET TX: 0 B`, zero host OS or firewall mutation), and `vaegis canary` emits strictly internal passive deception artifacts only (zero outbound counter-attacks or hacking-back).
 - **Official Model Provenance (`OFFICIAL VAEGIS-4B ✓` vs `CUSTOM / UNVERIFIED MODEL`):** VAegis verifies local `.gguf` files against the official `vantbhp/VAegis-4B-Looped` SHA-256 digests (`Q4_K_M`: `ef05eb4710c77b33383276e2257e31080af49acb64b3d007e313526668c39bb2`; `Q8_0`: `bdf15a14dd96c18b162e3d96e0bfd2e94a961bf0bf150bd986093891767c89a5`). Third-party or modified GGUF artifacts are explicitly labeled `CUSTOM / UNVERIFIED MODEL` across CLI, TUI, and Desktop. Organizations can enforce official-only weights by setting `require_verified_models = true` in `config.toml` (or `VAEGIS_REQUIRE_VERIFIED_MODELS=true`).
 - **Tamper-Evident Audit Logging:** Scan, guard, and inspect operations can emit chained audit records verifiable offline via `vaegis audit verify`.
 

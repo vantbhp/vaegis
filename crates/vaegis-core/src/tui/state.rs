@@ -8,6 +8,7 @@ use crate::baseline::{
     canonical_rule_id, compute_alert_fingerprint, upsert_baseline_entry, BaselineEntry, BaselineTtl,
 };
 use crate::config::{save_config, VaegisConfig, VALID_PERF_PROFILES};
+use crate::exposure_graph::{ExposureGraphBuilder, ExposureGraphReport};
 use crate::fleet::{
     discover_ssh_config_hosts, load_fleet_inventory, save_fleet_inventory_atomic,
     upsert_fleet_host, FleetHostEntry, FleetReport, DEFAULT_FLEET_CONCURRENCY,
@@ -560,6 +561,7 @@ pub enum ActiveModal {
     Help,
     Settings,
     LogForensics,
+    ExposureGraph,
     HostWatchControl {
         ssh_target: String,
         watch_enabled: bool,
@@ -1233,6 +1235,9 @@ pub struct TuiApp {
     pub native_clipboard_enabled: bool,
     pub chat: TuiChatState,
     pub log_forensics: LogForensicsUiState,
+    pub exposure_graph: Option<ExposureGraphReport>,
+    pub exposure_graph_scroll: usize,
+    pub exposure_graph_tab: usize,
     pub(crate) preloaded_doctor_report: Option<DoctorReport>,
     pub(crate) scan_options_dirty: bool,
     pub(crate) pending_osc52: Option<String>,
@@ -1331,6 +1336,9 @@ impl TuiApp {
             native_clipboard_enabled: false,
             chat: TuiChatState::default(),
             log_forensics: LogForensicsUiState::default(),
+            exposure_graph: None,
+            exposure_graph_scroll: 0,
+            exposure_graph_tab: 0,
             preloaded_doctor_report: None,
             scan_options_dirty: false,
             pending_osc52: None,
@@ -2786,6 +2794,66 @@ impl TuiApp {
         self.set_modal(ActiveModal::DoctorOverlay { scroll: 0 });
     }
 
+    /// Synthesizes an offline (`NET TX: 0 B`) `ExposureGraphReport` from all findings currently
+    /// loaded in the TUI session (static alerts, live host harness, multi-host fleet, and log
+    /// forensics) and opens `ActiveModal::ExposureGraph`.
+    pub fn open_exposure_graph_modal(&mut self) {
+        let scope = self
+            .scan_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .or_else(|| self.latest_harness_report.as_ref().map(|r| r.target.clone()))
+            .or_else(|| {
+                self.log_forensics
+                    .report
+                    .as_ref()
+                    .map(|r| r.primary_source.clone())
+            })
+            .unwrap_or_else(|| "tui-session".to_string());
+
+        let mut builder = ExposureGraphBuilder::new(scope.clone());
+
+        if !self.alerts.is_empty() {
+            let summary = ScanSummary {
+                target_path: scope,
+                scanned_files: self.alerts.len(),
+                skipped_files: 0,
+                alerts: self.alerts.clone(),
+                filtered_benign_count: self.telemetry.filtered_benign_count,
+                hallucination_rejected_count: self.unverified_count(),
+                redacted_secrets_count: self.total_session_redaction_count(),
+                scanned_at: Timestamp::now().to_string(),
+                tier: self.tier,
+                air_gapped: self.telemetry.net_tx_bytes == 0,
+                read_only: true,
+                blind_spots: self.blind_spots.clone(),
+            };
+            builder.ingest_scan_summary(&summary);
+        }
+        if let Some(ref harness) = self.latest_harness_report {
+            builder.ingest_harness_report(harness);
+        }
+        if let Some(ref fleet) = self.latest_fleet_report {
+            builder.ingest_fleet_report(fleet);
+        }
+        if let Some(ref log_report) = self.log_forensics.report {
+            builder.ingest_log_report(log_report);
+        }
+
+        let report = builder.build(8);
+        self.status_message = Some(format!(
+            "Exposure Graph: {} nodes | {} edges | {} attack paths | {} choke points (NET TX: 0 B)",
+            report.nodes.len(),
+            report.edges.len(),
+            report.attack_paths.len(),
+            report.choke_points.len()
+        ));
+        self.exposure_graph = Some(report);
+        self.exposure_graph_scroll = 0;
+        self.exposure_graph_tab = 0;
+        self.set_modal(ActiveModal::ExposureGraph);
+    }
+
     /// Persists the Mute-to-Baseline entry with TTL to `baseline.json` and appends an audit record (`actor_mode = "tui"`).
     fn confirm_mute_baseline(&mut self, ttl_index: usize, raw_reason: String) {
         let Some(indices_idx) = self.filtered_item_indices().get(self.selected_index).copied()
@@ -3224,6 +3292,7 @@ impl TuiApp {
             }
             KeyCode::Char('F') => self.open_fleet_matrix(),
             KeyCode::Char('L') => self.open_log_forensics_modal(),
+            KeyCode::Char('G') => self.open_exposure_graph_modal(),
             KeyCode::Char('h') => self.open_host_watch_modal(),
             KeyCode::Char('g') => {
                 self.set_modal(ActiveModal::QuarantineInspector {
@@ -3296,7 +3365,7 @@ impl TuiApp {
                 self.chat.follow_tail = false;
                 self.chat.scroll_offset = 0;
             }
-            KeyCode::Char('G') | KeyCode::End => {
+            KeyCode::End => {
                 self.chat.scroll_offset = self.chat.last_max_scroll;
                 self.chat.follow_tail = true;
             }
@@ -3648,6 +3717,9 @@ impl TuiApp {
             KeyCode::Char('L') => {
                 self.open_log_forensics_modal();
             }
+            KeyCode::Char('G') => {
+                self.open_exposure_graph_modal();
+            }
             KeyCode::Char('I') => {
                 if self.mode == TuiMode::Live && self.live_sub_view == LiveSubView::FleetMatrix {
                     self.import_ssh_config_into_fleet();
@@ -3825,7 +3897,7 @@ impl TuiApp {
                     self.detail_scroll = 0;
                 }
             },
-            KeyCode::Char('G') | KeyCode::End => match self.active_pane {
+            KeyCode::End => match self.active_pane {
                 ActivePane::AlertFeed => {
                     let len = self.filtered_item_indices().len();
                     if len > 0 {
@@ -3850,6 +3922,50 @@ impl TuiApp {
             ActiveModal::LogForensics => {
                 self.handle_log_forensics_modal_key(code);
             }
+            ActiveModal::ExposureGraph => match code {
+                KeyCode::Esc | KeyCode::Char('G') => {
+                    self.set_modal(ActiveModal::None);
+                }
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                }
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                    self.exposure_graph_tab = (self.exposure_graph_tab + 1) % 3;
+                    self.exposure_graph_scroll = 0;
+                }
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                    self.exposure_graph_tab = (self.exposure_graph_tab + 2) % 3;
+                    self.exposure_graph_scroll = 0;
+                }
+                KeyCode::Char('1') => {
+                    self.exposure_graph_tab = 0;
+                    self.exposure_graph_scroll = 0;
+                }
+                KeyCode::Char('2') => {
+                    self.exposure_graph_tab = 1;
+                    self.exposure_graph_scroll = 0;
+                }
+                KeyCode::Char('3') => {
+                    self.exposure_graph_tab = 2;
+                    self.exposure_graph_scroll = 0;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.exposure_graph_scroll = self.exposure_graph_scroll.saturating_add(1);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.exposure_graph_scroll = self.exposure_graph_scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    self.exposure_graph_scroll = self.exposure_graph_scroll.saturating_add(8);
+                }
+                KeyCode::PageUp => {
+                    self.exposure_graph_scroll = self.exposure_graph_scroll.saturating_sub(8);
+                }
+                KeyCode::Home => {
+                    self.exposure_graph_scroll = 0;
+                }
+                _ => {}
+            },
             ActiveModal::Help => match code {
                 KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter => {
                     self.set_modal(ActiveModal::None);

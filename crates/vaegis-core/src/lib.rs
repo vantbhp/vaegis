@@ -3,8 +3,10 @@
 
 pub mod audit_log;
 pub mod baseline;
+pub mod canary;
 pub mod config;
 pub mod deps_audit;
+pub mod exposure_graph;
 pub mod fleet;
 pub mod guard_deterministic;
 pub mod guard_onnx;
@@ -13,6 +15,7 @@ pub mod iac_audit;
 pub mod local_chat;
 pub mod log_forensics;
 pub mod mcp_audit;
+pub mod mcp_proxy;
 pub mod models;
 pub mod network_harness;
 pub mod paths;
@@ -32,6 +35,14 @@ pub use baseline::{
     save_baseline_atomic, upsert_baseline_entry, BaselineEntry, BaselineError, BaselineStore,
     BaselineTtl, BASELINE_SCHEMA_VERSION,
 };
+pub use canary::{
+    active_canary_markers, canary_hit_to_verified_alert, detect_zero_width_watermark,
+    emit_canary_bundle, emit_canary_entry, emit_caddy_tarpit_config, emit_nginx_tarpit_config,
+    encode_zero_width_watermark, load_canary_registry, register_canary, remove_canary,
+    save_canary_registry_atomic, CanaryBundle, CanaryEntry, CanaryError, CanaryKind, CanaryMatcher,
+    CanaryRegistry, CanaryTripHit, CANARY_REGISTRY_SCHEMA_VERSION, CANARY_TOKEN_PREFIX,
+    DEFAULT_TARPIT_MAX_CONNS_PER_IP, MAX_TARPIT_CONNS_PER_IP,
+};
 pub use config::{
     get_config_value, load_effective_config, load_effective_config_with_env, save_config,
     set_config_value, validate_config, wildcard_matches, ConfigError, LoadedConfig,
@@ -45,11 +56,19 @@ pub use deps_audit::{
     DepsAuditError, DepsAuditReport, KevAttackMetadata, KevFreshnessStatus, LockedDependency,
     OfflineAdvisory, OutdatedFinding, EMBEDDED_KEV_CATALOG_DATE, KEV_STALE_DAYS,
 };
+pub use exposure_graph::{
+    exposure_graph_to_scan_summary, exposure_graph_to_verified_alerts,
+    render_exposure_graph_ascii, render_exposure_graph_markdown, AttackPath, CausalEdge,
+    CausalEdgeKind, ChokePoint, EntityNode, EntityNodeKind, ExposureGraphBuilder,
+    ExposureGraphReport, IncidentCase, DEFAULT_MAX_PATH_DEPTH, DEFAULT_TOP_K_CHOKE_POINTS,
+    MAX_ATTACK_PATHS,
+};
 pub use fleet::{
-    discover_ssh_config_hosts, load_fleet_inventory, parse_ssh_config_hosts, remove_fleet_host,
-    run_fleet_harness, save_fleet_inventory_atomic, upsert_fleet_host, validate_fleet_host,
-    FleetError, FleetHostEntry, FleetHostStatus, FleetInventory, FleetNodeReport, FleetReport,
-    DEFAULT_FLEET_CONCURRENCY, MAX_FLEET_HOSTS,
+    correlate_fleet_nodes, discover_ssh_config_hosts, load_fleet_inventory, parse_ssh_config_hosts,
+    remove_fleet_host, run_fleet_harness, save_fleet_inventory_atomic, upsert_fleet_host,
+    validate_fleet_host, FleetCorrelationFinding, FleetCorrelationKind, FleetError, FleetHostEntry,
+    FleetHostStatus, FleetInventory, FleetNodeReport, FleetReport, DEFAULT_FLEET_CONCURRENCY,
+    MAX_FLEET_HOSTS,
 };
 pub use guard_deterministic::{
     apply_crown_jewel_policy, shannon_entropy, sort_alerts_by_priority, CandidateFinding,
@@ -77,9 +96,9 @@ pub use local_chat::{
 };
 pub use log_forensics::{
     analyze_log_file, analyze_log_files, analyze_log_reader, build_forensic_brief,
-    format_bytes_human, log_report_to_scan_summary, log_report_to_verified_alerts,
-    read_bounded_line, render_log_report_markdown, slice_log_window, BoundedLineMeta,
-    EvidenceAnchor, ForensicBrief, LogAlert, LogAlertCategory, LogAnalyzeOptions,
+    format_bytes_human, has_zero_width_deception_marker, log_report_to_scan_summary,
+    log_report_to_verified_alerts, read_bounded_line, render_log_report_markdown, slice_log_window,
+    BoundedLineMeta, EvidenceAnchor, ForensicBrief, LogAlert, LogAlertCategory, LogAnalyzeOptions,
     LogForensicReport, LogForensicsError, LogFormat, LogProgress, LogSliceLine, LogSliceWindow,
     LogTemplateCluster, SshLogStreamConfig, TimeBucketMetric, TopEntityStat,
     DEFAULT_FORENSIC_BRIEF_MAX_BYTES, DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_LINE_BYTES,
@@ -90,6 +109,15 @@ pub use mcp_audit::{
     audit_mcp_and_agent_configs_with_policy, discover_ide_mcp_configs_for,
     discover_local_ide_mcp_configs, preview_install_vaegis_mcp, DiscoveredIdeMcp, McpAuditError,
     McpAuditReport, McpInstallPreview, McpInstallResult,
+};
+pub use mcp_proxy::{
+    compute_tool_schema_sha256, detect_deceptive_unicode, generate_mcp_proxy_wrapper_snippet,
+    load_mcp_schema_pins, read_mcp_frame, run_mcp_proxy_streams, run_stdio_mcp_proxy,
+    save_mcp_schema_pins_atomic, write_mcp_frame, McpFirewallEngine, McpFrameMode,
+    McpInspectionOutcome, McpProxyDecision, McpProxyDecisionKind, McpProxyError, McpProxyEvent,
+    McpProxyMode, McpProxyPolicy, McpProxyStats, McpSchemaPinStore, McpToolPin,
+    DEFAULT_MAX_MCP_MESSAGE_BYTES, JSONRPC_ERR_POLICY_DENIED, JSONRPC_ERR_PROMPT_INJECTION,
+    JSONRPC_ERR_SCHEMA_RUG_PULL, JSONRPC_ERR_SECRET_EGRESS, MCP_SCHEMA_PIN_STORE_VERSION,
 };
 pub use models::{
     AlertSourceKind, BlindSpot, ComplianceTag, EvidenceSnippet, QuarantineDetail,

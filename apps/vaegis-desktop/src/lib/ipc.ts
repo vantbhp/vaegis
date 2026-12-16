@@ -5,9 +5,13 @@ import type {
   AuditLogEntryDto,
   AuditLogStatusResponse,
   BaselineEntryDto,
+  CanaryKind,
+  CanaryRegistryDto,
+  EmitCanaryPackResponse,
   ExportReportFormat,
   ExportReportResponse,
   ExportScanMeta,
+  ExposureGraphReportDto,
   FileContextWindowDto,
   FleetHostEntry,
   FleetReport,
@@ -30,6 +34,7 @@ import type {
   LogSliceWindowDto,
   McpInstallPreviewDto,
   McpInstallResultDto,
+  McpProxyShieldInfoDto,
   PerfProfile,
   RagSearchResponse,
   RagStatusResponse,
@@ -551,4 +556,56 @@ export async function exportLogReport(
   args: ExportLogReportArgs
 ): Promise<ExportReportResponse> {
   return invokeTauri<ExportReportResponse>("export_log_report", args);
+}
+
+export interface GetMcpProxyShieldInfoArgs {
+  serverId?: string | null;
+  command?: string | null;
+  args?: string[] | null;
+}
+
+export async function getMcpProxyShieldInfo(
+  params?: GetMcpProxyShieldInfoArgs
+): Promise<McpProxyShieldInfoDto> {
+  return invokeTauri<McpProxyShieldInfoDto>("get_mcp_proxy_shield_info", {
+    serverId: params?.serverId ?? undefined,
+    command: params?.command ?? undefined,
+    args: params?.args ?? undefined,
+  });
+}
+
+export async function listCanaryEntries(): Promise<CanaryRegistryDto> {
+  return invokeTauri<CanaryRegistryDto>("list_canary_entries", {});
+}
+
+export interface EmitCanaryPackArgs {
+  kind: CanaryKind | string;
+  label: string;
+  register: boolean;
+  maxConns?: number;
+}
+
+export async function emitCanaryPack(
+  args: EmitCanaryPackArgs
+): Promise<EmitCanaryPackResponse> {
+  return invokeTauri<EmitCanaryPackResponse>("emit_canary_pack", {
+    kind: args.kind,
+    label: args.label,
+    register: args.register,
+    maxConns: args.maxConns,
+  });
+}
+
+export async function deleteCanaryEntry(id: string): Promise<CanaryRegistryDto> {
+  return invokeTauri<CanaryRegistryDto>("delete_canary_entry", { id });
+}
+
+export async function buildWorkspaceExposureGraph(
+  targetPath: string,
+  topK?: number
+): Promise<ExposureGraphReportDto> {
+  return invokeTauri<ExposureGraphReportDto>("build_workspace_exposure_graph", {
+    targetPath,
+    topK,
+  });
 }

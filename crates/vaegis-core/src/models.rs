@@ -175,6 +175,8 @@ pub enum AlertSourceKind {
     McpAgent,
     LiveHarness,
     LogForensics,
+    CanaryTripwire,
+    ExposureGraph,
 }
 
 impl AlertSourceKind {
@@ -186,6 +188,8 @@ impl AlertSourceKind {
             AlertSourceKind::McpAgent => "MCP",
             AlertSourceKind::LiveHarness => "LIVE",
             AlertSourceKind::LogForensics => "LOGS",
+            AlertSourceKind::CanaryTripwire => "CANARY",
+            AlertSourceKind::ExposureGraph => "GRAPH",
         }
     }
 }

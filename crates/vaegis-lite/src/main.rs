@@ -18,37 +18,43 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing_subscriber::EnvFilter;
 use vaegis_core::tui::TuiMode;
 use vaegis_core::{
-    alert_fingerprint, analyze_log_files, analyze_log_reader, append_audit_entry,
-    apply_baseline_store, apply_crown_jewel_policy, audit_dependencies, audit_iac_directory,
-    audit_iac_file, audit_mcp_and_agent_configs_with_policy, build_launcher_plan_with_profile,
-    canonical_rule_id, check_kev_catalog_freshness, check_outdated_online, compute_file_sha256,
-    compute_fit_plan, default_platform_paths, default_vn_compliance_docs,
-    detect_performance_cores, discover_local_models, discover_ssh_config_hosts, doctor_check,
-    export_cyclonedx_sbom, export_report_html, export_sarif_with_blind_spots, format_bytes_human,
+    active_canary_markers, alert_fingerprint, analyze_log_files, analyze_log_reader,
+    append_audit_entry, apply_baseline_store, apply_crown_jewel_policy, audit_dependencies,
+    audit_iac_directory, audit_iac_file, audit_mcp_and_agent_configs_with_policy,
+    build_launcher_plan_with_profile, canonical_rule_id, check_kev_catalog_freshness,
+    check_outdated_online, compute_file_sha256, compute_fit_plan, default_platform_paths,
+    default_vn_compliance_docs, detect_performance_cores, discover_local_models,
+    discover_ssh_config_hosts, doctor_check, emit_caddy_tarpit_config, emit_canary_bundle,
+    emit_canary_entry, emit_nginx_tarpit_config, export_cyclonedx_sbom, export_report_html,
+    export_sarif_with_blind_spots, exposure_graph_to_scan_summary,
+    exposure_graph_to_verified_alerts, format_bytes_human, generate_mcp_proxy_wrapper_snippet,
     generate_vps_ro_setup_script, generate_watch_systemd_unit, get_config_value,
-    is_strict_loopback_http_url, load_baseline, load_effective_config,
+    is_strict_loopback_http_url, load_baseline, load_canary_registry, load_effective_config,
     load_effective_config_with_env, load_fleet_inventory, log_report_to_scan_summary,
     log_report_to_verified_alerts, probe_local_llm_health, read_audit_entries, read_bounded_line,
-    remove_fleet_host, render_log_report_markdown, run_fleet_harness, run_harness,
-    run_interactive_tui, save_baseline_atomic, save_config, save_fleet_inventory_atomic,
-    select_profile, serve_proxy, set_config_value, sha256_hex, slice_log_window,
-    sort_alerts_by_priority, stream_guarded_chat_turn, test_ssh_connection,
+    register_canary, remove_canary, remove_fleet_host, render_exposure_graph_ascii,
+    render_exposure_graph_markdown, render_log_report_markdown, run_fleet_harness, run_harness,
+    run_interactive_tui, run_stdio_mcp_proxy, save_baseline_atomic, save_config,
+    save_fleet_inventory_atomic, select_profile, serve_proxy, set_config_value, sha256_hex,
+    slice_log_window, sort_alerts_by_priority, stream_guarded_chat_turn, test_ssh_connection,
     update_advisory_snapshot_online, upsert_fleet_host, validate_webhook_url,
     validate_weight_extension, verify_audit_chain, verify_weight_artifact, AiGuardConfig,
     AiGuardEngine, AlertTier, AttachedSecurityContext, AuditEventInput, AuditLogEntry,
-    BaselineEntry, BaselineStore, ChatGuardSummary, ChatRagCitation, ChatTurnMetrics,
-    ChatTurnOptions, ChatTurnResult, DepsAuditReport, DeterministicScanner, DoctorReport,
-    EphemeralChatSession, FitPill, FleetHostEntry, FleetHostStatus, FleetReport, GuardEngineMode,
-    GuardError, HardwareFitPlan, HarnessConfig, HarnessReport, HarnessVerificationStatus,
+    BaselineEntry, BaselineStore, CanaryEntry, CanaryKind, ChatGuardSummary, ChatRagCitation,
+    ChatTurnMetrics, ChatTurnOptions, ChatTurnResult, DepsAuditReport, DeterministicScanner,
+    DoctorReport, EphemeralChatSession, ExposureGraphBuilder, ExposureGraphReport, FitPill,
+    FleetHostEntry, FleetHostStatus, FleetReport, GuardEngineMode, GuardError, HardwareFitPlan,
+    HarnessConfig, HarnessReport, HarnessSeverity, HarnessVerificationStatus,
     InferencePerfProfile, KevFreshnessStatus, LoadedConfig, LocalLlmHealth, LogAnalyzeOptions,
-    LogForensicReport, LogFormat, LogProgress, LogSliceWindow, OfflineRagIndex, PlatformPaths,
-    ProxyConfig, ScanOptions, ScanSummary, SecretRedactor, Severity, SshLogStreamConfig,
-    TelemetrySnapshot, Tier, TuiApp, VaegisConfig, VerifiedAlert, WeightFormat,
-    WeightSecurityError, DEFAULT_FLEET_CONCURRENCY, DEFAULT_FORENSIC_BRIEF_MAX_BYTES,
+    LogForensicReport, LogFormat, LogProgress, LogSliceWindow, McpProxyMode, McpProxyPolicy,
+    OfflineRagIndex, PlatformPaths, ProxyConfig, ScanOptions, ScanSummary, SecretRedactor,
+    Severity, SshLogStreamConfig, TelemetrySnapshot, Tier, TuiApp, VaegisConfig, VerifiedAlert,
+    WeightFormat, WeightSecurityError, DEFAULT_FLEET_CONCURRENCY, DEFAULT_FORENSIC_BRIEF_MAX_BYTES,
     DEFAULT_LOCAL_LLM_ENDPOINT, DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_LINE_BYTES,
-    FORBIDDEN_PICKLE_EXTENSIONS, GENESIS_PREV_HASH, LOW_RAM_FORENSIC_BRIEF_MAX_BYTES,
-    MAX_CHAT_ATTACHMENT_BYTES, PINNED_GUARD_ONNX_FILENAME, PINNED_GUARD_ONNX_SHA256,
-    PINNED_GUARD_TOKENIZER_SHA256, VALID_ACTOR_MODES, VALID_CONFIG_KEYS, VALID_PERF_PROFILES,
+    DEFAULT_TOP_K_CHOKE_POINTS, FORBIDDEN_PICKLE_EXTENSIONS, GENESIS_PREV_HASH,
+    LOW_RAM_FORENSIC_BRIEF_MAX_BYTES, MAX_CHAT_ATTACHMENT_BYTES, PINNED_GUARD_ONNX_FILENAME,
+    PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256, VALID_ACTOR_MODES, VALID_CONFIG_KEYS,
+    VALID_PERF_PROFILES,
 };
 
 const BRAND_NAME: &str = "VAegis Community";
@@ -174,6 +180,77 @@ enum InspectFailOn {
     L3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum McpProxyModeArg {
+    Enforce,
+    #[value(name = "audit", alias = "audit_only")]
+    Audit,
+}
+
+impl From<McpProxyModeArg> for McpProxyMode {
+    fn from(mode: McpProxyModeArg) -> Self {
+        match mode {
+            McpProxyModeArg::Enforce => McpProxyMode::Enforce,
+            McpProxyModeArg::Audit => McpProxyMode::AuditOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CanaryEmitKind {
+    All,
+    Token,
+    Env,
+    Route,
+    Unicode,
+    #[value(name = "tarpit-nginx")]
+    TarpitNginx,
+    #[value(name = "tarpit-caddy")]
+    TarpitCaddy,
+}
+
+#[derive(Debug, Subcommand)]
+enum CanaryCommands {
+    /// Emit passive internal deception decoys/honeytokens (read-only by default; pass --register to persist).
+    Emit {
+        /// Artifact kind: all, token, env, route, unicode, tarpit-nginx, or tarpit-caddy.
+        #[arg(long, value_enum, default_value = "all")]
+        kind: CanaryEmitKind,
+        /// Human label for the emitted decoy artifact (default: "vaegis-decoy").
+        #[arg(long, default_value = "vaegis-decoy")]
+        label: String,
+        /// Max concurrent connections per IP for generated Nginx/Caddy passive tarpit snippets (default: 8).
+        #[arg(long = "max-conns", default_value_t = 8)]
+        max_conns: u32,
+        /// Opt-in: persist emitted canary tripwire markers into `canaries.json` (default: false, read-only).
+        #[arg(long, default_value_t = false)]
+        register: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List registered passive canary tripwires in `canaries.json`.
+    List {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a registered passive canary tripwire from `canaries.json` by ID.
+    Remove {
+        /// Canary entry ID to remove.
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum GraphOutputFormat {
+    Ascii,
+    Md,
+    Json,
+    Sarif,
+    Html,
+}
+
 #[derive(Debug, Subcommand)]
 enum DepsCommands {
     /// Offline lockfile SBOM & CVE/CISA-KEV vulnerability audit (NET TX: 0 B unless --online-outdated).
@@ -280,9 +357,12 @@ enum FleetCommands {
         /// Per-host SSH timeout in seconds (default: 15).
         #[arg(long, default_value_t = 15)]
         timeout: u64,
-        /// Exit with code 1 if any host has L2/L3 findings or is OFFLINE.
+        /// Exit with code 1 if any host has L2/L3 findings, cross-host correlations, or is OFFLINE.
         #[arg(long = "fail-on-alert")]
         fail_on_alert: bool,
+        /// Exit with code 1 if any host finding or cross-host campaign correlation meets or exceeds this severity.
+        #[arg(long = "fail-on", value_enum)]
+        fail_on: Option<FailOnSeverity>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -464,6 +544,12 @@ enum LogCommands {
         /// Optional path to a local SHA-256-verified `.onnx` guard model.
         #[arg(long)]
         model: Option<PathBuf>,
+        /// Additional canary/honeytoken marker(s) to watch with zero-FP Critical priority (repeatable).
+        #[arg(long = "canary")]
+        canary: Vec<String>,
+        /// Disable auto-loading active canary markers from local `canaries.json`.
+        #[arg(long = "no-canary-registry", default_value_t = false)]
+        no_canary_registry: bool,
         /// Exit with code 1 if any deterministic finding meets or exceeds this severity.
         #[arg(long = "fail-on", value_enum)]
         fail_on: Option<FailOnSeverity>,
@@ -515,6 +601,7 @@ enum LogCommands {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Inspect local hardware, static VRAM/RAM pool profile, and air-gapped readiness.
     Doctor {
@@ -891,6 +978,88 @@ enum Commands {
         /// Optional offline RAG snapshot directory.
         #[arg(long)]
         snapshot: Option<PathBuf>,
+    },
+    /// Inline L7 AI-Client Guard: wrap any stdio MCP server with policy, schema pinning, secret & injection firewall (NET TX: 0 B).
+    McpProxy {
+        /// Logical identifier for the wrapped upstream MCP server (used for SHA-256 schema pins & audit logs).
+        #[arg(long = "server-id", default_value = "upstream-mcp")]
+        server_id: String,
+        /// Enforcement mode: `enforce` (active block/quarantine) or `audit` (passive observe & log).
+        #[arg(long, value_enum, default_value = "enforce")]
+        mode: McpProxyModeArg,
+        /// Repeatable glob pattern of allowed upstream tool names (empty = allow all except denied).
+        #[arg(long = "allow-tool")]
+        allow_tool: Vec<String>,
+        /// Repeatable glob pattern of denied upstream tool names (always takes precedence).
+        #[arg(long = "deny-tool")]
+        deny_tool: Vec<String>,
+        /// Repeatable workspace root directory allowed for file path arguments (blocks path traversal).
+        #[arg(long = "allow-root")]
+        allow_root: Vec<PathBuf>,
+        /// Hard-block prompt injections in tool output with JSON-RPC `-32004` instead of quarantining.
+        #[arg(long = "strict-injection")]
+        strict_injection: bool,
+        /// Disable TOFU cryptographic SHA-256 tool-schema pinning (OWASP MCP03 protection).
+        #[arg(long = "no-pin")]
+        no_pin: bool,
+        /// Disable Layer-1 outbound secret egress blocking on `tools/call` arguments.
+        #[arg(long = "no-secret-guard")]
+        no_secret_guard: bool,
+        /// Disable Layer-2 prompt injection & tool poisoning inspection on upstream responses.
+        #[arg(long = "no-injection-guard")]
+        no_injection_guard: bool,
+        /// Optional custom path for the SHA-256 schema pin store (defaults to `<data_dir>/mcp_schema_pins.json`).
+        #[arg(long = "pin-file")]
+        pin_file: Option<PathBuf>,
+        /// Print a ready-to-paste MCP client JSON wrapper snippet (Claude Desktop / Cursor / Antigravity) and exit 0.
+        #[arg(long)]
+        snippet: bool,
+        /// Upstream MCP server command and arguments after `--` (e.g. `-- npx -y @modelcontextprotocol/server-filesystem /tmp`).
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Emit and manage passive internal deception honeytokens, decoy routes, Unicode watermarks, and tarpit offload snippets.
+    Canary {
+        #[command(subcommand)]
+        action: CanaryCommands,
+    },
+    /// Build a unified offline Defense-Side Exposure & Attack Graph with Top-K Choke-Point Pruning (NET TX: 0 B locally).
+    Graph {
+        /// Target workspace path (defaults to `.`).
+        path: Option<PathBuf>,
+        /// Include offline lockfile dependency CVE/CISA-KEV audit (default: all layers enabled when none explicitly selected).
+        #[arg(long)]
+        deps: bool,
+        /// Include Infrastructure-as-Code (Dockerfile, K8s, Terraform, GitHub Actions, Nginx) audit.
+        #[arg(long)]
+        iac: bool,
+        /// Include MCP & AI-agent config audit.
+        #[arg(long)]
+        mcp: bool,
+        /// Skip source code SAST scanning.
+        #[arg(long = "no-sast")]
+        no_sast: bool,
+        /// Optional repeatable local log file path(s) to ingest into the exposure graph.
+        #[arg(long = "log")]
+        log: Vec<PathBuf>,
+        /// Optional read-only SSH target (`vaegis-ro@host`) to inspect and correlate into the exposure graph.
+        #[arg(long)]
+        ssh: Option<String>,
+        /// Run multi-host read-only SSH fleet harness (`fleet.toml`) and correlate into the exposure graph.
+        #[arg(long)]
+        fleet: bool,
+        /// Number of Top-K remediation choke points to prioritize (default: 5).
+        #[arg(long = "top-chokes", default_value_t = DEFAULT_TOP_K_CHOKE_POINTS)]
+        top_chokes: usize,
+        /// Output format: ascii, md, json, sarif, or html (default: ascii).
+        #[arg(long, value_enum, default_value = "ascii")]
+        format: GraphOutputFormat,
+        /// Optional file path to write the rendered graph report (anti-symlink safe; format inferred from extension).
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        /// Exit with code 1 if any prioritized AttackPath meets or exceeds this severity.
+        #[arg(long = "fail-on", value_enum)]
+        fail_on: Option<FailOnSeverity>,
     },
     /// Run a 10-second air-gapped synthetic security showcase (auto-cleaned temporary sandbox).
     Demo {
@@ -5648,13 +5817,177 @@ fn print_harness_report_human(report: &HarnessReport) {
     }
 }
 
+fn harness_severity_to_severity(sev: HarnessSeverity) -> Severity {
+    match sev {
+        HarnessSeverity::Info => Severity::Info,
+        HarnessSeverity::Medium => Severity::Medium,
+        HarnessSeverity::High => Severity::High,
+        HarnessSeverity::Critical => Severity::Critical,
+    }
+}
+
+fn fleet_report_exceeds_fail_on(
+    report: &FleetReport,
+    fail_on_alert: bool,
+    fail_on: Option<FailOnSeverity>,
+) -> bool {
+    if fail_on_alert
+        && (report.offline_count > 0
+            || report.degraded_count > 0
+            || report
+                .nodes
+                .iter()
+                .any(|n| n.status == FleetHostStatus::Degraded)
+            || !report.correlations.is_empty())
+    {
+        return true;
+    }
+    if let Some(min_sev) = fail_on.and_then(|f| f.threshold()) {
+        if report.correlations.iter().any(|c| c.severity >= min_sev) {
+            return true;
+        }
+        if report.nodes.iter().any(|node| {
+            node.report.as_ref().is_some_and(|hr| {
+                hr.findings
+                    .iter()
+                    .any(|f| harness_severity_to_severity(f.severity) >= min_sev)
+            })
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn fleet_report_exceeds_inspect_fail_on(
+    report: &FleetReport,
+    fail_on_alert: bool,
+    fail_on: InspectFailOn,
+) -> bool {
+    if fail_on_alert
+        && (report.offline_count > 0
+            || report.degraded_count > 0
+            || !report.correlations.is_empty())
+    {
+        return true;
+    }
+    match fail_on {
+        InspectFailOn::None => false,
+        InspectFailOn::L2 => {
+            report
+                .correlations
+                .iter()
+                .any(|c| c.severity >= Severity::High)
+                || report.nodes.iter().any(|node| {
+                    node.report.as_ref().is_some_and(|hr| {
+                        hr.findings
+                            .iter()
+                            .any(|f| matches!(f.tier, AlertTier::L2Suspect | AlertTier::L3Urgent))
+                    })
+                })
+        }
+        InspectFailOn::L3 => {
+            report
+                .correlations
+                .iter()
+                .any(|c| c.severity >= Severity::Critical)
+                || report.nodes.iter().any(|node| {
+                    node.report.as_ref().is_some_and(|hr| {
+                        hr.findings.iter().any(|f| f.tier == AlertTier::L3Urgent)
+                    })
+                })
+        }
+    }
+}
+
+fn render_graph_report(report: &ExposureGraphReport, format: GraphOutputFormat) -> Result<String> {
+    match format {
+        GraphOutputFormat::Ascii => Ok(render_exposure_graph_ascii(report)),
+        GraphOutputFormat::Md => Ok(render_exposure_graph_markdown(report)),
+        GraphOutputFormat::Json => Ok(format!("{}\n", serde_json::to_string_pretty(report)?)),
+        GraphOutputFormat::Sarif => {
+            let alerts = exposure_graph_to_verified_alerts(report);
+            let sarif_doc = export_sarif_with_blind_spots(&alerts, &[]);
+            Ok(format!("{}\n", serde_json::to_string_pretty(&sarif_doc)?))
+        }
+        GraphOutputFormat::Html => {
+            let summary = exposure_graph_to_scan_summary(report);
+            Ok(export_report_html(&summary))
+        }
+    }
+}
+
+fn write_graph_output_file(
+    path: &Path,
+    report: &ExposureGraphReport,
+    fallback_format: GraphOutputFormat,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            reject_symlink_path(parent)?;
+        }
+    }
+    reject_symlink_path(path)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let target_format = match ext.as_str() {
+        "html" | "htm" => GraphOutputFormat::Html,
+        "sarif" => GraphOutputFormat::Sarif,
+        "json" => GraphOutputFormat::Json,
+        "md" | "markdown" => GraphOutputFormat::Md,
+        "txt" | "ascii" => GraphOutputFormat::Ascii,
+        _ => fallback_format,
+    };
+    let payload = render_graph_report(report, target_format)?;
+    fs::write(path, payload)
+        .with_context(|| format!("failed to write exposure graph report '{}'", path.display()))?;
+    Ok(())
+}
+
+fn graph_exceeds_fail_on(report: &ExposureGraphReport, fail_on: FailOnSeverity) -> bool {
+    let Some(min_sev) = fail_on.threshold() else {
+        return false;
+    };
+    report.attack_paths.iter().any(|p| p.severity >= min_sev)
+}
+
+fn format_canary_marker_preview(entry: &CanaryEntry) -> String {
+    if entry.kind == CanaryKind::UnicodeMarker {
+        format!("<invisible zero-width watermark, {} bytes>", entry.marker.len())
+    } else if entry.marker.is_empty() {
+        "(offload snippet)".to_string()
+    } else {
+        entry.marker.clone()
+    }
+}
+
+fn print_canary_entry_human(entry: &CanaryEntry) {
+    println!(
+        "  [{}] id={} | label={} | active={}",
+        entry.kind.as_str(),
+        entry.id,
+        entry.label,
+        entry.active
+    );
+    println!("    Marker    : {}", format_canary_marker_preview(entry));
+    println!("    Placement : {}", entry.placement_hint);
+    println!("    Payload   :");
+    for line in entry.decoy_payload.lines() {
+        println!("      {line}");
+    }
+}
+
 fn print_fleet_report_human(report: &FleetReport) {
     println!(
-        "VAEGIS // MULTI-HOST SSH FLEET [READ-ONLY | HOSTS: {} ({} online, {} alert, {} offline) | SSH TX: {} B | EGRESS: {} B | {:.1}s]",
+        "VAEGIS // MULTI-HOST SSH FLEET [READ-ONLY | HOSTS: {} ({} online, {} alert, {} offline) | CORRELATIONS: {} | SSH TX: {} B | EGRESS: {} B | {:.1}s]",
         report.total_hosts,
         report.online_count,
         report.degraded_count,
         report.offline_count,
+        report.correlations.len(),
         report.total_ssh_tx_bytes,
         report.telemetry_egress_bytes,
         report.elapsed_ms / 1000.0
@@ -5748,6 +6081,26 @@ fn print_fleet_report_human(report: &FleetReport) {
                     f.title
                 );
             }
+        }
+    }
+    if !report.correlations.is_empty() {
+        println!();
+        println!(
+            "=== CROSS-HOST CAMPAIGN CORRELATIONS ({}) ===",
+            report.correlations.len()
+        );
+        for corr in &report.correlations {
+            println!(
+                "  [{} | {}] {} ({})",
+                corr.severity.as_str(),
+                corr.kind.as_str(),
+                corr.indicator,
+                corr.id
+            );
+            println!("    Affected Hosts : {}", corr.affected_hosts.join(", "));
+            println!("    Summary        : {}", corr.summary);
+            println!("    MITRE ATT&CK   : {}", corr.mitre_attack);
+            println!("    HITL Playbook  : {}", corr.suggested_containment_cmd);
         }
     }
 }
@@ -7079,6 +7432,8 @@ async fn run_cli() -> Result<u8> {
                 endpoint,
                 strict_guard,
                 model,
+                canary,
+                no_canary_registry,
                 fail_on,
                 output,
             } => {
@@ -7146,6 +7501,26 @@ async fn run_cli() -> Result<u8> {
                     DEFAULT_FORENSIC_BRIEF_MAX_BYTES
                 };
 
+                let mut canary_markers: Vec<String> = Vec::new();
+                if !no_canary_registry {
+                    let canary_reg_path = paths.canary_registry_path();
+                    match active_canary_markers(&canary_reg_path) {
+                        Ok(reg_markers) => canary_markers.extend(reg_markers),
+                        Err(err) => {
+                            eprintln!(
+                                "  [CANARY WARN] could not load canary registry '{}': {err}",
+                                canary_reg_path.display()
+                            );
+                        }
+                    }
+                }
+                for marker in canary {
+                    let trimmed = marker.trim();
+                    if !trimmed.is_empty() && !canary_markers.iter().any(|m| m == trimmed) {
+                        canary_markers.push(trimmed.to_string());
+                    }
+                }
+
                 let options = LogAnalyzeOptions {
                     format_hint: LogFormat::Auto,
                     since,
@@ -7159,6 +7534,7 @@ async fn run_cli() -> Result<u8> {
                     truncate_at_limit,
                     brief_max_bytes,
                     ssh: ssh_cfg,
+                    canary_markers,
                     ..LogAnalyzeOptions::default()
                 };
 
@@ -8190,6 +8566,7 @@ async fn run_cli() -> Result<u8> {
                     concurrency,
                     timeout,
                     fail_on_alert,
+                    fail_on,
                     json,
                 } => {
                     let loaded_cfg = load_effective_config(&user_cfg_path, cwd.as_deref())?;
@@ -8227,13 +8604,7 @@ async fn run_cli() -> Result<u8> {
                     } else {
                         print_fleet_report_human(&report);
                     }
-                    if fail_on_alert
-                        && (report.offline_count > 0
-                            || report
-                                .nodes
-                                .iter()
-                                .any(|n| n.status == FleetHostStatus::Degraded))
-                    {
+                    if fleet_report_exceeds_fail_on(&report, fail_on_alert, fail_on) {
                         Ok(EXIT_FINDING)
                     } else {
                         Ok(EXIT_OK)
@@ -8305,9 +8676,7 @@ async fn run_cli() -> Result<u8> {
                 } else {
                     print_fleet_report_human(&fleet_report);
                 }
-                if fail_on_alert
-                    && (fleet_report.offline_count > 0 || fleet_report.degraded_count > 0)
-                {
+                if fleet_report_exceeds_inspect_fail_on(&fleet_report, fail_on_alert, fail_on) {
                     return Ok(EXIT_FINDING);
                 }
                 return Ok(EXIT_OK);
@@ -8832,6 +9201,553 @@ async fn run_cli() -> Result<u8> {
             })?;
             server.run_stdio()?;
             Ok(EXIT_OK)
+        }
+
+        Commands::McpProxy {
+            server_id,
+            mode,
+            allow_tool,
+            deny_tool,
+            allow_root,
+            strict_injection,
+            no_pin,
+            no_secret_guard,
+            no_injection_guard,
+            pin_file,
+            snippet,
+            command,
+        } => {
+            let proxy_mode: McpProxyMode = mode.into();
+            if snippet {
+                let (upstream_cmd, upstream_args): (&str, Vec<String>) = if command.is_empty() {
+                    (
+                        "npx",
+                        vec![
+                            "-y".to_string(),
+                            "@modelcontextprotocol/server-filesystem".to_string(),
+                            "/workspace".to_string(),
+                        ],
+                    )
+                } else {
+                    (&command[0], command[1..].to_vec())
+                };
+                let snippet_json = generate_mcp_proxy_wrapper_snippet(
+                    &server_id,
+                    BINARY_NAME,
+                    upstream_cmd,
+                    &upstream_args,
+                    proxy_mode,
+                );
+                println!("{}", serde_json::to_string_pretty(&snippet_json)?);
+                return Ok(EXIT_OK);
+            }
+
+            if command.is_empty() {
+                eprintln!(
+                    "Error: missing upstream MCP server command after `--`.\n\
+                     Usage:\n\
+                       vaegis mcp-proxy --server-id <ID> [--mode enforce|audit] [OPTIONS] -- <UPSTREAM_CMD> [ARGS...]\n\
+                     Example:\n\
+                       vaegis mcp-proxy --server-id fs -- npx -y @modelcontextprotocol/server-filesystem /tmp\n\
+                     Snippet:\n\
+                       vaegis mcp-proxy --server-id fs --snippet -- npx -y @modelcontextprotocol/server-filesystem /tmp"
+                );
+                return Ok(EXIT_ERROR);
+            }
+
+            let loaded_cfg = load_effective_config(&user_cfg_path, cwd.as_deref())?;
+            let eff_cfg = &loaded_cfg.config;
+            let eff_models_dir = effective_models_dir(eff_cfg, &paths);
+            let guard_model_path = resolve_effective_guard_model(None, eff_cfg, &eff_models_dir);
+            let ai_guard = match build_pinned_guard_engine(guard_model_path, eff_cfg.guard_threshold)
+            {
+                Ok(engine) => Some(engine),
+                Err(err) => {
+                    eprintln!(
+                        "[vaegis-mcp-proxy] AI Guard ONNX unavailable ({err}); falling back to deterministic guard."
+                    );
+                    None
+                }
+            };
+
+            let pin_store_path = if no_pin {
+                None
+            } else {
+                Some(pin_file.unwrap_or_else(|| paths.mcp_pin_registry_path()))
+            };
+            let policy = McpProxyPolicy {
+                server_id: server_id.clone(),
+                mode: proxy_mode,
+                allow_tools: allow_tool,
+                deny_tools: deny_tool,
+                allowed_root_dirs: allow_root,
+                block_secret_egress: !no_secret_guard,
+                block_prompt_injection: !no_injection_guard,
+                strict_block_injection: strict_injection,
+                pin_schemas: !no_pin,
+                pin_store_path,
+                audit_log_path: Some(paths.audit_log_path()),
+                ..McpProxyPolicy::default()
+            };
+
+            // Strictly stderr only so stdout stays 100% pure JSON-RPC 2.0 wire traffic.
+            eprintln!(
+                "VAegis Inline L7 AI-Client Guard (mcp-proxy) | server={} | mode={} | NET TX: 0 B | Zero Host OS/Firewall Mutation",
+                policy.server_id,
+                policy.mode.as_str()
+            );
+
+            let stats = run_stdio_mcp_proxy(policy, &command[0], &command[1..], ai_guard)?;
+            eprintln!(
+                "[vaegis-mcp-proxy] session closed | server={} | mode={} | client_msgs={} | server_msgs={} | allowed={} | blocked={} | secrets_blocked={} | path_blocked={} | pins_created={} | rug_pulls={} | poisoning={} | injections={} | audit_alerts={} | net_tx_bytes={}",
+                stats.server_id,
+                stats.mode.as_str(),
+                stats.client_messages,
+                stats.server_messages,
+                stats.tool_calls_allowed,
+                stats.tool_calls_blocked,
+                stats.secret_egress_blocked,
+                stats.path_traversal_blocked,
+                stats.schema_pins_created,
+                stats.schema_rug_pulls_detected,
+                stats.tool_poisoning_detected,
+                stats.prompt_injections_detected,
+                stats.audit_alerts_logged,
+                stats.net_tx_bytes,
+            );
+            Ok(EXIT_OK)
+        }
+
+        Commands::Canary { action } => {
+            let canary_path = paths.canary_registry_path();
+            match action {
+                CanaryCommands::Emit {
+                    kind,
+                    label,
+                    max_conns,
+                    register,
+                    json,
+                } => match kind {
+                    CanaryEmitKind::All => {
+                        let mut bundle = emit_canary_bundle(&label)?;
+                        let routes: Vec<String> = bundle
+                            .entries
+                            .iter()
+                            .filter(|e| e.kind == CanaryKind::DecoyRoute && !e.marker.is_empty())
+                            .map(|e| e.marker.clone())
+                            .collect();
+                        bundle.nginx_tarpit_snippet = emit_nginx_tarpit_config(&routes, max_conns);
+                        bundle.caddy_tarpit_snippet = emit_caddy_tarpit_config(&routes, max_conns);
+
+                        if register {
+                            for entry in &bundle.entries {
+                                register_canary(&canary_path, entry.clone())?;
+                            }
+                        }
+
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "air_gapped": true,
+                                    "net_tx_bytes": 0,
+                                    "registered": register,
+                                    "registry_path": canary_path.display().to_string(),
+                                    "max_conns_per_ip": max_conns,
+                                    "bundle": bundle,
+                                }))?
+                            );
+                        } else {
+                            println!("VAEGIS // PASSIVE CANARY & HONEYTOKEN BUNDLE [NET TX: 0 B | READ-ONLY DECOYS]");
+                            println!("Notice     : {}", bundle.passive_only_notice);
+                            println!(
+                                "Registry   : {} ({})",
+                                canary_path.display(),
+                                if register {
+                                    "REGISTERED"
+                                } else {
+                                    "NOT saved — pass --register to persist"
+                                }
+                            );
+                            for entry in &bundle.entries {
+                                println!();
+                                print_canary_entry_human(entry);
+                            }
+                            println!();
+                            println!("--- NGINX PASSIVE TARPIT SNIPPET (max_conns={max_conns}) ---");
+                            print!("{}", bundle.nginx_tarpit_snippet);
+                            println!();
+                            println!("--- CADDY PASSIVE TARPIT SNIPPET (max_conns={max_conns}) ---");
+                            print!("{}", bundle.caddy_tarpit_snippet);
+                        }
+                        Ok(EXIT_OK)
+                    }
+                    CanaryEmitKind::Token
+                    | CanaryEmitKind::Env
+                    | CanaryEmitKind::Route
+                    | CanaryEmitKind::Unicode => {
+                        let canary_kind = match kind {
+                            CanaryEmitKind::Token => CanaryKind::ApiToken,
+                            CanaryEmitKind::Env => CanaryKind::EnvSecret,
+                            CanaryEmitKind::Route => CanaryKind::DecoyRoute,
+                            CanaryEmitKind::Unicode => CanaryKind::UnicodeMarker,
+                            _ => unreachable!(),
+                        };
+                        let entry = emit_canary_entry(canary_kind, &label)?;
+                        if register {
+                            register_canary(&canary_path, entry.clone())?;
+                        }
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "air_gapped": true,
+                                    "net_tx_bytes": 0,
+                                    "registered": register,
+                                    "registry_path": canary_path.display().to_string(),
+                                    "entry": entry,
+                                }))?
+                            );
+                        } else {
+                            println!("VAEGIS // PASSIVE CANARY EMITTER [NET TX: 0 B]");
+                            println!(
+                                "Registry   : {} ({})",
+                                canary_path.display(),
+                                if register {
+                                    "REGISTERED"
+                                } else {
+                                    "NOT saved — pass --register to persist"
+                                }
+                            );
+                            print_canary_entry_human(&entry);
+                        }
+                        Ok(EXIT_OK)
+                    }
+                    CanaryEmitKind::TarpitNginx | CanaryEmitKind::TarpitCaddy => {
+                        let existing_routes: Vec<String> = load_canary_registry(&canary_path)
+                            .map(|reg| {
+                                reg.entries
+                                    .into_iter()
+                                    .filter(|e| {
+                                        e.active
+                                            && e.kind == CanaryKind::DecoyRoute
+                                            && !e.marker.is_empty()
+                                    })
+                                    .map(|e| e.marker)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let (proxy_kind, snippet_text) = match kind {
+                            CanaryEmitKind::TarpitNginx => (
+                                "nginx",
+                                emit_nginx_tarpit_config(&existing_routes, max_conns),
+                            ),
+                            CanaryEmitKind::TarpitCaddy => (
+                                "caddy",
+                                emit_caddy_tarpit_config(&existing_routes, max_conns),
+                            ),
+                            _ => unreachable!(),
+                        };
+                        if register {
+                            eprintln!(
+                                "  [CANARY NOTE] Tarpit offload snippets are reverse-proxy configs and are not stored in canaries.json; emit a route with `--kind route --register` to register a tripwire marker."
+                            );
+                        }
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "air_gapped": true,
+                                    "net_tx_bytes": 0,
+                                    "kind": format!("tarpit-{proxy_kind}"),
+                                    "label": label,
+                                    "max_conns_per_ip": max_conns,
+                                    "registered": false,
+                                    "snippet": snippet_text,
+                                }))?
+                            );
+                        } else {
+                            print!("{snippet_text}");
+                        }
+                        Ok(EXIT_OK)
+                    }
+                },
+                CanaryCommands::List { json } => {
+                    let reg = load_canary_registry(&canary_path)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&reg)?);
+                    } else if reg.entries.is_empty() {
+                        println!(
+                            "No passive canary tripwires registered at {} — run `vaegis canary emit --register` to register one.",
+                            canary_path.display()
+                        );
+                    } else {
+                        println!(
+                            "VAEGIS // CANARY TRIPWIRE REGISTRY ({} entry/entries @ {})",
+                            reg.entries.len(),
+                            canary_path.display()
+                        );
+                        println!(
+                            "  {:<18} {:<15} {:<20} {:<7} MARKER",
+                            "ID", "KIND", "LABEL", "ACTIVE"
+                        );
+                        for entry in &reg.entries {
+                            println!(
+                                "  {:<18} {:<15} {:<20} {:<7} {}",
+                                entry.id,
+                                entry.kind.as_str(),
+                                entry.label.chars().take(19).collect::<String>(),
+                                entry.active,
+                                format_canary_marker_preview(entry)
+                            );
+                        }
+                    }
+                    Ok(EXIT_OK)
+                }
+                CanaryCommands::Remove { id } => {
+                    let reg = load_canary_registry(&canary_path)?;
+                    if !reg.entries.iter().any(|e| e.id == id) {
+                        eprintln!(
+                            "Canary ID '{id}' not found in {}",
+                            canary_path.display()
+                        );
+                        return Ok(EXIT_ERROR);
+                    }
+                    remove_canary(&canary_path, &id)?;
+                    println!(
+                        "Removed canary '{id}' from {}",
+                        canary_path.display()
+                    );
+                    Ok(EXIT_OK)
+                }
+            }
+        }
+
+        Commands::Graph {
+            path,
+            deps,
+            iac,
+            mcp,
+            no_sast,
+            log,
+            ssh,
+            fleet,
+            top_chokes,
+            format,
+            output,
+            fail_on,
+        } => {
+            let target_path = path.unwrap_or_else(|| PathBuf::from("."));
+            let project_dir = if target_path.is_dir() {
+                Some(target_path.as_path())
+            } else {
+                target_path.parent()
+            };
+            let loaded_cfg = load_effective_config(&user_cfg_path, project_dir)?;
+            let eff_cfg = &loaded_cfg.config;
+            let eff_models_dir = effective_models_dir(eff_cfg, &paths);
+            let eff_fail_on = fail_on.unwrap_or_else(|| parse_fail_on_severity(&eff_cfg.fail_on));
+            let skip_tests = eff_cfg.skip_tests;
+
+            // Default: when none of --deps / --iac / --mcp is explicitly passed, run full
+            // cross-layer graph ingestion (SAST + Deps + IaC + MCP).
+            let explicit_layers = deps || iac || mcp;
+            let run_sast = !no_sast;
+            let run_deps = if explicit_layers { deps } else { true };
+            let run_iac = if explicit_layers { iac } else { true };
+            let run_mcp = if explicit_layers { mcp } else { true };
+
+            let scope_label = target_path.display().to_string();
+            let mut builder = ExposureGraphBuilder::new(scope_label.clone());
+            let mut redaction_count: usize = 0;
+            let mut net_tx_bytes: u64 = 0;
+
+            let scanner = DeterministicScanner::new();
+            let mut summary = if run_sast {
+                let scan_opts = ScanOptions {
+                    respect_gitignore: eff_cfg.respect_gitignore,
+                    exclude_globs: eff_cfg.exclude_globs.clone(),
+                    skip_tests,
+                };
+                scanner.scan_directory_with_options(&target_path, Tier::Community, &scan_opts)?
+            } else {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| format!("unix:{}", d.as_secs()))
+                    .unwrap_or_else(|_| "unix:0".to_string());
+                ScanSummary {
+                    target_path: scope_label.clone(),
+                    scanned_files: 0,
+                    skipped_files: 0,
+                    alerts: Vec::new(),
+                    filtered_benign_count: 0,
+                    hallucination_rejected_count: 0,
+                    redacted_secrets_count: 0,
+                    scanned_at: ts,
+                    tier: Tier::Community,
+                    air_gapped: true,
+                    read_only: true,
+                    blind_spots: Vec::new(),
+                }
+            };
+
+            if target_path.is_dir() {
+                if run_deps {
+                    let adv_db = paths.advisory_db_path();
+                    let adv_opt = if adv_db.is_file() {
+                        Some(adv_db.as_path())
+                    } else {
+                        None
+                    };
+                    let deps_rep = audit_dependencies(&target_path, adv_opt).with_context(|| {
+                        format!("dependency audit failed for '{}'", target_path.display())
+                    })?;
+                    summary.blind_spots.extend(deps_rep.blind_spots);
+                    summary.alerts.extend(deps_rep.alerts);
+                }
+                if run_iac {
+                    let iac_rep =
+                        audit_iac_directory(&target_path, skip_tests).with_context(|| {
+                            format!("IaC audit failed for '{}'", target_path.display())
+                        })?;
+                    summary.scanned_files += iac_rep.files_scanned;
+                    summary.skipped_files += iac_rep.skipped_files;
+                    summary.blind_spots.extend(iac_rep.blind_spots);
+                    summary.alerts.extend(iac_rep.alerts);
+                }
+                if run_mcp {
+                    let guard_model_path =
+                        resolve_effective_guard_model(None, eff_cfg, &eff_models_dir);
+                    let guard_opt =
+                        build_pinned_guard_engine(guard_model_path, eff_cfg.guard_threshold).ok();
+                    let policy_opt = if eff_cfg.policy.is_configured() {
+                        Some(&eff_cfg.policy)
+                    } else {
+                        None
+                    };
+                    let mcp_rep = audit_mcp_and_agent_configs_with_policy(
+                        &target_path,
+                        false,
+                        guard_opt.as_ref(),
+                        policy_opt,
+                    )
+                    .with_context(|| {
+                        format!("MCP audit failed for '{}'", target_path.display())
+                    })?;
+                    summary.redacted_secrets_count += mcp_rep.redacted_secrets_count;
+                    summary.blind_spots.extend(mcp_rep.blind_spots);
+                    summary.alerts.extend(mcp_rep.alerts);
+                }
+            }
+
+            apply_crown_jewel_policy(&mut summary.alerts, &eff_cfg.policy);
+            sort_alerts_by_priority(&mut summary.alerts);
+            redaction_count = redaction_count.saturating_add(summary.redacted_secrets_count);
+            builder.ingest_scan_summary(&summary);
+
+            if !log.is_empty() {
+                let canary_markers = active_canary_markers(&paths.canary_registry_path())
+                    .unwrap_or_default();
+                let log_opts = LogAnalyzeOptions {
+                    format_hint: LogFormat::Auto,
+                    canary_markers,
+                    ..LogAnalyzeOptions::default()
+                };
+                let log_sources: Vec<String> = log
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let cancel = AtomicBool::new(false);
+                let log_report =
+                    analyze_log_files(&log_sources, &log_opts, None, &cancel, &mut |_| {})
+                        .map_err(|e| anyhow!("log forensics ingestion failed: {e}"))?;
+                redaction_count = redaction_count.saturating_add(
+                    usize::try_from(log_report.secrets_redacted_count).unwrap_or(usize::MAX),
+                );
+                builder.ingest_log_report(&log_report);
+            }
+
+            let eff_ssh_known_hosts = eff_cfg.ssh_known_hosts.as_deref().map(PathBuf::from);
+            if let Some(ref ssh_target) = ssh {
+                let effective_snapshot = resolve_snapshot_dir(None, &paths.snapshot_dir);
+                let guard_model_path =
+                    resolve_effective_guard_model(None, eff_cfg, &eff_models_dir);
+                let cfg = HarnessConfig {
+                    ssh_target: Some(ssh_target.clone()),
+                    ssh_strict_host_key: eff_cfg.ssh_strict_host_key,
+                    ssh_known_hosts_path: eff_ssh_known_hosts.clone(),
+                    guard_model_path,
+                    rag_dir: effective_snapshot,
+                    ..Default::default()
+                };
+                let harness_report = run_harness(&cfg)?;
+                redaction_count =
+                    redaction_count.saturating_add(harness_report.secrets_redacted_count);
+                net_tx_bytes = net_tx_bytes.saturating_add(harness_report.net_tx_bytes);
+                builder.ingest_harness_report(&harness_report);
+            }
+
+            if fleet {
+                let fleet_path = paths.fleet_file_path();
+                let mut inv = load_fleet_inventory(&fleet_path)?;
+                if inv.hosts.is_empty() {
+                    inv.hosts = discover_ssh_config_hosts(None);
+                }
+                let selected: Vec<FleetHostEntry> =
+                    inv.hosts.into_iter().filter(|h| h.enabled).collect();
+                if selected.is_empty() {
+                    bail!("No enabled fleet hosts found. Run `vaegis fleet import-ssh` or `vaegis fleet add <target>`.");
+                }
+                let fleet_report = run_fleet_harness(
+                    &selected,
+                    DEFAULT_FLEET_CONCURRENCY,
+                    15,
+                    eff_ssh_known_hosts.as_deref(),
+                );
+                net_tx_bytes = net_tx_bytes.saturating_add(fleet_report.telemetry_egress_bytes);
+                builder.ingest_fleet_report(&fleet_report);
+            }
+
+            let report = builder.build(top_chokes.clamp(1, 50));
+
+            record_audit_best_effort(
+                &audit_path,
+                &AuditEventInput {
+                    actor_mode: "cli".to_string(),
+                    action: "exposure_graph".to_string(),
+                    target_sha256: sha256_hex(report.workspace_or_scope.as_bytes()),
+                    verdict_summary: format!(
+                        "nodes={} edges={} paths={} chokes={} cases={} fail_on={}",
+                        report.nodes.len(),
+                        report.edges.len(),
+                        report.attack_paths.len(),
+                        report.choke_points.len(),
+                        report.incident_cases.len(),
+                        eff_fail_on.as_str()
+                    ),
+                    redaction_count,
+                    net_tx_bytes,
+                },
+            );
+
+            if let Some(ref out_path) = output {
+                write_graph_output_file(out_path, &report, format)?;
+                if matches!(format, GraphOutputFormat::Ascii | GraphOutputFormat::Md) {
+                    eprintln!(
+                        "  [OUTPUT] Wrote exposure graph report to {}",
+                        out_path.display()
+                    );
+                }
+            }
+
+            let rendered = render_graph_report(&report, format)?;
+            print!("{rendered}");
+
+            if graph_exceeds_fail_on(&report, eff_fail_on) {
+                Ok(EXIT_FINDING)
+            } else {
+                Ok(EXIT_OK)
+            }
         }
 
         Commands::Demo { tui, json, model } => {
@@ -10920,6 +11836,280 @@ mod tests {
                 log_ssh: Some(_),
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn cli_parses_v114_mcp_proxy_canary_graph_and_log_canary_commands() {
+        let parsed_proxy_snippet = Cli::try_parse_from([
+            "vaegis",
+            "mcp-proxy",
+            "--server-id",
+            "fs",
+            "--mode",
+            "audit",
+            "--snippet",
+            "--",
+            "npx",
+            "-y",
+            "@modelcontextprotocol/server-filesystem",
+            "/tmp",
+        ])
+        .expect("parse mcp-proxy --snippet");
+        assert!(matches!(
+            parsed_proxy_snippet.command,
+            Commands::McpProxy {
+                ref server_id,
+                mode: McpProxyModeArg::Audit,
+                snippet: true,
+                ref command,
+                ..
+            } if server_id == "fs" && command.len() == 4 && command[0] == "npx"
+        ));
+
+        let parsed_proxy_full = Cli::try_parse_from([
+            "vaegis",
+            "mcp-proxy",
+            "--server-id",
+            "github-mcp",
+            "--allow-tool",
+            "read_*",
+            "--deny-tool",
+            "delete_*",
+            "--allow-root",
+            "/workspace",
+            "--strict-injection",
+            "--no-pin",
+            "--no-secret-guard",
+            "--no-injection-guard",
+            "--pin-file",
+            "/tmp/pins.json",
+            "--",
+            "node",
+            "server.js",
+        ])
+        .expect("parse mcp-proxy full flags");
+        assert!(matches!(
+            parsed_proxy_full.command,
+            Commands::McpProxy {
+                ref server_id,
+                mode: McpProxyModeArg::Enforce,
+                ref allow_tool,
+                ref deny_tool,
+                ref allow_root,
+                strict_injection: true,
+                no_pin: true,
+                no_secret_guard: true,
+                no_injection_guard: true,
+                pin_file: Some(_),
+                snippet: false,
+                ref command,
+            } if server_id == "github-mcp"
+                && allow_tool == &vec!["read_*".to_string()]
+                && deny_tool == &vec!["delete_*".to_string()]
+                && allow_root.len() == 1
+                && command == &vec!["node".to_string(), "server.js".to_string()]
+        ));
+
+        let parsed_canary_emit = Cli::try_parse_from([
+            "vaegis",
+            "canary",
+            "emit",
+            "--kind",
+            "tarpit-nginx",
+            "--label",
+            "edge-decoy",
+            "--max-conns",
+            "12",
+            "--register",
+            "--json",
+        ])
+        .expect("parse canary emit");
+        assert!(matches!(
+            parsed_canary_emit.command,
+            Commands::Canary {
+                action: CanaryCommands::Emit {
+                    kind: CanaryEmitKind::TarpitNginx,
+                    ref label,
+                    max_conns: 12,
+                    register: true,
+                    json: true,
+                }
+            } if label == "edge-decoy"
+        ));
+
+        let parsed_canary_list = Cli::try_parse_from(["vaegis", "canary", "list", "--json"])
+            .expect("parse canary list");
+        assert!(matches!(
+            parsed_canary_list.command,
+            Commands::Canary {
+                action: CanaryCommands::List { json: true }
+            }
+        ));
+
+        let parsed_canary_remove =
+            Cli::try_parse_from(["vaegis", "canary", "remove", "cnry-deadbeef01"])
+                .expect("parse canary remove");
+        assert!(matches!(
+            parsed_canary_remove.command,
+            Commands::Canary {
+                action: CanaryCommands::Remove { ref id }
+            } if id == "cnry-deadbeef01"
+        ));
+
+        let parsed_graph_default = Cli::try_parse_from(["vaegis", "graph"]).expect("parse graph");
+        assert!(matches!(
+            parsed_graph_default.command,
+            Commands::Graph {
+                path: None,
+                deps: false,
+                iac: false,
+                mcp: false,
+                no_sast: false,
+                top_chokes: 5,
+                format: GraphOutputFormat::Ascii,
+                output: None,
+                fail_on: None,
+                ..
+            }
+        ));
+
+        let parsed_graph_full = Cli::try_parse_from([
+            "vaegis",
+            "graph",
+            ".",
+            "--deps",
+            "--iac",
+            "--mcp",
+            "--no-sast",
+            "--log",
+            "/tmp/access.log",
+            "--log",
+            "/tmp/auth.log",
+            "--ssh",
+            "vaegis-ro@192.0.2.10",
+            "--fleet",
+            "--top-chokes",
+            "7",
+            "--format",
+            "sarif",
+            "-o",
+            "/tmp/graph.sarif",
+            "--fail-on",
+            "high",
+        ])
+        .expect("parse graph full");
+        assert!(matches!(
+            parsed_graph_full.command,
+            Commands::Graph {
+                path: Some(_),
+                deps: true,
+                iac: true,
+                mcp: true,
+                no_sast: true,
+                ref log,
+                ssh: Some(_),
+                fleet: true,
+                top_chokes: 7,
+                format: GraphOutputFormat::Sarif,
+                output: Some(_),
+                fail_on: Some(FailOnSeverity::High),
+            } if log.len() == 2
+        ));
+
+        let parsed_log_canary = Cli::try_parse_from([
+            "vaegis",
+            "log",
+            "analyze",
+            "/tmp/access.log",
+            "--canary",
+            "vaegis_cnry_demo0001",
+            "--canary",
+            "/_internal/vaegis-canary-01/export-keys",
+            "--no-canary-registry",
+        ])
+        .expect("parse log analyze --canary");
+        assert!(matches!(
+            parsed_log_canary.command,
+            Commands::Log {
+                action: LogCommands::Analyze {
+                    ref canary,
+                    no_canary_registry: true,
+                    ..
+                }
+            } if canary.len() == 2 && canary[0] == "vaegis_cnry_demo0001"
+        ));
+
+        let parsed_fleet_fail_on = Cli::try_parse_from([
+            "vaegis",
+            "fleet",
+            "inspect",
+            "--fail-on",
+            "high",
+            "--fail-on-alert",
+        ])
+        .expect("parse fleet inspect --fail-on");
+        assert!(matches!(
+            parsed_fleet_fail_on.command,
+            Commands::Fleet {
+                action: FleetCommands::Inspect {
+                    fail_on_alert: true,
+                    fail_on: Some(FailOnSeverity::High),
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn fleet_fail_on_checks_cross_host_correlations() {
+        use vaegis_core::{FleetCorrelationFinding, FleetCorrelationKind};
+
+        let report = FleetReport {
+            inspected_at: "2026-12-15T00:00:00Z".to_string(),
+            total_hosts: 2,
+            online_count: 2,
+            degraded_count: 0,
+            offline_count: 0,
+            total_findings: 0,
+            urgent_findings: 0,
+            total_security_updates: 0,
+            total_ssh_tx_bytes: 0,
+            telemetry_egress_bytes: 0,
+            elapsed_ms: 12.0,
+            nodes: Vec::new(),
+            correlations: vec![FleetCorrelationFinding {
+                id: "CORR-001".to_string(),
+                kind: FleetCorrelationKind::LateralSshPivot,
+                severity: Severity::High,
+                indicator: "10.0.0.5 -> 10.0.0.9".to_string(),
+                affected_hosts: vec!["web-01".to_string(), "db-01".to_string()],
+                summary: "Lateral SSH pivot observed".to_string(),
+                mitre_attack: "T1021.004".to_string(),
+                suggested_containment_cmd: "sudo ss -tunap | grep :22".to_string(),
+            }],
+        };
+
+        assert!(fleet_report_exceeds_fail_on(&report, true, None));
+        assert!(fleet_report_exceeds_fail_on(
+            &report,
+            false,
+            Some(FailOnSeverity::High)
+        ));
+        assert!(!fleet_report_exceeds_fail_on(
+            &report,
+            false,
+            Some(FailOnSeverity::Critical)
+        ));
+        assert!(fleet_report_exceeds_inspect_fail_on(
+            &report,
+            false,
+            InspectFailOn::L2
+        ));
+        assert!(!fleet_report_exceeds_inspect_fail_on(
+            &report,
+            false,
+            InspectFailOn::L3
         ));
     }
 }

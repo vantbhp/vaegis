@@ -24,14 +24,22 @@ pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Allowed actor modes recorded in the local audit trail.
-pub const VALID_ACTOR_MODES: &[&str] = &["cli", "tui", "desktop", "proxy", "watch", "mcp"];
+pub const VALID_ACTOR_MODES: &[&str] = &[
+    "cli",
+    "tui",
+    "desktop",
+    "proxy",
+    "watch",
+    "mcp",
+    "mcp_proxy",
+];
 
 #[derive(Debug, Error)]
 pub enum AuditLogError {
     #[error("symlink rejected for audit trail path '{path}'")]
     SymlinkRejected { path: String },
 
-    #[error("invalid actor_mode '{mode}': expected one of cli, tui, desktop, proxy, watch, mcp")]
+    #[error("invalid actor_mode '{mode}': expected one of cli, tui, desktop, proxy, watch, mcp, mcp_proxy")]
     InvalidActorMode { mode: String },
 
     #[error("audit trail '{path}' has corrupted tail at line {line}: {detail}")]

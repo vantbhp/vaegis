@@ -13,16 +13,19 @@ import {
   FileCode2,
   FolderOpen,
   FolderSearch,
+  GitBranch,
   Lock,
   MessageSquare,
   ShieldCheck,
   Sparkles,
   Terminal,
+  X,
 } from "lucide-react";
 import type { OsFamily } from "../App";
 import { StateShell } from "../components/StateShell";
 import { useI18n } from "../i18n";
 import {
+  buildWorkspaceExposureGraph,
   explainFindingLocalLlm,
   exportScanReport,
   isTauriRuntime,
@@ -37,6 +40,7 @@ import type {
   AlertSeverity,
   AlertSourceKind,
   ExportReportFormat,
+  ExposureGraphReportDto,
   FileContextWindowDto,
   LlmExplainChunkEvent,
   LocalChatAttachedContextDto,
@@ -203,6 +207,13 @@ export function ScannerView({
   const [llmStreamTokPerSec, setLlmStreamTokPerSec] = useState<number | null>(
     null
   );
+
+  // v1.1.4 Unified Exposure Graph & Top-K Choke Points
+  const [exposureGraph, setExposureGraph] =
+    useState<ExposureGraphReportDto | null>(null);
+  const [exposureLoading, setExposureLoading] = useState<boolean>(false);
+  const [exposureError, setExposureError] = useState<string | null>(null);
+  const [exposureVisible, setExposureVisible] = useState<boolean>(false);
 
   const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lastDemoTriggerRef = useRef<number>(demoScanTrigger);
@@ -398,6 +409,8 @@ export function ScannerView({
       mcp: 0,
       live: 0,
       log: 0,
+      canary: 0,
+      exposure: 0,
     };
     if (!scanResult) return counts;
     counts.All = scanResult.alerts.length;
@@ -425,6 +438,10 @@ export function ScannerView({
           return t("scanner.sourceMcp");
         case "log":
           return "LOG";
+        case "canary":
+          return "CANARY";
+        case "exposure":
+          return "EXPOSURE";
         default:
           return "LIVE";
       }
@@ -732,6 +749,32 @@ export function ScannerView({
     return `vaegis scan "${escaped}" --fail-on high`;
   }, [scanResult, targetPath]);
 
+  const effectiveGraphTarget = useMemo(() => {
+    if (scanResult && !scanResult.demoMode && scanResult.targetPath.trim()) {
+      return scanResult.targetPath.trim();
+    }
+    return targetPath.trim();
+  }, [scanResult, targetPath]);
+
+  const handleBuildExposureGraph = useCallback(async () => {
+    if (!effectiveGraphTarget) {
+      setExposureError(t("scanner.exposureDemoHint"));
+      setExposureVisible(true);
+      return;
+    }
+    setExposureLoading(true);
+    setExposureError(null);
+    setExposureVisible(true);
+    try {
+      const report = await buildWorkspaceExposureGraph(effectiveGraphTarget, 5);
+      setExposureGraph(report);
+    } catch (err) {
+      setExposureError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExposureLoading(false);
+    }
+  }, [effectiveGraphTarget, t]);
+
   return (
     <div className="page-grid">
       <section className="panel">
@@ -796,6 +839,28 @@ export function ScannerView({
               <FolderSearch size={15} />
               <span>
                 {status === "loading" ? t("cta.scanning") : t("cta.scanFolder")}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => void handleBuildExposureGraph()}
+              disabled={
+                exposureLoading ||
+                status === "loading" ||
+                !effectiveGraphTarget
+              }
+              title={
+                effectiveGraphTarget
+                  ? effectiveGraphTarget
+                  : t("scanner.exposureDemoHint")
+              }
+            >
+              <GitBranch size={14} />
+              <span>
+                {exposureLoading
+                  ? t("scanner.exposureBuilding")
+                  : t("scanner.exposureBtn")}
               </span>
             </button>
           </form>
@@ -1071,6 +1136,204 @@ export function ScannerView({
           )}
         </div>
       </section>
+
+      {exposureVisible && (
+        <section className="panel exposure-panel">
+          <div className="panel-header">
+            <div className="row-wrap">
+              <h3 className="panel-title panel-heading-inline">
+                <GitBranch size={15} className="icon-accent" />
+                <span>{t("scanner.exposureTitle")}</span>
+              </h3>
+              <span className="badge badge-safe">
+                <Lock size={11} />
+                <span>
+                  {t("badge.readOnly")} · NET TX:{" "}
+                  {exposureGraph?.netTxBytes ?? 0} B
+                </span>
+              </span>
+            </div>
+            <div className="row-wrap">
+              {exposureGraph && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() =>
+                    void copyText("exposure-md", exposureGraph.markdown)
+                  }
+                >
+                  {copiedKey === "exposure-md" ? (
+                    <Check size={11} />
+                  ) : (
+                    <Copy size={11} />
+                  )}
+                  <span>
+                    {copiedKey === "exposure-md"
+                      ? t("cta.copied")
+                      : t("scanner.exposureCopyMd")}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => setExposureVisible(false)}
+                aria-label={t("scanner.exposureClose")}
+              >
+                <X size={12} />
+                <span>{t("scanner.exposureClose")}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="panel-body stack-md">
+            {exposureLoading && (
+              <div className="text-secondary panel-subtitle-sm">
+                {t("scanner.exposureBuilding")}
+              </div>
+            )}
+
+            {exposureError && (
+              <div role="alert" className="export-banner export-banner-err">
+                <span className="text-crimson">{exposureError}</span>
+              </div>
+            )}
+
+            {exposureGraph && !exposureLoading && (
+              <>
+                <div className="exposure-metrics-strip">
+                  <span className="exposure-metric-pill">
+                    <span>{t("scanner.exposureNodes")}</span>
+                    <strong className="mono-tech">
+                      {formatNumber(exposureGraph.nodes.length)}
+                    </strong>
+                  </span>
+                  <span className="exposure-metric-pill">
+                    <span>{t("scanner.exposureEdges")}</span>
+                    <strong className="mono-tech">
+                      {formatNumber(exposureGraph.edges.length)}
+                    </strong>
+                  </span>
+                  <span className="exposure-metric-pill">
+                    <span>{t("scanner.exposurePaths")}</span>
+                    <strong className="mono-tech">
+                      {formatNumber(exposureGraph.attackPaths.length)}
+                    </strong>
+                  </span>
+                  <span className="exposure-metric-pill">
+                    <span>{t("scanner.exposureEntrypoints")}</span>
+                    <strong className="mono-tech">
+                      {formatNumber(exposureGraph.externalEntrypoints)}
+                    </strong>
+                  </span>
+                  <span className="exposure-metric-pill">
+                    <span>{t("scanner.exposureCrownJewels")}</span>
+                    <strong className="mono-tech">
+                      {formatNumber(exposureGraph.crownJewels)}
+                    </strong>
+                  </span>
+                </div>
+
+                {exposureGraph.chokePoints.length > 0 && (
+                  <div className="stack-sm">
+                    <span className="field-label">
+                      {t("scanner.exposureChokeTitle", {
+                        count: exposureGraph.chokePoints.length,
+                      })}
+                    </span>
+                    <div className="table-wrap table-scroll-bounded">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>{t("scanner.exposureColRank")}</th>
+                            <th>{t("scanner.exposureColNode")}</th>
+                            <th>{t("scanner.exposureColBroken")}</th>
+                            <th>{t("scanner.exposureColCoverage")}</th>
+                            <th>{t("scanner.exposureColFix")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {exposureGraph.chokePoints.map((cp) => (
+                            <tr key={`${cp.rank}-${cp.nodeId}`}>
+                              <td className="mono-tech font-semibold">
+                                #{cp.rank}
+                              </td>
+                              <td>
+                                <div className="font-semibold">{cp.label}</div>
+                                <div className="mono-tech mono-xs text-muted">
+                                  {cp.primaryRuleId}
+                                </div>
+                              </td>
+                              <td className="mono-tech">{cp.pathsBroken}</td>
+                              <td className="mono-tech text-emerald">
+                                {cp.coveragePct.toFixed(1)}%
+                              </td>
+                              <td className="text-secondary">
+                                {cp.recommendedFix}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                <div className="stack-sm">
+                  <span className="field-label">
+                    {t("scanner.exposurePathsTitle", {
+                      count: exposureGraph.attackPaths.length,
+                    })}
+                  </span>
+                  {exposureGraph.attackPaths.length === 0 ? (
+                    <div className="text-secondary panel-subtitle-xs">
+                      {t("scanner.exposureEmptyPaths")}
+                    </div>
+                  ) : (
+                    <div className="stack-sm">
+                      {exposureGraph.attackPaths.slice(0, 8).map((path) => (
+                        <article key={path.id} className="exposure-path-card">
+                          <div className="row-between-wrap">
+                            <div className="pill-row">
+                              <span className="badge badge-neutral mono-tech">
+                                {path.id}
+                              </span>
+                              <span
+                                className={getSeverityBadgeClass(
+                                  path.severity as AlertSeverity
+                                )}
+                              >
+                                {path.severity}
+                              </span>
+                              <span className="badge badge-copper mono-tech">
+                                Risk {path.riskScore}/100
+                              </span>
+                              {path.mitreChain.map((mitre) => (
+                                <span
+                                  key={`${path.id}-${mitre}`}
+                                  className="badge badge-info mono-tech"
+                                >
+                                  {mitre}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="exposure-node-chain mono-tech">
+                            {path.nodeIds.join(" → ")}
+                          </div>
+                          <p className="text-secondary panel-subtitle-xs">
+                            {path.summary}
+                          </p>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </section>
+      )}
 
       <StateShell
         status={status}

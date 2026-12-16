@@ -8,17 +8,17 @@
 
 # VAegis Community (`vantbhp/vaegis`)
 
-**One air-gapped, read-only security appliance in Rust — replacing a fragile 4–5 container DIY stack.**
+**One air-gapped, counter-agentic security appliance in Rust — replacing a fragile 4–5 container DIY stack.**
 
-Licensed under **Apache-2.0**. Built for zero-egress operation (`NET TX: 0 B`), native CPU ONNX Prompt Injection defense (`0 GB VRAM`), deterministic evidence verification (`[✓ VER]` / `[? UNV]`), strict supply-chain safety (`CVE-2026-15976` pickle ban), tamper-evident audit logging, and read-only local + Zero-Agent SSH host/network inspection.
+Licensed under **Apache-2.0**. Built for zero-egress operation (`NET TX: 0 B`), native CPU ONNX Prompt Injection defense (`0 GB VRAM`), Inline L7 MCP Runtime Firewall (`vaegis mcp-proxy`), Counter-AOF behavioral log & cross-host fleet correlation, Unified Exposure & Choke-Point Attack Graph, passive deception canaries, deterministic evidence verification (`[✓ VER]` / `[? UNV]`), strict supply-chain safety (`CVE-2026-15976` pickle ban), tamper-evident audit logging, and read-only local + Zero-Agent SSH host/network inspection.
 
 ## Components
 
 | Component | Path | Role |
 | :--- | :--- | :--- |
-| **Core Engine** | `crates/vaegis-core` | Hardware profiler, SAST & Shannon-entropy secret redactor, 6-lockfile Deps/SBOM + CISA KEV + MITRE ATT&CK scanner, 32-rule IaC auditor, 6-IDE MCP Shield, `O(1)`-RAM Streaming Large Log Forensics (`>100 GB` local/`.gz`/SSH), native `ort` CPU ONNX Prompt Guard (`0 GB VRAM`), deterministic Evidence Verifier, tamper-evident hash-chained Audit Log, offline Tantivy BM25 + RRF RAG, 1-shot Host/SSH Telemetry + Flows + Multi-Host Fleet Harness, localhost Axum proxy, SARIF 2.1.0/CycloneDX 1.6/HTML exporters, 3-pane Ratatui TUI. |
-| **CLI, MCP & TUI (`vaegis`)** | `crates/vaegis-lite` | `demo`, `setup`, `config`, `doctor --plan`, `pull`, `scan` (`--deps`, `--iac`, `--mcp`), `sbom`, `guard`, `log` (`analyze`, `slice`), `chat`, `llm`, `bench`, `mcp` (`audit`/`install`), `audit`, `inspect` (local, `--ssh`, `--fleet`), `fleet`, `watch` (`--emit-systemd`), `tui`, `up`, `version`, `completions`. |
-| **Desktop App (`VAegis.app`)** | `apps/vaegis-desktop` | Standalone Tauri v2 + React Community Desktop app with System Tray Watch (`Appliance`, `Scanner`, `Guard`, `MCP Shield`, `Harness & Fleet`, `Knowledge`, `Models & Vault`, `Security Chat ⌘8`, `Log Forensics ⌘9`). |
+| **Core Engine** | `crates/vaegis-core` | Hardware profiler, SAST & Shannon-entropy secret redactor, 6-lockfile Deps/SBOM + CISA KEV + MITRE ATT&CK scanner, 32-rule IaC auditor, 6-IDE MCP Shield + Inline L7 MCP Runtime Firewall (`mcp_proxy` with SHA-256 schema pinning), `O(1)`-RAM Streaming Large Log Forensics (`>100 GB` local/`.gz`/SSH) with Counter-AOF cadence/mutation/kill-chain/canary detectors, Passive Canary & Tarpit emitter, Unified Exposure & Choke-Point Attack Graph, native `ort` CPU ONNX Prompt Guard (`0 GB VRAM`), deterministic Evidence Verifier, tamper-evident hash-chained Audit Log, offline Tantivy BM25 + RRF RAG, 1-shot Host/SSH Telemetry + Flows + Multi-Host Fleet Correlation Harness, localhost Axum proxy, SARIF 2.1.0/CycloneDX 1.6/HTML exporters, 3-pane Ratatui TUI. |
+| **CLI, MCP & TUI (`vaegis`)** | `crates/vaegis-lite` | `demo`, `setup`, `config`, `doctor --plan`, `pull`, `scan` (`--deps`, `--iac`, `--mcp`), `graph`, `sbom`, `guard`, `log` (`analyze`, `slice`), `canary` (`emit`, `list`, `remove`), `chat`, `llm`, `bench`, `mcp` (`audit`/`install`/5 read-only tools), `mcp-proxy`, `audit`, `inspect` (local, `--ssh`, `--fleet`), `fleet`, `watch` (`--emit-systemd`), `tui`, `up`, `version`, `completions`. |
+| **Desktop App (`VAegis.app`)** | `apps/vaegis-desktop` | Standalone Tauri v2 + React Community Desktop app with System Tray Watch (`Appliance`, `Scanner + Exposure Graph`, `Guard`, `MCP Shield + Runtime Firewall`, `Harness & Fleet Correlation`, `Knowledge`, `Models & Vault`, `Security Chat ⌘8`, `Log Forensics + Canaries ⌘9`). |
 
 ## Install
 
@@ -38,20 +38,20 @@ xattr -dr com.apple.quarantine /Applications/VAegis.app
 
 ```bash
 # Verified online install (Ed25519 SHA256SUMS.sig + SHA-256 check)
-./scripts/install.sh --version 1.1.3 --pubkey-pem ./vaegis-release-pub.pem
+./scripts/install.sh --version 1.1.4 --pubkey-pem ./vaegis-release-pub.pem
 
 # Fully air-gapped offline install (0 bytes network traffic)
-./scripts/install.sh --from-file ./vaegis-v1.1.3-x86_64-unknown-linux-gnu.tar.gz --sha256 <64-char-hex>
+./scripts/install.sh --from-file ./vaegis-v1.1.4-x86_64-unknown-linux-gnu.tar.gz --sha256 <64-char-hex>
 ```
 
 ### Windows Installer (`scripts/install.ps1`, x64)
 
 ```powershell
 # Verified online install (TLS 1.3/1.2 + Ed25519 SHA256SUMS.sig + Get-FileHash SHA-256)
-.\scripts\install.ps1 -Version 1.1.3 -PubKeyPem .\vaegis-release-pub.pem
+.\scripts\install.ps1 -Version 1.1.4 -PubKeyPem .\vaegis-release-pub.pem
 
 # Fully air-gapped offline install
-.\scripts\install.ps1 -FromFile .\vaegis-v1.1.3-x86_64-pc-windows-msvc.zip -Sha256 <64-char-hex>
+.\scripts\install.ps1 -FromFile .\vaegis-v1.1.4-x86_64-pc-windows-msvc.zip -Sha256 <64-char-hex>
 ```
 
 > Windows ARM64 prebuilt binaries are not yet published; build from source using `cargo install --locked --features onnx-runtime --path crates/vaegis-lite`.
@@ -97,6 +97,16 @@ vaegis pull all --offline-dir /path/to/local/models
 # Read-only SAST + Deps/CVE + IaC + MCP Shield + SARIF 2.1.0 + HTML report
 vaegis scan ./path/to/repo --deps --iac --mcp --sarif report.sarif.json --html report.html
 
+# Unified Exposure & Attack-Graph Engine + Top-K Choke-Point pruning (0 bytes egress)
+vaegis graph ./path/to/repo --top-chokes 5 --format ascii
+
+# Inline L7 AI-Client Guard — Air-Gapped MCP Runtime Firewall (SHA-256 schema pinning + 2-way guard)
+vaegis mcp-proxy --server-id fs --snippet -- npx -y @modelcontextprotocol/server-filesystem /tmp
+
+# Passive Internal Deception — Canaries, Unicode Zero-Width watermarks & Nginx/Caddy Tarpit configs
+vaegis canary emit --kind all --label prod-decoy --register
+vaegis canary emit --kind tarpit-nginx --max-conns 8
+
 # CPU ONNX Prompt Injection & Shannon-entropy secret guard (0 GB VRAM, single-shot or --stream)
 vaegis guard --file ./untrusted_alert.log --stream --format jsonl
 
@@ -114,7 +124,7 @@ vaegis fleet import-ssh && vaegis fleet inspect --group prod
 # Dedicated 24/7 Headless Watch Server (CPU-only, hardened systemd unit)
 vaegis watch --ssh vaegis-ro@your-vps --emit-systemd > vaegis-watch.service
 
-# Interactive 3-Pane TUI ([3] Chat, [A] Ask 4B, [L] Log Forensics, [F] Fleet, [v] Flows/Telemetry, [h] Host/SSH, [g] Quarantine, [s] Settings) & Air-Gapped Security Chat
+# Interactive 3-Pane TUI ([3] Chat, [A] Ask 4B, [G] Exposure Graph, [L] Log Forensics, [F] Fleet, [v] Flows/Telemetry, [h] Host/SSH, [g] Quarantine, [s] Settings) & Air-Gapped Security Chat
 vaegis tui --watch --ssh vaegis-ro@your-vps
 vaegis tui --log-forensics /var/log/nginx/access.log.1.gz
 vaegis chat --auto-llm
@@ -160,7 +170,7 @@ vaegis scan . --fail-on high --sarif vaegis-results.sarif
 ```yaml
 repos:
   - repo: https://github.com/vantbhp/vaegis
-    rev: v1.1.3
+    rev: v1.1.4
     hooks:
       - id: vaegis-scan
       - id: vaegis-guard-prompts

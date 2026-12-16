@@ -3,9 +3,12 @@
 //! All overlays render over `Clear`, respect `NO_COLOR`, and never execute commands or modify code.
 
 use crate::baseline::canonical_rule_id;
+use crate::exposure_graph::ExposureGraphReport;
 use crate::guard_onnx::GuardEngineMode;
 use crate::hw_probe::FitPill;
-use crate::log_forensics::{format_bytes_human, LogForensicReport, TimeBucketMetric};
+use crate::log_forensics::{
+    format_bytes_human, LogAlertCategory, LogForensicReport, TimeBucketMetric,
+};
 use crate::models::{QuarantineDetail, Severity};
 use crate::runtime::InferencePerfProfile;
 use crate::tui::render::{
@@ -63,6 +66,28 @@ fn log_severity_badge(sev: Severity) -> &'static str {
     }
 }
 
+fn counter_aof_category_badge(category: LogAlertCategory) -> Option<(&'static str, Color)> {
+    match category {
+        LogAlertCategory::CanaryTripwire => Some(("CANARY", Color::Rgb(185, 28, 28))),
+        LogAlertCategory::KillChainProgression => Some(("KILLCHAIN", Color::Red)),
+        LogAlertCategory::IterativePayloadMutation => Some(("MUTATION", Color::LightRed)),
+        LogAlertCategory::MachineCadenceBurst => Some(("CADENCE", COLOR_AMBER)),
+        _ => None,
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else if max_chars <= 1 {
+        text.chars().take(max_chars).collect()
+    } else {
+        let mut out: String = text.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn sparkline_char(value: u64, max_val: u64) -> char {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     if max_val == 0 || value == 0 {
@@ -79,6 +104,7 @@ impl TuiApp {
             ActiveModal::Help => self.render_help_overlay(frame, area),
             ActiveModal::Settings => self.render_settings_overlay(frame, area),
             ActiveModal::LogForensics => self.render_log_forensics_overlay(frame, area),
+            ActiveModal::ExposureGraph => self.render_exposure_graph_overlay(frame, area),
             ActiveModal::HostWatchControl {
                 ssh_target,
                 watch_enabled,
@@ -1932,11 +1958,19 @@ impl TuiApp {
                                 format!("[{}] ", log_severity_badge(alert.severity)),
                                 self.modal_span_style(sev_c, true),
                             ),
-                            Span::styled(
-                                format!("[{}] ", alert.rule_id),
-                                self.modal_span_style(Color::Cyan, false),
-                            ),
                         ];
+                        if let Some((cat_badge, cat_color)) =
+                            counter_aof_category_badge(alert.category)
+                        {
+                            spans.push(Span::styled(
+                                format!("[{cat_badge}] "),
+                                self.modal_span_style(cat_color, true),
+                            ));
+                        }
+                        spans.push(Span::styled(
+                            format!("[{}] ", alert.rule_id),
+                            self.modal_span_style(Color::Cyan, false),
+                        ));
                         if quar_flag {
                             spans.push(Span::styled(
                                 "[QUARANTINED] ",
@@ -2351,22 +2385,385 @@ impl TuiApp {
         frame.render_widget(actions, chunks[4]);
     }
 
+    /// `[G]` Offline Exposure Graph & Choke-Points modal (`ActiveModal::ExposureGraph`).
+    fn render_exposure_graph_overlay(&self, frame: &mut Frame, area: Rect) {
+        let popup_area = centered_percent_rect(area, 94, 88);
+        let (overlay_style, block_style) = self.modal_styles();
+
+        let outer_block = Block::default()
+            .title(" EXPOSURE GRAPH & CHOKE POINTS [READ-ONLY | NET TX: 0 B] ")
+            .borders(Borders::ALL)
+            .border_style(self.style_fg(Color::Cyan))
+            .style(block_style);
+
+        frame.render_widget(Clear, popup_area);
+        let inner = outer_block.inner(popup_area);
+        frame.render_widget(outer_block, popup_area);
+
+        if inner.width < 20 || inner.height < 6 {
+            return;
+        }
+
+        let Some(ref report) = self.exposure_graph else {
+            let empty = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  0 attack paths detected in current session — run a scan, inspect host/fleet, or [L] Log Forensics first",
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                )),
+            ])
+            .style(overlay_style)
+            .wrap(Wrap { trim: false });
+            frame.render_widget(empty, inner);
+            return;
+        };
+
+        self.render_exposure_graph_report(frame, inner, report, overlay_style);
+    }
+
+    fn render_exposure_graph_report(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        report: &ExposureGraphReport,
+        overlay_style: Style,
+    ) {
+        let summary_height: u16 = if area.width >= 100 { 1 } else { 2 };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(summary_height),
+                Constraint::Length(1),
+                Constraint::Min(4),
+                Constraint::Length(1),
+            ])
+            .split(area);
+
+        // 1. Summary bar
+        let summary_line = Line::from(vec![
+            Span::styled(" Nodes: ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+            Span::styled(
+                report.nodes.len().to_string(),
+                self.modal_span_style(Color::Cyan, true),
+            ),
+            Span::styled(" | Edges: ", self.modal_span_style(COLOR_SLATE_MUTED, false)),
+            Span::styled(
+                report.edges.len().to_string(),
+                self.modal_span_style(Color::Cyan, true),
+            ),
+            Span::styled(
+                " | Attack Paths: ",
+                self.modal_span_style(COLOR_SLATE_MUTED, false),
+            ),
+            Span::styled(
+                report.attack_paths.len().to_string(),
+                self.modal_span_style(
+                    if report.attack_paths.is_empty() {
+                        COLOR_EMERALD
+                    } else {
+                        Color::Red
+                    },
+                    true,
+                ),
+            ),
+            Span::styled(
+                " | Entrypoints: ",
+                self.modal_span_style(COLOR_SLATE_MUTED, false),
+            ),
+            Span::styled(
+                report.external_entrypoints.to_string(),
+                self.modal_span_style(COLOR_AMBER, true),
+            ),
+            Span::styled(
+                " | Crown Jewels: ",
+                self.modal_span_style(COLOR_SLATE_MUTED, false),
+            ),
+            Span::styled(
+                report.crown_jewels.to_string(),
+                self.modal_span_style(Color::LightRed, true),
+            ),
+            Span::styled(
+                " | Active Attackers: ",
+                self.modal_span_style(COLOR_SLATE_MUTED, false),
+            ),
+            Span::styled(
+                report.active_attacker_signals.to_string(),
+                self.modal_span_style(
+                    if report.active_attacker_signals > 0 {
+                        Color::Red
+                    } else {
+                        COLOR_SLATE_MUTED
+                    },
+                    true,
+                ),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(summary_line)
+                .style(overlay_style)
+                .wrap(Wrap { trim: false }),
+            chunks[0],
+        );
+
+        // 2. 3-Tab navigation bar
+        let tab_idx = self.exposure_graph_tab % 3;
+        let tab_span = |idx: usize, label: String| {
+            if tab_idx == idx {
+                Span::styled(format!(" {label} "), self.modal_selected_style())
+            } else {
+                Span::styled(
+                    format!(" {label} "),
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                )
+            }
+        };
+        let tab_bar = Line::from(vec![
+            Span::styled(" ", overlay_style),
+            tab_span(
+                0,
+                format!("[1] Top Choke Points ({})", report.choke_points.len()),
+            ),
+            Span::styled(" ", overlay_style),
+            tab_span(
+                1,
+                format!("[2] Attack Paths ({})", report.attack_paths.len()),
+            ),
+            Span::styled(" ", overlay_style),
+            tab_span(
+                2,
+                format!("[3] Incident Cases ({})", report.incident_cases.len()),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(tab_bar).style(overlay_style), chunks[1]);
+
+        // 3. Body content
+        let mut body_lines: Vec<Line<'static>> = Vec::new();
+        if report.attack_paths.is_empty() {
+            body_lines.push(Line::from(""));
+            body_lines.push(Line::from(Span::styled(
+                "  0 attack paths detected in current session — run a scan, inspect host/fleet, or [L] Log Forensics first",
+                self.modal_span_style(COLOR_EMERALD, true),
+            )));
+            if !report.nodes.is_empty() {
+                body_lines.push(Line::from(Span::styled(
+                    format!(
+                        "  Observed {} entity node(s) and {} causal edge(s) in scope '{}', with 0 end-to-end entry->target paths.",
+                        report.nodes.len(),
+                        report.edges.len(),
+                        report.workspace_or_scope
+                    ),
+                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                )));
+            }
+        } else {
+            match tab_idx {
+                0 => {
+                    body_lines.push(Line::from(Span::styled(
+                        format!(
+                            "  {:<4} | {:<28} | {:>12} | {:>10} | {}",
+                            "Rank", "Node", "Paths Broken", "Coverage %", "HITL Fix"
+                        ),
+                        self.modal_span_style(Color::Cyan, true),
+                    )));
+                    body_lines.push(Line::from(Span::styled(
+                        format!(
+                            "  {:-<4}-+-{:-<28}-+-{:-<12}-+-{:-<10}-+-{:-<36}",
+                            "", "", "", "", ""
+                        ),
+                        self.modal_span_style(COLOR_BORDER_DIM, false),
+                    )));
+                    if report.choke_points.is_empty() {
+                        body_lines.push(Line::from(Span::styled(
+                            "  (no prioritized choke points computed)",
+                            self.modal_span_style(COLOR_SLATE_MUTED, false),
+                        )));
+                    } else {
+                        for cp in &report.choke_points {
+                            let rank_color = match cp.rank {
+                                1 => Color::Red,
+                                2 | 3 => COLOR_AMBER,
+                                _ => Color::Cyan,
+                            };
+                            let node_col = truncate_chars(
+                                &format!("[{}] {}", cp.kind.display_badge(), cp.label),
+                                28,
+                            );
+                            body_lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!("  #{:<3} | ", cp.rank),
+                                    self.modal_span_style(rank_color, true),
+                                ),
+                                Span::styled(
+                                    format!("{:<28} | ", node_col),
+                                    self.modal_span_style(COLOR_HEADER_FG, true),
+                                ),
+                                Span::styled(
+                                    format!("{:>12} | ", cp.paths_broken),
+                                    self.modal_span_style(COLOR_AMBER, true),
+                                ),
+                                Span::styled(
+                                    format!("{:>9.1}% | ", cp.coverage_pct),
+                                    self.modal_span_style(COLOR_EMERALD, true),
+                                ),
+                                Span::styled(
+                                    cp.recommended_fix.clone(),
+                                    self.modal_span_style(COLOR_HEADER_FG, false),
+                                ),
+                            ]));
+                        }
+                    }
+                }
+                1 => {
+                    let node_label = |id: &str| -> String {
+                        report
+                            .nodes
+                            .iter()
+                            .find(|n| n.id == id)
+                            .map(|n| n.label.clone())
+                            .unwrap_or_else(|| id.to_string())
+                    };
+                    for path in &report.attack_paths {
+                        let sev_badge = log_severity_badge(path.severity);
+                        let sev_color = log_severity_color(path.severity);
+                        let chain = path
+                            .node_ids
+                            .iter()
+                            .map(|id| node_label(id))
+                            .collect::<Vec<_>>()
+                            .join(" -> ");
+                        let mitre = if path.mitre_chain.is_empty() {
+                            "N/A".to_string()
+                        } else {
+                            path.mitre_chain.join(" -> ")
+                        };
+                        body_lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("  {} ", path.id),
+                                self.modal_span_style(Color::Cyan, true),
+                            ),
+                            Span::styled(
+                                format!("[{} {}] ", sev_badge.trim(), path.risk_score),
+                                self.modal_span_style(sev_color, true),
+                            ),
+                            Span::styled(chain, self.modal_span_style(COLOR_HEADER_FG, false)),
+                        ]));
+                        body_lines.push(Line::from(vec![
+                            Span::styled(
+                                "    MITRE: ",
+                                self.modal_span_style(COLOR_SLATE_MUTED, false),
+                            ),
+                            Span::styled(mitre, self.modal_span_style(COLOR_AMBER, true)),
+                            Span::styled(
+                                format!("  |  Rules: {}", path.edge_rules.join(", ")),
+                                self.modal_span_style(COLOR_SLATE_MUTED, false),
+                            ),
+                        ]));
+                    }
+                }
+                _ => {
+                    if report.incident_cases.is_empty() {
+                        body_lines.push(Line::from(Span::styled(
+                            "  (no incident cases grouped for current paths)",
+                            self.modal_span_style(COLOR_SLATE_MUTED, false),
+                        )));
+                    } else {
+                        for case in &report.incident_cases {
+                            let sev_badge = log_severity_badge(case.severity);
+                            let sev_color = log_severity_color(case.severity);
+                            let stages = if case.stages_observed.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                case.stages_observed.join(" -> ")
+                            };
+                            let choke = case
+                                .top_choke_point
+                                .as_deref()
+                                .unwrap_or("(none)");
+                            body_lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!("  [{}] ", sev_badge.trim()),
+                                    self.modal_span_style(sev_color, true),
+                                ),
+                                Span::styled(
+                                    format!("{} — ", case.case_id),
+                                    self.modal_span_style(Color::Cyan, true),
+                                ),
+                                Span::styled(
+                                    case.title.clone(),
+                                    self.modal_span_style(COLOR_HEADER_FG, true),
+                                ),
+                            ]));
+                            body_lines.push(Line::from(vec![
+                                Span::styled(
+                                    "    Stages       : ",
+                                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                                ),
+                                Span::styled(stages, self.modal_span_style(COLOR_AMBER, false)),
+                            ]));
+                            body_lines.push(Line::from(vec![
+                                Span::styled(
+                                    "    Attack Paths : ",
+                                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                                ),
+                                Span::styled(
+                                    format!(
+                                        "{} ({} affected node(s))",
+                                        case.attack_path_ids.join(", "),
+                                        case.affected_nodes.len()
+                                    ),
+                                    self.modal_span_style(COLOR_HEADER_FG, false),
+                                ),
+                            ]));
+                            body_lines.push(Line::from(vec![
+                                Span::styled(
+                                    "    Top Choke Pt : ",
+                                    self.modal_span_style(COLOR_SLATE_MUTED, false),
+                                ),
+                                Span::styled(
+                                    choke.to_string(),
+                                    self.modal_span_style(COLOR_EMERALD, true),
+                                ),
+                            ]));
+                            body_lines.push(Line::from(""));
+                        }
+                    }
+                }
+            }
+        }
+
+        let scroll_y = self.exposure_graph_scroll.min(u16::MAX as usize) as u16;
+        let body = Paragraph::new(body_lines)
+            .style(overlay_style)
+            .scroll((scroll_y, 0))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(body, chunks[2]);
+
+        // 4. Modal footer controls
+        let footer = Paragraph::new(Line::from(Span::styled(
+            " [Tab / 1-3] Switch Tab · [↑/↓ / j/k / PgUp/PgDn] Scroll · [G / Esc] Close",
+            self.modal_span_style(COLOR_EMERALD, true),
+        )))
+        .style(overlay_style);
+        frame.render_widget(footer, chunks[3]);
+    }
+
     /// `[?]` Complete keybindings overlay (Founder Decision #2 — zero collisions).
     fn render_help_overlay(&self, frame: &mut Frame, area: Rect) {
-        let popup_area = centered_rect(area, 82, 28);
+        let popup_area = centered_rect(area, 82, 29);
         let (overlay_style, block_style) = self.modal_styles();
 
         let lines = vec![
             Line::from("  1 / 2 / 3       Switch mode: [1:LIVE] | [2:STATIC] | [3:CHAT] Air-Gapped 4B"),
             Line::from("  A               Ask 4B about selected finding (attaches redacted ctx -> 3:CHAT)"),
             Line::from("  L               Log Forensics Workbench (>100GB local/gz/SSH stream, ±25L, 4B)"),
+            Line::from("  G               Exposure Graph & Choke-Points (attack paths, HITL fixes, cases)"),
             Line::from("  3:CHAT Ctrl     Ctrl+L Wipe RAM | Ctrl+R RAG | Ctrl+P Redact | Ctrl+G Strict | Ctrl+X Detach"),
             Line::from("  F / I / Enter   Multi-Host Fleet Matrix ([I] import ~/.ssh/config, [Enter] drill)"),
             Line::from("  h               Host / SSH Target & Live Watch control (Local <-> VPS)"),
             Line::from("  v               Cycle LIVE views: Alerts / Fleet / Flows&Telemetry / IPs / Procs"),
             Line::from("  Tab / Shift+Tab Cycle 3-pane focus (Feed -> Reasoning -> Evidence)"),
             Line::from("  j / k / ↑ / ↓   Navigate feed or scroll focused detail / chat transcript"),
-            Line::from("  PgUp/PgDn/End   Jump 10 rows/lines or jump to bottom (G)"),
+            Line::from("  PgUp/PgDn/End   Jump 10 rows/lines or jump to bottom"),
             Line::from("  Space           Freeze / Resume Live Feed (queues events while frozen)"),
             Line::from("  /               Structured filter (sev:crit guard:quarantined src:deps)"),
             Line::from("  f               Open Filter Picker presets modal"),

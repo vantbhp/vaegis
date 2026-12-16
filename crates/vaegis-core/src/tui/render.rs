@@ -97,6 +97,8 @@ impl TuiApp {
             AlertSourceKind::McpAgent => Color::LightMagenta,
             AlertSourceKind::LiveHarness => COLOR_EMERALD,
             AlertSourceKind::LogForensics => Color::LightYellow,
+            AlertSourceKind::CanaryTripwire => Color::Red,
+            AlertSourceKind::ExposureGraph => Color::LightCyan,
             AlertSourceKind::StaticSast => Color::Cyan,
         }
     }
@@ -1070,6 +1072,44 @@ impl TuiApp {
                         self.style_fg(COLOR_EMERALD),
                     ),
                 ]));
+                if !fleet.correlations.is_empty() {
+                    let has_crit = fleet
+                        .correlations
+                        .iter()
+                        .any(|c| c.severity == Severity::Critical);
+                    let banner_color = if has_crit { Color::Red } else { COLOR_AMBER };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!(
+                                "[CORRELATIONS: {} cross-host campaign(s)] ",
+                                fleet.correlations.len()
+                            ),
+                            self.style_fg_bold(banner_color),
+                        ),
+                        Span::styled(
+                            "Press [G] Exposure Graph for full pivot paths & choke points",
+                            self.style_fg(COLOR_AMBER),
+                        ),
+                    ]));
+                    for corr in fleet.correlations.iter().take(3) {
+                        let sev_c = Self::severity_color(corr.severity);
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("  ! [{}] ", corr.kind.as_str()),
+                                self.style_fg_bold(sev_c),
+                            ),
+                            Span::styled(corr.indicator.clone(), self.style_emphasis()),
+                            Span::styled(
+                                format!(
+                                    " │ {} host(s) │ MITRE: {}",
+                                    corr.affected_hosts.len(),
+                                    corr.mitre_attack
+                                ),
+                                self.style_fg(COLOR_AMBER),
+                            ),
+                        ]));
+                    }
+                }
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     format!(
@@ -2455,22 +2495,22 @@ impl TuiApp {
         let width = area.width as usize;
         let nav_bar = if self.mode == TuiMode::Chat {
             if width >= 132 {
-                "[1/2/3] Mode [L] Logs [Enter] Send [Esc] Cancel/Scroll [i] Focus [Ctrl+L] Wipe [Ctrl+R] RAG [Ctrl+P] Redact [Ctrl+G] Strict [?] Help [q] Quit"
+                "[1/2/3] [L] Logs [G] Graph [Enter] Send [Esc] Scroll [i] Focus [Ctrl+L] Wipe [Ctrl+R] RAG [Ctrl+P] Redact [Ctrl+G] Strict [?] Help [q] Quit"
             } else if width >= 92 {
-                "[1/2/3] [L] Logs [Enter] Send [Esc] Scroll [Ctrl+L] Wipe [Ctrl+R] RAG [?] Help [q] Quit"
+                "[1/2/3] [L] Logs [G] Graph [Enter] Send [Esc] Scroll [Ctrl+L] Wipe [?] Help [q] Quit"
             } else {
                 "[1/2/3] [i] Type [Esc] Scroll [Ctrl+L] Wipe [?] Help [q] Quit"
             }
         } else if width >= 156 {
-            "[1/2/3] Mode [A] Ask 4B [L] Logs [F] Fleet [h] Host/SSH [v] View [Tab] Pane [Space] Freeze [/f] Filter [g] Guard [e] ±25L [r] Redact [t] Trace [c] Copy [m] Mute [x] Export [d] Doctor [s] Settings [?] Help [q] Quit"
+            "[1/2/3] Mode [A] Ask 4B [L] Logs [G] Graph [F] Fleet [h] Host/SSH [v] View [Tab] Pane [Space] Freeze [/f] Filter [g] Guard [e] ±25L [r] Redact [t] Trace [c] Copy [m] Mute [x] Export [d] Doctor [s] Settings [?] Help [q] Quit"
         } else if width >= 120 {
-            "[1/2/3] [A] 4B [L] Logs [F] Fleet [h] Host [v] View [Tab] [/f] Filter [g] Guard [x] Export [d] Doctor [?] Help [q] Quit"
+            "[1/2/3] [A] 4B [L] Logs [G] Graph [F] Fleet [h] Host [v] View [/f] Filter [g] Guard [x] Exp [d] Doc [?] Help [q] Quit"
         } else if width >= 96 {
-            "[1/2/3] [A] 4B [L] Logs [F] Fleet [h] Host [Tab] [/f] Filter [g] Guard [x] Export [?] Help [q] Quit"
+            "[1/2/3] [A] 4B [L] Logs [G] Graph [F] Fleet [h] Host [/f] Filter [g] Guard [?] Help [q] Quit"
         } else if width >= 74 {
-            "[1/2/3] [A] 4B [L] Logs [F] Fleet [h] Host [g] Guard [?] Help [q] Quit"
+            "[1/2/3] [A] 4B [L] Logs [G] Graph [F] Fleet [g] Guard [?] Help [q] Quit"
         } else {
-            "[1/2/3] [A] 4B [L] Logs [h] Host [j/k] Nav [?] Help [q] Quit"
+            "[1/2/3] [A] 4B [L] Logs [G] Graph [?] Help [q] Quit"
         };
 
         let is_vi = self.config.locale == "vi";

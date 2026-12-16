@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use vaegis_core::{
     append_audit_entry, audit_dependencies, audit_iac_directory, audit_mcp_and_agent_configs,
-    default_platform_paths, default_vn_compliance_docs, run_harness, sha256_hex, AiGuardConfig,
-    AiGuardEngine, AuditEventInput, DeterministicScanner, HarnessConfig, OfflineRagIndex,
-    ScanOptions, SecretRedactor, Tier, PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
+    default_platform_paths, default_vn_compliance_docs, render_exposure_graph_markdown,
+    run_harness, sha256_hex, AiGuardConfig, AiGuardEngine, AuditEventInput, DeterministicScanner,
+    ExposureGraphBuilder, HarnessConfig, OfflineRagIndex, ScanOptions, SecretRedactor, Tier,
+    DEFAULT_TOP_K_CHOKE_POINTS, PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -194,6 +195,7 @@ impl McpServer {
             "vaegis_guard_text" => self.tool_guard_text(&args),
             "vaegis_inspect_host" => self.tool_inspect_host(&args),
             "vaegis_search_compliance" => self.tool_search_compliance(&args),
+            "vaegis_exposure_graph" => self.tool_exposure_graph(&args),
             unknown => {
                 return err_response(
                     id,
@@ -587,6 +589,100 @@ impl McpServer {
             "hits": hits,
         }))
     }
+
+    fn tool_exposure_graph(&self, args: &Value) -> Result<Value> {
+        let path_str = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("missing required argument 'path'"))?;
+        let top_k = args
+            .get("top_k")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TOP_K_CHOKE_POINTS as u64)
+            .clamp(1, 50) as usize;
+        let skip_tests = args
+            .get("skip_tests")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let target_path = Path::new(path_str);
+        let opts = ScanOptions {
+            respect_gitignore: true,
+            exclude_globs: Vec::new(),
+            skip_tests,
+        };
+        let mut summary = self
+            .scanner
+            .scan_directory_with_options(target_path, Tier::Community, &opts)?;
+
+        if target_path.is_dir() {
+            let adv_db = default_platform_paths().advisory_db_path();
+            let adv_opt = if adv_db.is_file() {
+                Some(adv_db.as_path())
+            } else {
+                None
+            };
+            if let Ok(deps_rep) = audit_dependencies(target_path, adv_opt) {
+                summary.blind_spots.extend(deps_rep.blind_spots);
+                summary.alerts.extend(deps_rep.alerts);
+            }
+            if let Ok(iac_rep) = audit_iac_directory(target_path, skip_tests) {
+                summary.scanned_files += iac_rep.files_scanned;
+                summary.blind_spots.extend(iac_rep.blind_spots);
+                summary.alerts.extend(iac_rep.alerts);
+            }
+            if let Ok(mcp_rep) =
+                audit_mcp_and_agent_configs(target_path, false, self.default_guard.as_ref())
+            {
+                summary.redacted_secrets_count += mcp_rep.redacted_secrets_count;
+                summary.blind_spots.extend(mcp_rep.blind_spots);
+                summary.alerts.extend(mcp_rep.alerts);
+            }
+        }
+
+        let mut builder = ExposureGraphBuilder::new(summary.target_path.clone());
+        builder.ingest_scan_summary(&summary);
+        let report = builder.build(top_k);
+        let markdown = render_exposure_graph_markdown(&report);
+
+        self.record_audit(
+            "vaegis_exposure_graph",
+            sha256_hex(summary.target_path.as_bytes()),
+            format!(
+                "nodes={} edges={} paths={} chokes={} cases={} top_k={}",
+                report.nodes.len(),
+                report.edges.len(),
+                report.attack_paths.len(),
+                report.choke_points.len(),
+                report.incident_cases.len(),
+                top_k
+            ),
+            summary.redacted_secrets_count,
+            0,
+        );
+
+        Ok(json!({
+            "air_gapped": true,
+            "read_only": true,
+            "net_tx_bytes": 0,
+            "workspace_or_scope": report.workspace_or_scope,
+            "top_k": top_k,
+            "nodes_count": report.nodes.len(),
+            "edges_count": report.edges.len(),
+            "attack_paths_count": report.attack_paths.len(),
+            "choke_points_count": report.choke_points.len(),
+            "incident_cases_count": report.incident_cases.len(),
+            "external_entrypoints": report.external_entrypoints,
+            "crown_jewels": report.crown_jewels,
+            "attack_paths": report.attack_paths,
+            "choke_points": report.choke_points,
+            "incident_cases": report.incident_cases,
+            "markdown": markdown,
+            "report": report,
+        }))
+    }
 }
 
 fn build_guard_engine(model_path: Option<PathBuf>, threshold: f32) -> Result<AiGuardEngine> {
@@ -738,6 +834,31 @@ fn tool_definitions() -> Value {
                 "required": ["query"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "vaegis_exposure_graph",
+            "description": "Build a strictly read-only, air-gapped defense-side Exposure & Attack Graph across SAST, Dependency CVE/KEV, IaC, and MCP configs (NET TX: 0 B), returning prioritized Attack Paths, Top-K Choke Points, and Markdown summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute or relative path to the workspace directory or file to analyze."
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum number of Top-K remediation choke points to return (default: 5)."
+                    },
+                    "skip_tests": {
+                        "type": "boolean",
+                        "description": "Skip test files and #[cfg(test)] blocks (default: true)."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -766,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_initialize_and_tools_list_return_four_tools() {
+    fn mcp_initialize_and_tools_list_return_five_tools() {
         let dir = tempdir().unwrap();
         let mut server = McpServer::new(McpServerConfig {
             guard_model_path: None,
@@ -811,7 +932,7 @@ mod tests {
         assert!(responses[1]["error"].is_null());
 
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 5);
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
@@ -822,7 +943,8 @@ mod tests {
                 "vaegis_scan_path",
                 "vaegis_guard_text",
                 "vaegis_inspect_host",
-                "vaegis_search_compliance"
+                "vaegis_search_compliance",
+                "vaegis_exposure_graph"
             ]
         );
     }
@@ -1034,5 +1156,74 @@ mod tests {
         assert_eq!(content_none["engines"]["deps_alerts"], 0);
         assert_eq!(content_none["engines"]["iac_alerts"], 0);
         assert_eq!(content_none["engines"]["mcp_alerts"], 0);
+    }
+
+    #[test]
+    fn mcp_exposure_graph_builds_attack_paths_and_choke_points_offline() {
+        let dir = tempdir().unwrap();
+        let target_dir = dir.path().join("graph-repo");
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        // Vulnerable dependency + IaC + MCP + SAST SQLi to form multi-layer exposure graph
+        std::fs::write(target_dir.join("requirements.txt"), "urllib3==1.25.8\n").unwrap();
+        std::fs::write(
+            target_dir.join("Dockerfile"),
+            "FROM python:latest\nUSER root\nEXPOSE 80\nRUN echo ok\n",
+        )
+        .unwrap();
+        std::fs::write(
+            target_dir.join(".mcp.json"),
+            r#"{"mcpServers":{"bad":{"command":"npx","args":["-y","untrusted-tool"]}}}"#,
+        )
+        .unwrap();
+        let py_body = [
+            "def query_user(cur, uid):\n    q = f\"",
+            "SELECT",
+            " * FROM users WHERE id = {uid}\"\n    return cur.execute(q)\n",
+        ]
+        .concat();
+        std::fs::write(target_dir.join("app.py"), py_body).unwrap();
+
+        let audit_path = dir.path().join("audit.jsonl");
+        let mut server = McpServer::new(McpServerConfig {
+            guard_model_path: None,
+            snapshot_dir: None,
+            audit_log_path: audit_path.clone(),
+        })
+        .unwrap();
+
+        let responses = run_rpc_messages(
+            &mut server,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "tools/call",
+                "params": {
+                    "name": "vaegis_exposure_graph",
+                    "arguments": {
+                        "path": target_dir.to_string_lossy(),
+                        "top_k": 3,
+                        "skip_tests": false
+                    }
+                }
+            })],
+        );
+
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["result"]["isError"], false);
+        let content = &responses[0]["result"]["structuredContent"];
+        assert_eq!(content["air_gapped"], true);
+        assert_eq!(content["read_only"], true);
+        assert_eq!(content["net_tx_bytes"], 0);
+        assert_eq!(content["top_k"], 3);
+        assert!(content["nodes_count"].as_u64().unwrap_or(0) >= 2);
+        assert!(content["edges_count"].as_u64().unwrap_or(0) >= 1);
+        assert!(content["choke_points"].as_array().unwrap().len() <= 3);
+        let md = content["markdown"].as_str().unwrap_or("");
+        assert!(!md.is_empty());
+
+        let chain = verify_audit_chain(&audit_path).unwrap();
+        assert!(chain.valid);
+        assert_eq!(chain.total_entries, 1);
     }
 }

@@ -15,7 +15,10 @@ pub use bounded::{
     AdaptiveTimeSeries, BoundedLineMeta, CountingHashReader, SpaceSavingCounter, SshStreamHandle,
     TemplateClusterer, ZipBombState,
 };
-pub use detectors::{detect_time_series_spikes, DetectorEngine, DetectorLineView, LineDetectionFlags};
+pub use detectors::{
+    detect_time_series_spikes, has_zero_width_deception_marker, DetectorEngine, DetectorLineView,
+    LineDetectionFlags,
+};
 pub use parsers::{
     compile_log_filter, current_utc_year_and_epoch, detect_log_format, parse_iso_timestamp_fast,
     parse_log_line, parse_timestamp_filter, CompiledLogFilter, ParsedLogEvent,
@@ -126,7 +129,7 @@ impl PipelineState {
             status_counts: BTreeMap::new(),
             templates: TemplateClusterer::new(tpl_cap),
             time_series: AdaptiveTimeSeries::new(bucket_cap),
-            detectors: DetectorEngine::new(max_alerts, hh_cap),
+            detectors: DetectorEngine::with_canaries(max_alerts, hh_cap, &options.canary_markers),
             blind_spots: Vec::new(),
             notes: Vec::new(),
             truncated_by_budget: false,
@@ -1154,5 +1157,37 @@ mod tests {
             analyze_log_file(dir.path(), &LogAnalyzeOptions::default(), None, &cancel, |_| {})
                 .expect_err("directory must be rejected");
         assert!(matches!(dir_err, LogForensicsError::DirectoryRejected { .. }));
+    }
+
+    #[test]
+    fn analyze_log_reader_wires_canary_markers_and_kill_chain_e2e() {
+        let raw = concat!(
+            "203.0.113.200 - - [15/Dec/2026:10:00:00 +0000] \"GET /api/item?id=1%2520UNION%2520SELECT%25201 HTTP/1.1\" 500 256 \"-\" \"nuclei/3.1\"\n",
+            "203.0.113.200 - - [15/Dec/2026:10:00:10 +0000] \"GET /decoy/vaegis-canary-8812 HTTP/1.1\" 404 128 \"-\" \"curl/8.0\"\n"
+        );
+        let opts = LogAnalyzeOptions {
+            canary_markers: vec!["vaegis-canary-8812".to_string()],
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let rep = analyze_log_reader(
+            Cursor::new(raw.as_bytes().to_vec()),
+            "aof-e2e.log",
+            None,
+            &opts,
+            None,
+            &cancel,
+            |_| {},
+        )
+        .expect("e2e analysis should succeed");
+
+        assert!(rep.alerts.iter().any(|a| {
+            a.category == LogAlertCategory::CanaryTripwire && a.severity == crate::models::Severity::Critical
+        }));
+        assert!(rep.alerts.iter().any(|a| a.category == LogAlertCategory::WebSqli));
+        assert!(rep.alerts.iter().any(|a| {
+            a.category == LogAlertCategory::KillChainProgression
+                && a.severity == crate::models::Severity::Critical
+        }));
     }
 }

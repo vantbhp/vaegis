@@ -42,6 +42,7 @@ import {
   testSshConnection,
 } from "../lib/ipc";
 import type {
+  FleetCorrelationDto,
   FleetHostEntry,
   FleetReport,
   HarnessExportFormat,
@@ -128,6 +129,36 @@ function tierBadgeClass(tier: string): string {
 function buildHarnessExportFilename(format: HarnessExportFormat): string {
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
   return `vaegis-harness-report-${ts}.${format}`;
+}
+
+function fleetCorrelationSeverityClass(severity: string): string {
+  switch (severity.toUpperCase()) {
+    case "CRITICAL":
+      return "badge badge-critical";
+    case "HIGH":
+      return "badge badge-high";
+    case "MEDIUM":
+      return "badge badge-medium";
+    default:
+      return "badge badge-info";
+  }
+}
+
+function buildFleetCorrelationPlaybook(corr: FleetCorrelationDto): string {
+  return [
+    `# VAegis Read-Only HITL Fleet Correlation Playbook (${corr.id})`,
+    `- Severity: ${corr.severity}`,
+    `- Kind: ${corr.kind}`,
+    `- Indicator: ${corr.indicator}`,
+    `- MITRE ATT&CK: ${corr.mitre_attack}`,
+    `- Affected Hosts: ${corr.affected_hosts.join(", ")}`,
+    `- Summary: ${corr.summary}`,
+    "",
+    "## Suggested Read-Only Verification / Containment Command (Review Before Running)",
+    "```sh",
+    corr.suggested_containment_cmd,
+    "```",
+  ].join("\n");
 }
 
 export function HarnessView({
@@ -1248,8 +1279,7 @@ export function HarnessView({
                 />
                 <input
                   type="text"
-                  className="input-field"
-                  style={{ width: "96px" }}
+                  className="input-field fleet-group-input"
                   value={fleetNewGroup}
                   onChange={(e) => setFleetNewGroup(e.target.value)}
                   placeholder="Group"
@@ -1335,6 +1365,110 @@ export function HarnessView({
               </section>
             )}
 
+            {fleetReport && (fleetReport.correlations?.length ?? 0) > 0 && (
+              <section className="panel fleet-corr-panel">
+                <div className="panel-header">
+                  <div className="stack-sm">
+                    <h3 className="panel-title panel-heading-inline">
+                      <ShieldAlert size={15} className="icon-accent" />
+                      <span>
+                        {t("harness.fleetCorrTitle", {
+                          count: fleetReport.correlations.length,
+                        })}
+                      </span>
+                    </h3>
+                    <p className="text-secondary panel-subtitle-xs">
+                      {t("harness.fleetCorrSubtitle")}
+                    </p>
+                  </div>
+                  <span className="badge badge-critical">
+                    {t("badge.readOnly")} · NET TX: 0 B
+                  </span>
+                </div>
+                <div className="panel-body stack-sm">
+                  {fleetReport.correlations.map((corr) => {
+                    const kindLabel =
+                      corr.kind === "coordinated_multi_host_ip"
+                        ? t("harness.fleetCorrKindIp")
+                        : corr.kind === "shared_suspicious_binary_hash"
+                          ? t("harness.fleetCorrKindBinary")
+                          : corr.kind === "shared_c2_or_dga_domain"
+                            ? t("harness.fleetCorrKindC2")
+                            : corr.kind === "lateral_ssh_pivot"
+                              ? t("harness.fleetCorrKindPivot")
+                              : corr.kind.toUpperCase();
+                    const copyKey = `fleet-corr-${corr.id}`;
+                    return (
+                      <article key={corr.id} className="fleet-corr-card">
+                        <div className="row-between-wrap">
+                          <div className="pill-row">
+                            <span
+                              className={fleetCorrelationSeverityClass(
+                                corr.severity
+                              )}
+                            >
+                              {corr.severity}
+                            </span>
+                            <span className="badge badge-amber mono-tech">
+                              {kindLabel}
+                            </span>
+                            <span className="badge badge-info mono-tech">
+                              {corr.mitre_attack}
+                            </span>
+                            <span className="badge badge-neutral mono-tech">
+                              {corr.indicator}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            onClick={() =>
+                              void handleCopy(
+                                copyKey,
+                                buildFleetCorrelationPlaybook(corr)
+                              )
+                            }
+                          >
+                            {copiedId === copyKey ? (
+                              <Check size={11} />
+                            ) : (
+                              <Copy size={11} />
+                            )}
+                            <span>
+                              {copiedId === copyKey
+                                ? t("cta.copied")
+                                : t("harness.fleetCorrCopyPlaybook")}
+                            </span>
+                          </button>
+                        </div>
+
+                        <div className="text-primary">{corr.summary}</div>
+
+                        <div className="pill-row">
+                          <span className="mono-xs text-muted">
+                            {t("harness.fleetCorrHosts")}:
+                          </span>
+                          {corr.affected_hosts.map((host) => (
+                            <span
+                              key={`${corr.id}-${host}`}
+                              className="badge badge-neutral mono-tech"
+                            >
+                              {host}
+                            </span>
+                          ))}
+                        </div>
+
+                        <div className="fleet-corr-cmd mono-tech">
+                          <Terminal size={11} />{" "}
+                          {corr.suggested_containment_cmd}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
             {fleetReport ? (
               <div className="table-wrap table-scroll-bounded">
                 <table className="data-table">
@@ -1358,10 +1492,8 @@ export function HarnessView({
                       return (
                         <tr
                           key={node.host.id}
-                          style={
-                            isSelected
-                              ? { background: "rgba(0, 240, 255, 0.06)" }
-                              : undefined
+                          className={
+                            isSelected ? "fleet-row-selected" : undefined
                           }
                         >
                           <td>
@@ -1965,7 +2097,7 @@ export function HarnessView({
                           {quarantinedCount} isolated
                         </span>
                       </div>
-                      <p className="text-secondary" style={{ margin: 0, fontSize: "12px" }}>
+                      <p className="text-secondary panel-subtitle-xs">
                         {t("harness.quarantineInspectorHint")}
                       </p>
                       {report.log_slice && (
@@ -1989,7 +2121,7 @@ export function HarnessView({
                                       </span>
                                     )}
                                 </div>
-                                <div style={{ marginTop: "4px" }}>
+                                <div className="mt-xs">
                                   {ln.content}
                                 </div>
                               </div>

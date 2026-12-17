@@ -38,20 +38,20 @@ xattr -dr com.apple.quarantine /Applications/VAegis.app
 
 ```bash
 # Verified online install (Ed25519 SHA256SUMS.sig + SHA-256 check)
-./scripts/install.sh --version 1.1.4 --pubkey-pem ./vaegis-release-pub.pem
+./scripts/install.sh --version 1.1.5 --pubkey-pem ./vaegis-release-pub.pem
 
 # Fully air-gapped offline install (0 bytes network traffic)
-./scripts/install.sh --from-file ./vaegis-v1.1.4-x86_64-unknown-linux-gnu.tar.gz --sha256 <64-char-hex>
+./scripts/install.sh --from-file ./vaegis-v1.1.5-x86_64-unknown-linux-gnu.tar.gz --sha256 <64-char-hex>
 ```
 
 ### Windows Installer (`scripts/install.ps1`, x64)
 
 ```powershell
 # Verified online install (TLS 1.3/1.2 + Ed25519 SHA256SUMS.sig + Get-FileHash SHA-256)
-.\scripts\install.ps1 -Version 1.1.4 -PubKeyPem .\vaegis-release-pub.pem
+.\scripts\install.ps1 -Version 1.1.5 -PubKeyPem .\vaegis-release-pub.pem
 
 # Fully air-gapped offline install
-.\scripts\install.ps1 -FromFile .\vaegis-v1.1.4-x86_64-pc-windows-msvc.zip -Sha256 <64-char-hex>
+.\scripts\install.ps1 -FromFile .\vaegis-v1.1.5-x86_64-pc-windows-msvc.zip -Sha256 <64-char-hex>
 ```
 
 > Windows ARM64 prebuilt binaries are not yet published; build from source using `cargo install --locked --features onnx-runtime --path crates/vaegis-lite`.
@@ -170,7 +170,7 @@ vaegis scan . --fail-on high --sarif vaegis-results.sarif
 ```yaml
 repos:
   - repo: https://github.com/vantbhp/vaegis
-    rev: v1.1.4
+    rev: v1.1.5
     hooks:
       - id: vaegis-scan
       - id: vaegis-guard-prompts

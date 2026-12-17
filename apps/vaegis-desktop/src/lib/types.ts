@@ -1119,6 +1119,10 @@ export interface LocalChatCitationDto {
   source: string;
   score: number;
   snippet: string;
+  hop?: number;
+  hopPath?: string | null;
+  relation?: string | null;
+  isKev?: boolean;
 }
 
 export interface LocalChatContextUsageDto {
@@ -1143,6 +1147,7 @@ export interface LocalChatTurnResponse {
   cancelled: boolean;
   guard: LocalChatGuardDto;
   ragCitations: LocalChatCitationDto[];
+  ragMode?: string | null;
   contextUsage: LocalChatContextUsageDto;
   turnCount: number;
   attachedContextTitle: string | null;

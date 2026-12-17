@@ -1,6 +1,6 @@
 [package]
 name = "vaegis-desktop"
-version = "1.1.4"
+version = "1.1.5"
 description = "VAegis Sovereign Air-Gapped Security Appliance Desktop App — Community Edition (Tauri v2)"
 authors = ["VAegis Contributors <security@v-aegis.com>"]
 edition = "2021"

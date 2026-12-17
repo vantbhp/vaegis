@@ -28,6 +28,9 @@ pub const VALID_CONFIG_KEYS: &[&str] = &[
     "models_dir",
     "guard_model",
     "guard_threshold",
+    "embed_model",
+    "rerank_model",
+    "rag_snapshot_dir",
     "llm_model",
     "llm_upstream",
     "perf_profile",
@@ -202,6 +205,12 @@ pub struct VaegisConfig {
     pub models_dir: Option<String>,
     pub guard_model: Option<String>,
     pub guard_threshold: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rag_snapshot_dir: Option<String>,
     pub llm_model: Option<String>,
     pub llm_upstream: Option<String>,
     pub perf_profile: String,
@@ -225,6 +234,9 @@ impl Default for VaegisConfig {
             models_dir: None,
             guard_model: None,
             guard_threshold: 0.65,
+            embed_model: None,
+            rerank_model: None,
+            rag_snapshot_dir: None,
             llm_model: None,
             llm_upstream: None,
             perf_profile: "balanced".to_string(),
@@ -255,6 +267,9 @@ struct PartialVaegisConfig {
     models_dir: Option<String>,
     guard_model: Option<String>,
     guard_threshold: Option<f32>,
+    embed_model: Option<String>,
+    rerank_model: Option<String>,
+    rag_snapshot_dir: Option<String>,
     llm_model: Option<String>,
     llm_upstream: Option<String>,
     perf_profile: Option<String>,
@@ -300,6 +315,15 @@ fn apply_partial(cfg: &mut VaegisConfig, partial: PartialVaegisConfig) {
     }
     if let Some(threshold) = partial.guard_threshold {
         cfg.guard_threshold = threshold;
+    }
+    if let Some(embed_model) = partial.embed_model {
+        cfg.embed_model = normalize_optional_string(Some(embed_model));
+    }
+    if let Some(rerank_model) = partial.rerank_model {
+        cfg.rerank_model = normalize_optional_string(Some(rerank_model));
+    }
+    if let Some(rag_snapshot_dir) = partial.rag_snapshot_dir {
+        cfg.rag_snapshot_dir = normalize_optional_string(Some(rag_snapshot_dir));
     }
     if let Some(llm_model) = partial.llm_model {
         cfg.llm_model = normalize_optional_string(Some(llm_model));
@@ -440,6 +464,15 @@ pub fn validate_config(cfg: &VaegisConfig) -> Result<(), ConfigError> {
     if let Some(ref guard_model) = cfg.guard_model {
         validate_no_control_chars("guard_model", guard_model)?;
     }
+    if let Some(ref embed_model) = cfg.embed_model {
+        validate_no_control_chars("embed_model", embed_model)?;
+    }
+    if let Some(ref rerank_model) = cfg.rerank_model {
+        validate_no_control_chars("rerank_model", rerank_model)?;
+    }
+    if let Some(ref rag_snapshot_dir) = cfg.rag_snapshot_dir {
+        validate_no_control_chars("rag_snapshot_dir", rag_snapshot_dir)?;
+    }
     if let Some(ref llm_model) = cfg.llm_model {
         validate_no_control_chars("llm_model", llm_model)?;
     }
@@ -560,6 +593,18 @@ where
         })?;
         cfg.guard_threshold = parsed;
         sources_loaded.push("env:VAEGIS_GUARD_THRESHOLD".to_string());
+    }
+    if let Some(val) = non_empty("VAEGIS_EMBED_MODEL") {
+        cfg.embed_model = Some(val);
+        sources_loaded.push("env:VAEGIS_EMBED_MODEL".to_string());
+    }
+    if let Some(val) = non_empty("VAEGIS_RERANK_MODEL") {
+        cfg.rerank_model = Some(val);
+        sources_loaded.push("env:VAEGIS_RERANK_MODEL".to_string());
+    }
+    if let Some(val) = non_empty("VAEGIS_RAG_SNAPSHOT_DIR") {
+        cfg.rag_snapshot_dir = Some(val);
+        sources_loaded.push("env:VAEGIS_RAG_SNAPSHOT_DIR".to_string());
     }
     if let Some(val) = non_empty("VAEGIS_LLM_MODEL") {
         cfg.llm_model = Some(val);
@@ -715,6 +760,9 @@ pub fn get_config_value(cfg: &VaegisConfig, key: &str) -> Result<String, ConfigE
                 Ok(format!("{}", cfg.guard_threshold))
             }
         }
+        "embed_model" => Ok(cfg.embed_model.clone().unwrap_or_default()),
+        "rerank_model" => Ok(cfg.rerank_model.clone().unwrap_or_default()),
+        "rag_snapshot_dir" => Ok(cfg.rag_snapshot_dir.clone().unwrap_or_default()),
         "llm_model" => Ok(cfg.llm_model.clone().unwrap_or_default()),
         "llm_upstream" => Ok(cfg.llm_upstream.clone().unwrap_or_default()),
         "perf_profile" => Ok(cfg.perf_profile.clone()),
@@ -761,6 +809,15 @@ pub fn set_config_value(cfg: &mut VaegisConfig, key: &str, value: &str) -> Resul
                 reason: "expected a float in 0.05..=0.99 (e.g. 0.65)".to_string(),
             })?;
             candidate.guard_threshold = parsed;
+        }
+        "embed_model" => {
+            candidate.embed_model = parse_optional_setting(value);
+        }
+        "rerank_model" => {
+            candidate.rerank_model = parse_optional_setting(value);
+        }
+        "rag_snapshot_dir" => {
+            candidate.rag_snapshot_dir = parse_optional_setting(value);
         }
         "llm_model" => {
             candidate.llm_model = parse_optional_setting(value);
@@ -833,6 +890,9 @@ mod tests {
             models_dir: Some("/opt/vaegis/models".to_string()),
             guard_model: Some("/opt/vaegis/models/guard/guard.onnx".to_string()),
             guard_threshold: 0.85,
+            embed_model: Some("/opt/vaegis/models/embed/model_int8.onnx".to_string()),
+            rerank_model: Some("/opt/vaegis/models/rerank/model_q4.onnx".to_string()),
+            rag_snapshot_dir: Some("/opt/vaegis/snapshots/cve_mitre_vn".to_string()),
             llm_model: Some("/opt/vaegis/models/VAegis-4B-Looped-Q4_K_M.gguf".to_string()),
             llm_upstream: Some("http://127.0.0.1:8080".to_string()),
             perf_profile: "max_speed".to_string(),
@@ -1035,7 +1095,7 @@ skip_tests = false
 
     #[test]
     fn get_set_reset_all_valid_keys_and_reject_unknown_keys() {
-        assert_eq!(VALID_CONFIG_KEYS.len(), 15);
+        assert_eq!(VALID_CONFIG_KEYS.len(), 18);
 
         let mut cfg = VaegisConfig::default();
         set_config_value(&mut cfg, "locale", "vi").unwrap();
@@ -1043,6 +1103,22 @@ skip_tests = false
 
         set_config_value(&mut cfg, "guard_threshold", "0.85").unwrap();
         assert_eq!(get_config_value(&cfg, "guard_threshold").unwrap(), "0.85");
+
+        set_config_value(&mut cfg, "embed_model", "/tmp/embed/model_int8.onnx").unwrap();
+        assert_eq!(
+            get_config_value(&cfg, "embed_model").unwrap(),
+            "/tmp/embed/model_int8.onnx"
+        );
+        set_config_value(&mut cfg, "embed_model", "none").unwrap();
+        assert_eq!(get_config_value(&cfg, "embed_model").unwrap(), "");
+
+        set_config_value(&mut cfg, "rag_snapshot_dir", "/tmp/snapshots/latest").unwrap();
+        assert_eq!(
+            get_config_value(&cfg, "rag_snapshot_dir").unwrap(),
+            "/tmp/snapshots/latest"
+        );
+        set_config_value(&mut cfg, "rag_snapshot_dir", "none").unwrap();
+        assert_eq!(get_config_value(&cfg, "rag_snapshot_dir").unwrap(), "");
 
         set_config_value(&mut cfg, "models_dir", "/tmp/models").unwrap();
         assert_eq!(get_config_value(&cfg, "models_dir").unwrap(), "/tmp/models");

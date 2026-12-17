@@ -57,6 +57,7 @@ interface ChatTranscriptMessage {
   redactionsApplied?: number;
   guard?: LocalChatGuardDto | null;
   ragCitations?: LocalChatCitationDto[];
+  ragMode?: string | null;
 }
 
 export function ChatView({
@@ -322,6 +323,7 @@ export function ChatView({
               redactionsApplied: res.redactionsApplied,
               guard: res.guard,
               ragCitations: res.ragCitations,
+              ragMode: res.ragMode ?? null,
             };
           })
         );
@@ -786,18 +788,43 @@ export function ChatView({
                               count: citations.length,
                             })}
                           </span>
+                          {msg.ragMode && (
+                            <span className="badge badge-info mono-tech">
+                              {msg.ragMode}
+                            </span>
+                          )}
                         </summary>
                         <div className="chat-citations-list">
                           {citations.map((cit) => (
-                            <div key={cit.id} className="chat-citation-chip">
+                            <div
+                              key={`${cit.id}-${cit.hop ?? 0}`}
+                              className="chat-citation-chip"
+                            >
                               <div className="row-between-wrap">
-                                <span className="chat-citation-id mono-tech">
-                                  {cit.id}
-                                </span>
+                                <div className="row-wrap">
+                                  <span className="chat-citation-id mono-tech">
+                                    {cit.id}
+                                  </span>
+                                  {cit.hop != null && cit.hop > 0 && (
+                                    <span className="badge badge-info mono-tech">
+                                      {`[GRAPH ${cit.hop}-HOP]`}
+                                    </span>
+                                  )}
+                                  {cit.isKev && (
+                                    <span className="badge badge-critical mono-tech">
+                                      [KEV]
+                                    </span>
+                                  )}
+                                </div>
                                 <span className="chat-citation-score mono-tech">
                                   {cit.source} · {cit.score.toFixed(1)}
                                 </span>
                               </div>
+                              {cit.hop != null && cit.hop > 0 && cit.hopPath && (
+                                <div className="chat-citation-score mono-tech">
+                                  {cit.hopPath}
+                                </div>
+                              )}
                               <div className="chat-citation-title">
                                 {cit.title}
                               </div>

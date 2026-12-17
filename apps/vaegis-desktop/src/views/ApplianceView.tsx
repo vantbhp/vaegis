@@ -471,7 +471,7 @@ export function ApplianceView({
                           : t("appliance.trayWatchOff")}
                       </span>
                     </div>
-                    <div className="text-secondary" style={{ fontSize: "12.5px" }}>
+                    <div className="text-secondary text-caption-md">
                       {trayStatus?.lastStatusNote ?? "Idle · Read-Only"}
                     </div>
                     <div className="row-between-wrap">
@@ -528,7 +528,7 @@ export function ApplianceView({
                           : "—"}
                       </span>
                     </div>
-                    <div className="text-secondary" style={{ fontSize: "12.5px" }}>
+                    <div className="text-secondary text-caption-md">
                       {mcpCounts
                         ? t("appliance.mcpProtectedMeta", {
                             installed: mcpCounts.installed,
@@ -555,7 +555,7 @@ export function ApplianceView({
                     <span>{t("appliance.recentAuditTitle")}</span>
                   </div>
                   {recentEvents.length === 0 ? (
-                    <p className="text-secondary" style={{ margin: 0 }}>
+                    <p className="text-secondary m-0">
                       {t("appliance.recentAuditEmpty")}
                     </p>
                   ) : (

@@ -117,6 +117,14 @@ impl TuiChatDisplayEntry {
             wipe_ram_string(&mut c.title);
             wipe_ram_string(&mut c.source);
             wipe_ram_string(&mut c.snippet);
+            if let Some(ref mut hp) = c.hop_path {
+                wipe_ram_string(hp);
+            }
+            c.hop_path = None;
+            if let Some(ref mut rel) = c.relation {
+                wipe_ram_string(rel);
+            }
+            c.relation = None;
         }
         self.citations.clear();
         if let Some(ref mut m) = self.metrics_line {
@@ -140,6 +148,9 @@ pub struct TuiChatState {
     pub last_max_scroll: u16,
     pub follow_tail: bool,
     pub use_rag: bool,
+    pub rag_doc_count: usize,
+    pub rag_graph_edges: usize,
+    pub rag_mode_label: String,
     pub redact_secrets: bool,
     pub strict_guard: bool,
     pub last_guard: Option<ChatGuardSummary>,
@@ -170,6 +181,9 @@ impl TuiChatState {
             last_max_scroll: 0,
             follow_tail: true,
             use_rag: true,
+            rag_doc_count: 0,
+            rag_graph_edges: 0,
+            rag_mode_label: "AUTO".to_string(),
             redact_secrets: true,
             strict_guard: false,
             last_guard: None,
@@ -2023,6 +2037,17 @@ impl TuiApp {
                 self.chat.model_provenance_badge = model_provenance_badge;
                 self.chat.model_is_official = model_is_official;
             }
+            WorkerEvent::ChatRagStatus {
+                doc_count,
+                graph_edges,
+                mode_label,
+            } => {
+                self.chat.rag_doc_count = doc_count;
+                self.chat.rag_graph_edges = graph_edges;
+                if !mode_label.trim().is_empty() {
+                    self.chat.rag_mode_label = mode_label;
+                }
+            }
             WorkerEvent::ChatChunk {
                 delta,
                 ttft_ms,
@@ -2123,6 +2148,11 @@ impl TuiApp {
                 let available = result.available;
                 let cancelled = result.metrics.cancelled;
                 self.chat.last_guard = Some(result.guard);
+                if let Some(ref mode) = result.rag_mode {
+                    if !mode.trim().is_empty() {
+                        self.chat.rag_mode_label = mode.clone();
+                    }
+                }
                 self.chat.last_citations = result.rag_citations;
                 self.chat.last_metrics = Some(result.metrics);
 

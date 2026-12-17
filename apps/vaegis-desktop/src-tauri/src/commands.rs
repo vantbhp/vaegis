@@ -57,9 +57,10 @@ use vaegis_core::{
     hw_probe::{detect_performance_cores, probe_hardware, select_profile},
     iac_audit::audit_iac_directory,
     local_chat::{
-        stream_guarded_chat_turn, AttachedSecurityContext, ChatStreamChunk, ChatTurnOptions,
-        EphemeralChatSession,
+        stream_guarded_chat_turn_with_models, AttachedSecurityContext, ChatStreamChunk,
+        ChatTurnOptions, EphemeralChatSession,
     },
+    rerank_onnx::{OnnxReranker, OnnxRerankerConfig, RerankEngineMode},
     log_forensics::{
         analyze_log_files as core_analyze_log_files, log_report_to_scan_summary,
         log_report_to_verified_alerts, render_log_report_markdown,
@@ -78,7 +79,10 @@ use vaegis_core::{
         generate_mcp_proxy_wrapper_snippet, load_mcp_schema_pins, McpProxyMode, McpToolPin,
     },
     models::{AlertSourceKind, BlindSpot, RedactionHitSummary},
-    paths::{default_platform_paths, discover_local_models, read_file_context, FileContextWindow},
+    paths::{
+        default_platform_paths, discover_best_rag_snapshot as core_discover_best_rag_snapshot,
+        discover_local_models, read_file_context, FileContextWindow,
+    },
     proxy::is_strict_loopback_http_url,
     run_harness,
     runtime::{
@@ -88,11 +92,12 @@ use vaegis_core::{
     sha256_hex,
     test_ssh_connection as core_test_ssh_connection, validate_ssh_target, verify_audit_chain,
     AcceleratorKind, AiGuardConfig, AiGuardEngine, AuditEventInput, ComplianceTag,
-    DeterministicScanner, EvidenceSnippet, FitPill, GuardEngineMode, GuardError, HarnessConfig,
-    HarnessReport, LauncherBackend, OfflineRagIndex, PrecisionBranch, RemediationDiff, ScanOptions,
-    ScanSummary, SecretRedactor, Severity, SshConnectivityResult, ThreatCategory, Tier,
-    VerificationStatus, VerifiedAlert, FORBIDDEN_PICKLE_EXTENSIONS, GENESIS_PREV_HASH,
-    PINNED_GUARD_INT8_SHA256, PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
+    DeterministicScanner, EmbeddingModelSpec, EvidenceSnippet, FitPill, GuardEngineMode,
+    GuardError, HarnessConfig, HarnessReport, LauncherBackend, OfflineRagIndex, OnnxEmbedder,
+    OnnxEmbedderConfig, PrecisionBranch, RemediationDiff, ScanOptions, ScanSummary, SecretRedactor,
+    Severity, SshConnectivityResult, ThreatCategory, Tier, VerificationStatus, VerifiedAlert,
+    FORBIDDEN_PICKLE_EXTENSIONS, GENESIS_PREV_HASH, PINNED_GUARD_INT8_SHA256,
+    PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
 };
 
 const EMBEDDED_AIBOM_COMMUNITY_JSON: &str = include_str!("../aibom_community.json");
@@ -650,6 +655,14 @@ pub struct LocalChatCitationDto {
     pub source: String,
     pub score: f32,
     pub snippet: String,
+    #[serde(default)]
+    pub hop: u8,
+    #[serde(default, alias = "hop_path")]
+    pub hop_path: Option<String>,
+    #[serde(default)]
+    pub relation: Option<String>,
+    #[serde(default, alias = "is_kev")]
+    pub is_kev: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -678,6 +691,8 @@ pub struct LocalChatTurnResponse {
     pub cancelled: bool,
     pub guard: LocalChatGuardDto,
     pub rag_citations: Vec<LocalChatCitationDto>,
+    #[serde(default, alias = "rag_mode")]
+    pub rag_mode: Option<String>,
     pub context_usage: LocalChatContextUsageDto,
     pub turn_count: usize,
     pub attached_context_title: Option<String>,
@@ -965,7 +980,12 @@ struct ManagedLlmChild {
     endpoint: String,
 }
 
+type CachedRagEmbedderSlot = Option<(PathBuf, Arc<OnnxEmbedder>)>;
+type CachedRagRerankerSlot = Option<(PathBuf, Arc<OnnxReranker>)>;
+
 static OFFLINE_RAG_INDEX: OnceLock<RwLock<Option<LoadedRagIndex>>> = OnceLock::new();
+static RAG_EMBEDDER_CACHE: OnceLock<Mutex<CachedRagEmbedderSlot>> = OnceLock::new();
+static RAG_RERANKER_CACHE: OnceLock<Mutex<CachedRagRerankerSlot>> = OnceLock::new();
 static DEFAULT_SECRET_REDACTOR: OnceLock<SecretRedactor> = OnceLock::new();
 static GUARD_ENGINE_CACHE: OnceLock<RwLock<Option<CachedGuardState>>> = OnceLock::new();
 static MANAGED_LLM_PROCESS: OnceLock<Mutex<Option<ManagedLlmChild>>> = OnceLock::new();
@@ -1513,68 +1533,192 @@ fn dto_to_core_alert(dto: &VerifiedAlertDto) -> VerifiedAlert {
     }
 }
 
-fn is_valid_rag_snapshot_dir(dir: &Path) -> bool {
-    dir.is_dir()
-        && (dir.join("documents.jsonl").is_file()
-            || dir.join("manifest.json").is_file()
-            || dir.join("tantivy_index").join("meta.json").is_file())
-}
-
-fn find_newest_snapshot_in_container(snapshots_dir: &Path) -> Option<PathBuf> {
-    if !snapshots_dir.is_dir() {
-        return None;
-    }
-    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-    let entries = fs::read_dir(snapshots_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') || name.starts_with('_') {
-            continue;
-        }
-        if !is_valid_rag_snapshot_dir(&path) {
-            continue;
-        }
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        candidates.push((mtime, name.to_string(), path));
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    candidates.into_iter().next().map(|(_, _, p)| p)
-}
-
 fn discover_best_rag_snapshot(vault_root: &Path) -> Option<PathBuf> {
-    if let Ok(env_dir) = std::env::var("VAEGIS_RAG_SNAPSHOT_DIR") {
-        let p = expand_tilde_path(&env_dir);
-        if is_valid_rag_snapshot_dir(&p) {
-            return Some(p);
+    let shared_cfg = load_shared_vaegis_config(None);
+    let paths = default_platform_paths();
+    let vault_root_str = vault_root.to_string_lossy();
+    let primary = core_discover_best_rag_snapshot(
+        None,
+        shared_cfg.rag_snapshot_dir.as_deref(),
+        Some(vault_root_str.as_ref()),
+        &paths.snapshot_dir,
+    );
+    if primary.is_some() {
+        return primary;
+    }
+    if let Some(ref cfg_models) = shared_cfg.models_dir {
+        let trimmed = cfg_models.trim();
+        if !trimmed.is_empty() && trimmed != vault_root_str.as_ref() {
+            return core_discover_best_rag_snapshot(
+                None,
+                shared_cfg.rag_snapshot_dir.as_deref(),
+                Some(trimmed),
+                &paths.snapshot_dir,
+            );
+        }
+    }
+    None
+}
+
+fn discover_embed_onnx_model(vault_root: &Path) -> Option<PathBuf> {
+    let shared_cfg = load_shared_vaegis_config(None);
+    if let Some(ref configured) = shared_cfg.embed_model {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            let p = expand_tilde_path(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+            if p.is_dir() {
+                if let Some(found) = discover_local_models(&p).preferred_embed_onnx {
+                    return Some(found);
+                }
+            }
         }
     }
 
-    if let Some(vault_parent) = vault_root.parent() {
-        let sibling_snapshots = vault_parent.join("snapshots");
-        if let Some(best) = find_newest_snapshot_in_container(&sibling_snapshots) {
-            return Some(best);
+    if vault_root.is_dir() {
+        if let Some(found) = discover_local_models(vault_root).preferred_embed_onnx {
+            return Some(found);
         }
     }
 
-    if let Some(best) = find_newest_snapshot_in_container(&vault_root.join("snapshots")) {
-        return Some(best);
+    if let Some(ref cfg_models) = shared_cfg.models_dir {
+        let trimmed = cfg_models.trim();
+        if !trimmed.is_empty() {
+            let mdir = expand_tilde_path(trimmed);
+            if mdir != vault_root && mdir.is_dir() {
+                if let Some(found) = discover_local_models(&mdir).preferred_embed_onnx {
+                    return Some(found);
+                }
+            }
+        }
     }
 
-    let legacy_snapshot = vault_root.join("datasets").join("rag_snapshot");
-    if is_valid_rag_snapshot_dir(&legacy_snapshot) {
-        return Some(legacy_snapshot);
+    let default_models_dir = default_platform_paths().models_dir;
+    if default_models_dir != vault_root && default_models_dir.is_dir() {
+        if let Some(found) = discover_local_models(&default_models_dir).preferred_embed_onnx {
+            return Some(found);
+        }
     }
 
     None
+}
+
+/// Lazily loads and caches a CPU-only ONNX multilingual embedder (`0 GB VRAM`, `NET TX: 0 B`)
+/// only when the active snapshot carries compatible non-hash INT8 vectors.
+fn resolve_cached_rag_embedder(index: &OfflineRagIndex) -> Option<Arc<OnnxEmbedder>> {
+    let manifest_model = index
+        .embed_model_name()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let vector_dim = index.vector_dim();
+    if index.vector_count() == 0
+        || vector_dim == 0
+        || manifest_model.to_ascii_lowercase().contains("hash")
+    {
+        return None;
+    }
+
+    let vault_root = resolve_vault_root(None);
+    let model_path = discover_embed_onnx_model(&vault_root)?;
+
+    let cache = RAG_EMBEDDER_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((ref cached_path, ref cached_embedder)) = *guard {
+            if cached_path == &model_path
+                && cached_embedder.matches_snapshot(Some(manifest_model), vector_dim)
+            {
+                return Some(Arc::clone(cached_embedder));
+            }
+        }
+    }
+
+    let spec = EmbeddingModelSpec::from_model_path_and_manifest(
+        &model_path,
+        Some(manifest_model),
+        Some(vector_dim),
+    );
+    let loaded = OnnxEmbedder::load(OnnxEmbedderConfig {
+        onnx_path: model_path.clone(),
+        tokenizer_path: None,
+        spec,
+    })
+    .ok()?;
+
+    if !loaded.matches_snapshot(Some(manifest_model), vector_dim) {
+        return None;
+    }
+
+    let arc = Arc::new(loaded);
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    *guard = Some((model_path, Arc::clone(&arc)));
+    Some(arc)
+}
+
+fn discover_rerank_onnx_model(vault_root: &Path) -> Option<PathBuf> {
+    let shared_cfg = load_shared_vaegis_config(None);
+    if let Some(ref configured) = shared_cfg.rerank_model {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            let p = expand_tilde_path(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+            if p.is_dir() {
+                if let Some(found) = discover_local_models(&p).preferred_rerank_onnx {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    if vault_root.is_dir() {
+        if let Some(found) = discover_local_models(vault_root).preferred_rerank_onnx {
+            return Some(found);
+        }
+    }
+    if let Some(ref cfg_models) = shared_cfg.models_dir {
+        let trimmed = cfg_models.trim();
+        if !trimmed.is_empty() {
+            let mdir = expand_tilde_path(trimmed);
+            if mdir != vault_root && mdir.is_dir() {
+                if let Some(found) = discover_local_models(&mdir).preferred_rerank_onnx {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    let default_models_dir = default_platform_paths().models_dir;
+    if default_models_dir != vault_root && default_models_dir.is_dir() {
+        if let Some(found) = discover_local_models(&default_models_dir).preferred_rerank_onnx {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_cached_rag_reranker() -> Option<Arc<OnnxReranker>> {
+    let vault_root = resolve_vault_root(None);
+    let model_path = discover_rerank_onnx_model(&vault_root)?;
+    let cache = RAG_RERANKER_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((ref cached_path, ref cached_reranker)) = *guard {
+            if cached_path == &model_path && cached_reranker.mode() == RerankEngineMode::OnnxCpu {
+                return Some(Arc::clone(cached_reranker));
+            }
+        }
+    }
+    let loaded = OnnxReranker::load(OnnxRerankerConfig::qwen3_reranker_0_6b(model_path.clone()))
+        .ok()?;
+    if loaded.mode() != RerankEngineMode::OnnxCpu {
+        return None;
+    }
+    let arc = Arc::new(loaded);
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    *guard = Some((model_path, Arc::clone(&arc)));
+    Some(arc)
 }
 
 fn load_rag_index_for_target(snapshot_dir: Option<&Path>) -> Result<LoadedRagIndex, String> {
@@ -2575,6 +2719,7 @@ pub fn run_guard_check_impl(
 
 fn search_offline_rag_with_lookup(
     index: &OfflineRagIndex,
+    embedder: Option<&OnnxEmbedder>,
     snapshot_path: &str,
     full_content_lookup: impl Fn(&str) -> Option<String>,
     query: String,
@@ -2586,29 +2731,85 @@ fn search_offline_rag_with_lookup(
     let hits = if query.trim().is_empty() {
         Vec::new()
     } else {
-        index
-            .query(&query, None, limit)
-            .map_err(|e| format!("offline RAG query failed: {e}"))?
-            .into_iter()
-            .map(|h| {
-                let score = if h.bm25_score > 0.0 {
-                    h.bm25_score
-                } else {
-                    h.rrf_score
-                };
-                let snippet = full_content_lookup(&h.id)
-                    .filter(|c| !c.trim().is_empty())
-                    .unwrap_or(h.snippet);
-                RagHitDto {
-                    doc_id: h.id,
-                    title: h.title,
-                    source: h.source,
-                    score,
-                    snippet,
-                    tags: h.tags,
-                }
-            })
-            .collect()
+        let hybrid = index
+            .query_hybrid_graph(&query, embedder, limit, 2)
+            .map_err(|e| format!("offline RAG query failed: {e}"))?;
+
+        let mut out: Vec<RagHitDto> =
+            Vec::with_capacity(hybrid.seed_hits.len() + hybrid.graph_hits.len());
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        for h in hybrid.seed_hits {
+            if !seen_ids.insert(h.id.clone()) {
+                continue;
+            }
+            let score = if h.bm25_score > 0.0 {
+                h.bm25_score
+            } else if h.vector_score > 0.0 {
+                h.vector_score
+            } else {
+                h.rrf_score
+            };
+            let snippet = full_content_lookup(&h.id)
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or(h.snippet);
+            out.push(RagHitDto {
+                doc_id: h.id,
+                title: h.title,
+                source: h.source,
+                score,
+                snippet,
+                tags: h.tags,
+            });
+        }
+
+        let max_graph_hits = limit.clamp(2, 10);
+        let mut added_graph = 0usize;
+        for g in hybrid.graph_hits {
+            if added_graph >= max_graph_hits {
+                break;
+            }
+            if !seen_ids.insert(g.doc_id.clone()) {
+                continue;
+            }
+            let hop = g.hop.max(1);
+            let body_snippet = full_content_lookup(&g.doc_id)
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or(g.snippet);
+            let hop_header = if g.hop_path.trim().is_empty() {
+                format!("[GRAPH {hop}-HOP · {}]", g.relation)
+            } else {
+                format!("[GRAPH {hop}-HOP · {}]", g.hop_path)
+            };
+            let snippet = format!("{hop_header} {body_snippet}");
+
+            let mut tags: Vec<String> = Vec::with_capacity(5);
+            tags.push(format!("graph-{hop}-hop"));
+            if g.is_kev {
+                tags.push("cisa-kev".to_string());
+            }
+            if !g.relation.trim().is_empty() {
+                tags.push(g.relation);
+            }
+            if !g.hop_path.trim().is_empty() {
+                tags.push(format!("path:{}", g.hop_path));
+            }
+            if !g.category.trim().is_empty() && !tags.iter().any(|t| t == &g.category) {
+                tags.push(g.category);
+            }
+
+            out.push(RagHitDto {
+                doc_id: g.doc_id,
+                title: g.title,
+                source: g.source,
+                score: g.score,
+                snippet,
+                tags,
+            });
+            added_graph += 1;
+        }
+
+        out
     };
 
     Ok(RagSearchResponse {
@@ -2645,6 +2846,7 @@ pub fn search_offline_rag_with_index(
 
     search_offline_rag_with_lookup(
         index,
+        None,
         snapshot_path,
         |doc_id| {
             if let Some(ref map) = builtin_map {
@@ -2679,8 +2881,10 @@ pub fn search_offline_rag_impl(
             .map_err(|_| "offline RAG index lock poisoned".to_string())?;
         if let Some(ref loaded) = *guard {
             if loaded.snapshot_path == desired_path {
+                let embedder = resolve_cached_rag_embedder(&loaded.index);
                 return search_offline_rag_with_lookup(
                     &loaded.index,
+                    embedder.as_deref(),
                     &loaded.snapshot_path,
                     |id| loaded.resolve_full_content(id),
                     query,
@@ -2705,8 +2909,10 @@ pub fn search_offline_rag_impl(
     let loaded = write_guard
         .as_ref()
         .ok_or_else(|| "offline RAG index failed to initialize".to_string())?;
+    let embedder = resolve_cached_rag_embedder(&loaded.index);
     search_offline_rag_with_lookup(
         &loaded.index,
+        embedder.as_deref(),
         &loaded.snapshot_path,
         |id| loaded.resolve_full_content(id),
         query,
@@ -5974,6 +6180,13 @@ where
     } else {
         None
     };
+    let rag_embedder: Option<Arc<OnnxEmbedder>> =
+        rag_index_ref.and_then(resolve_cached_rag_embedder);
+    let rag_reranker: Option<Arc<OnnxReranker>> = if use_rag {
+        resolve_cached_rag_reranker()
+    } else {
+        None
+    };
 
     let cancel_guard = ActiveChatCancelGuard::install();
     let options = ChatTurnOptions {
@@ -6009,12 +6222,14 @@ where
         }
 
         let req_id_for_cb = req_id.clone();
-        let res = stream_guarded_chat_turn(
+        let res = stream_guarded_chat_turn_with_models(
             &mut session,
             &request.message,
             &options,
             Some(guard_engine.as_ref()),
             rag_index_ref,
+            rag_embedder.as_deref(),
+            rag_reranker.as_deref(),
             cancel_guard.flag(),
             |chunk: ChatStreamChunk| {
                 on_chunk(LocalChatChunkEvent {
@@ -6044,12 +6259,13 @@ where
         "local_chat_turn",
         audit_material.as_bytes(),
         format!(
-            "local 4B chat turn (available={}, flagged={}, blocked={}, wrapped={}, rag_hits={}, cancelled={})",
+            "local 4B chat turn (available={}, flagged={}, blocked={}, wrapped={}, rag_hits={}, rag_mode={}, cancelled={})",
             result.available,
             result.guard.flagged,
             result.guard.blocked,
             result.guard.wrapped_untrusted,
             result.rag_citations.len(),
+            result.rag_mode.as_deref().unwrap_or("none"),
             result.metrics.cancelled
         ),
         total_redactions,
@@ -6088,8 +6304,13 @@ where
                 source: c.source,
                 score: c.score,
                 snippet: c.snippet,
+                hop: c.hop,
+                hop_path: c.hop_path,
+                relation: c.relation,
+                is_kev: c.is_kev,
             })
             .collect(),
+        rag_mode: result.rag_mode,
         context_usage: LocalChatContextUsageDto {
             used_tokens: result.metrics.context_usage.used_tokens,
             limit_tokens: result.metrics.context_usage.limit_tokens,
@@ -8112,6 +8333,119 @@ mod tests {
         assert_eq!(res.hits[0].doc_id, "VN-TT09-NHNN");
         assert!(res.hits[0].score > 0.1);
         assert!(!res.hits[0].snippet.ends_with("..."));
+    }
+
+    #[test]
+    fn local_chat_citation_dto_preserves_graph_hop_path_and_kev_fields() {
+        let dto = LocalChatCitationDto {
+            id: "CVE-2026-42420".to_string(),
+            title: "CVE-2026-42420 - SQL Injection".to_string(),
+            source: "CISA KEV + NIST NVD 2026".to_string(),
+            score: 0.92,
+            snippet: "Active SQL injection in payment gateway.".to_string(),
+            hop: 2,
+            hop_path: Some("CWE-89 --[mapped_to]--> CVE-2026-42420".to_string()),
+            relation: Some("mapped_to".to_string()),
+            is_kev: true,
+        };
+        let encoded = serde_json::to_string(&dto).expect("serialize citation dto");
+        assert!(encoded.contains("\"hop\":2"));
+        assert!(encoded.contains("\"hopPath\":\"CWE-89 --[mapped_to]--> CVE-2026-42420\""));
+        assert!(encoded.contains("\"relation\":\"mapped_to\""));
+        assert!(encoded.contains("\"isKev\":true"));
+
+        let decoded: LocalChatCitationDto =
+            serde_json::from_str(&encoded).expect("deserialize citation dto");
+        assert_eq!(decoded, dto);
+
+        // Legacy payload without GraphRAG fields must deserialize cleanly via #[serde(default)]
+        let legacy_json = r#"{"id":"CWE-89","title":"SQLi","source":"MITRE","score":4.2,"snippet":"Use parameterized queries."}"#;
+        let legacy: LocalChatCitationDto =
+            serde_json::from_str(legacy_json).expect("deserialize legacy citation dto");
+        assert_eq!(legacy.hop, 0);
+        assert_eq!(legacy.hop_path, None);
+        assert_eq!(legacy.relation, None);
+        assert!(!legacy.is_kev);
+    }
+
+    #[test]
+    fn search_offline_rag_returns_hybrid_seed_and_graph_rag_hops() {
+        let dir = tempdir().unwrap();
+        let docs = vec![
+            vaegis_core::RagDocument {
+                id: "CVE-2026-42420".to_string(),
+                title: "CVE-2026-42420 - Critical SQL Injection in Payment Gateway".to_string(),
+                source: "CISA KEV + NIST NVD 2026".to_string(),
+                category: "cve_kev".to_string(),
+                tags: vec![
+                    "CVE-2026-42420".to_string(),
+                    "CWE-89".to_string(),
+                    "CISA-KEV".to_string(),
+                ],
+                content: "Unauthenticated SQL injection CWE-89 in payment gateway allows database exfiltration. Fixed in v4.2.1.".to_string(),
+                embedding_int8: None,
+            },
+            vaegis_core::RagDocument {
+                id: "CWE-89".to_string(),
+                title: "CWE-89 - SQL Injection".to_string(),
+                source: "MITRE CWE v5.0".to_string(),
+                category: "cwe".to_string(),
+                tags: vec!["CWE-89".to_string(), "SQLI".to_string()],
+                content: "Use parameterized queries to neutralize SQL injection CWE-89.".to_string(),
+                embedding_int8: None,
+            },
+            vaegis_core::RagDocument {
+                id: "MITRE-T1190".to_string(),
+                title: "MITRE ATT&CK T1190 - Exploit Public-Facing Application".to_string(),
+                source: "MITRE ATT&CK Enterprise v20.1".to_string(),
+                category: "mitre_attack".to_string(),
+                tags: vec!["MITRE-T1190".to_string(), "T1190".to_string()],
+                content: "Adversaries exploit weaknesses in internet-facing web applications."
+                    .to_string(),
+                embedding_int8: None,
+            },
+        ];
+
+        let jsonl_path = dir.path().join("documents.jsonl");
+        let mut f = fs::File::create(&jsonl_path).unwrap();
+        for doc in &docs {
+            writeln!(f, "{}", serde_json::to_string(doc).unwrap()).unwrap();
+        }
+        drop(f);
+
+        let graph = vaegis_core::SecurityKnowledgeGraph::build_from_documents_jsonl(
+            &jsonl_path,
+            &default_vn_compliance_docs(),
+        )
+        .unwrap();
+        graph
+            .save_binary_csr(&dir.path().join("graph_edges.bin"))
+            .unwrap();
+
+        let index = OfflineRagIndex::open_or_build_from_snapshot(dir.path()).unwrap();
+        let res = search_offline_rag_with_index(
+            &index,
+            &dir.path().display().to_string(),
+            "tiem lenh sql payment gateway".to_string(),
+            Some(3),
+        )
+        .unwrap();
+
+        assert!(
+            res.hits
+                .iter()
+                .any(|h| h.doc_id == "CVE-2026-42420" || h.doc_id == "CWE-89"),
+            "expected SQLi seed hit, got: {:?}",
+            res.hits.iter().map(|h| &h.doc_id).collect::<Vec<_>>()
+        );
+        assert!(
+            res.hits.iter().any(|h| {
+                h.snippet.starts_with("[GRAPH ")
+                    && h.tags.iter().any(|t| t.starts_with("graph-"))
+            }),
+            "expected GraphRAG 1-2 hop hit with [GRAPH ...] snippet & tag, got: {:?}",
+            res.hits
+        );
     }
 
     #[test]

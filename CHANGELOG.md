@@ -4,6 +4,22 @@ All notable changes to **VAegis Community** (`vantbhp/vaegis`) are documented in
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.5] - 2026-12-17
+
+### Added
+
+- **Level-2 Air-Gapped Hybrid RAG + Deterministic CSR GraphRAG (`crates/vaegis-core/src/embed_onnx.rs`, `rerank_onnx.rs`, `graph_rag.rs`, `rag_offline.rs`):**
+  - **Native CPU ONNX `Qwen/Qwen3-Embedding-0.6B` & `Qwen/Qwen3-Reranker-0.6B` (`Apache-2.0`, `0 GB VRAM`, `NET TX: 0 B`):** Full pure-CPU ONNX Runtime support with `LastToken` + `<|endoftext|>` EOS pooling, 256D Matryoshka MRL truncation, dynamic empty `past_key_values` inputs, Qwen3-Reranker `sigmoid(logit("yes") - logit("no"))` cross-encoder scoring, 256-entry LRU caching, streaming SHA-256 verification, symlink/pickle rejection, and explicit `AutoDevicePolicy::PreferCPU` (eliminating macOS CoreML EP dynamic-shape errors). Also retains `Snowflake/snowflake-arctic-embed-m-v2.0` preset support for Non-CN deployments.
+  - **Deterministic Security CSR Knowledge Graph (`graph_edges.bin`, `VAEGGRPH`):** Zero-LLM, air-gapped 1–2 hop graph expansion linking `OSV -> CVE/CISA KEV -> CWE -> MITRE ATT&CK -> VN 2026 Laws (116/2025, 91/2025, 71/2025, 134/2025/QH15, TT09/TT50 NHNN)` with recency-first node prioritization (`kev_date_added` & CVE year DESC, CVSS/EPSS/Ransomware weighting), `top_recent_cves()` fast scan, and Exposure Graph correlation.
+  - **Reciprocal Rank Fusion (RRF) + Cross-Encoder Reranking End-to-End:** Wired across `vaegis knowledge status|query|build-graph|reembed` (with `--rerank` / `--rerank-model`), MCP `vaegis_search_compliance` (`rerank` parameter + `reranked` / `HYBRID(ONNX)+GRAPH+RERANK` badge), `vaegis chat` (one-shot & REPL), `vaegis log analyze --triage`, TUI `3:CHAT`, and Desktop `VAegis.app` `Chat (⌘8)` (with RAM-cached embedder & reranker sessions).
+  - **Config & Model Discovery (`config.rs`, `paths.rs`):** Added `rerank_model` (`VAEGIS_RERANK_MODEL`) and automatic discovery of `embed_qwen3_0.6b` & `rerank_qwen3_0.6b` ONNX weights under local vaults.
+
+### Fixed
+
+- **Recency-Aware CVE Lookup & Bilingual Query Routing (`graph_rag.rs`, `rag_offline.rs`):** Added bilingual VI/EN recency intent detection (`"CVE mới nhất"`, `"latest CVEs"`, product-scoped recency queries, explicit years `2020..=2035`) and replaced lexicographic `target_id ASC` tie-breaking with recency-first ordering so 2026 CISA KEVs consistently outrank legacy 2008–2012 KEVs.
+- **CPU ONNX Prompt Guard Short Security-Lookup Safeguard (`guard_onnx.rs`):** Eliminated false-positive `PromptInjection` flags on benign short security queries (e.g. `"CVE mới nhất"`, `"latest CVEs"`) while strengthening VI/EN prompt-injection and DAN-mode deterministic signals.
+- **Desktop Strict CSP Zero Inline Styles (`apps/vaegis-desktop/src/views/ApplianceView.tsx`):** Migrated remaining 3 inline styles to stylesheet utility classes (`INLINE_STYLES_COUNT=0`).
+
 ## [1.1.4] - 2026-12-16
 
 ### Added

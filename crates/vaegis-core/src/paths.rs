@@ -401,14 +401,124 @@ pub const PINNED_GUARD_ONNX_FILENAME: &str = "vaegis-guard-enterprise-noncn-int8
 /// Maximum directory depth searched by `discover_local_models` (prevents unbounded scans).
 pub const MAX_MODEL_DISCOVERY_DEPTH: usize = 3;
 
-/// Result of safely scanning a local models/vault directory for ONNX Guard and GGUF LLM artifacts.
+/// Result of safely scanning a local models/vault directory for ONNX Guard, ONNX Embedding,
+/// and GGUF LLM artifacts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredLocalModels {
     pub guard_onnx_candidates: Vec<PathBuf>,
+    #[serde(default)]
+    pub embed_onnx_candidates: Vec<PathBuf>,
+    #[serde(default)]
+    pub rerank_onnx_candidates: Vec<PathBuf>,
     pub llm_gguf_candidates: Vec<PathBuf>,
     pub preferred_guard_onnx: Option<PathBuf>,
+    #[serde(default)]
+    pub preferred_embed_onnx: Option<PathBuf>,
+    #[serde(default)]
+    pub preferred_rerank_onnx: Option<PathBuf>,
     pub preferred_llm_gguf: Option<PathBuf>,
     pub rejected_pickle_count: usize,
+}
+
+fn is_rerank_onnx_path(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    if s.contains("guard") || s.contains("mdeberta") || s.contains("deberta") {
+        return false;
+    }
+    s.contains("rerank") || s.contains("cross-encoder") || s.contains("cross_encoder")
+}
+
+fn is_embedding_onnx_path(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    if s.contains("guard") || s.contains("mdeberta") || s.contains("deberta") || is_rerank_onnx_path(path) {
+        return false;
+    }
+    s.contains("embed")
+        || s.contains("arctic")
+        || s.contains("e5-")
+        || s.contains("e5_")
+        || s.contains("bge-")
+        || s.contains("bge_")
+        || s.contains("minilm")
+        || s.contains("nomic")
+}
+
+fn rerank_onnx_priority(path: &Path) -> (u8, u8, String) {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let path_str = path.to_string_lossy().to_ascii_lowercase();
+    let has_tokenizer = path
+        .parent()
+        .map(|p| {
+            p.join("tokenizer.json").is_file()
+                || p.parent()
+                    .map(|pp| pp.join("tokenizer.json").is_file())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let model_rank = if path_str.contains("qwen3") && has_tokenizer {
+        0
+    } else if has_tokenizer {
+        1
+    } else {
+        2
+    };
+    let quant_rank = if fname.contains("q4") || fname.contains("int8") {
+        0
+    } else if fname.contains("quantized") {
+        1
+    } else {
+        2
+    };
+    (model_rank, quant_rank, path_str)
+}
+
+fn embed_onnx_priority(path: &Path) -> (u8, u8, String) {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let path_str = path.to_string_lossy().to_ascii_lowercase();
+    let has_tokenizer = path
+        .parent()
+        .map(|p| {
+            p.join("tokenizer.json").is_file()
+                || p.parent()
+                    .map(|pp| pp.join("tokenizer.json").is_file())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    // Prioritize Community AIBOM primary `Qwen3-Embedding-0.6B` first, followed by Arctic-v2 (Non-CN option).
+    let model_rank = if path_str.contains("qwen3") && fname.contains("int8") && has_tokenizer {
+        0
+    } else if path_str.contains("qwen3") && has_tokenizer {
+        1
+    } else if path_str.contains("arctic-embed-m-v2") && fname.contains("int8") && has_tokenizer {
+        2
+    } else if path_str.contains("arctic") && fname.contains("int8") && has_tokenizer {
+        3
+    } else if (path_str.contains("e5") || path_str.contains("embed"))
+        && fname.contains("int8")
+        && has_tokenizer
+    {
+        4
+    } else if has_tokenizer {
+        5
+    } else {
+        6
+    };
+    let quant_rank = if fname.contains("int8") || fname.contains("qint8") {
+        0
+    } else if fname.contains("uint8") || fname.contains("quantized") {
+        1
+    } else {
+        2
+    };
+    (model_rank, quant_rank, path_str)
 }
 
 fn is_forbidden_pickle_ext(ext_lower: &str) -> bool {
@@ -521,7 +631,13 @@ fn walk_models_recursive(
             continue;
         }
         if ext == "onnx" {
-            out.guard_onnx_candidates.push(path);
+            if is_rerank_onnx_path(&path) {
+                out.rerank_onnx_candidates.push(path);
+            } else if is_embedding_onnx_path(&path) {
+                out.embed_onnx_candidates.push(path);
+            } else {
+                out.guard_onnx_candidates.push(path);
+            }
         } else if ext == "gguf" {
             out.llm_gguf_candidates.push(path);
         }
@@ -529,7 +645,7 @@ fn walk_models_recursive(
 }
 
 /// Safely scans `models_dir` (up to depth 3, zero network egress, zero symlink traversal,
-/// CVE-2026-15976 pickle ban enforced) to discover pinned ONNX Guard and GGUF LLM weights.
+/// CVE-2026-15976 pickle ban enforced) to discover pinned ONNX Guard, ONNX Embedding, ONNX Reranker, and GGUF LLM weights.
 pub fn discover_local_models(models_dir: &Path) -> DiscoveredLocalModels {
     let mut out = DiscoveredLocalModels::default();
     if !models_dir.is_dir() {
@@ -537,10 +653,138 @@ pub fn discover_local_models(models_dir: &Path) -> DiscoveredLocalModels {
     }
     walk_models_recursive(models_dir, 0, &mut out);
     out.guard_onnx_candidates.sort_by_key(|p| guard_onnx_priority(p));
+    out.embed_onnx_candidates.sort_by_key(|p| embed_onnx_priority(p));
+    out.rerank_onnx_candidates.sort_by_key(|p| rerank_onnx_priority(p));
     out.llm_gguf_candidates.sort_by_key(|p| llm_gguf_priority(p));
     out.preferred_guard_onnx = out.guard_onnx_candidates.first().cloned();
+    out.preferred_embed_onnx = out.embed_onnx_candidates.first().cloned();
+    out.preferred_rerank_onnx = out.rerank_onnx_candidates.first().cloned();
     out.preferred_llm_gguf = out.llm_gguf_candidates.first().cloned();
     out
+}
+
+/// Returns true if `dir` is a non-symlink directory containing a valid VAegis offline RAG snapshot
+/// (`documents.jsonl` or an initialized `tantivy_index/` directory).
+pub fn is_valid_rag_snapshot_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    dir.join("documents.jsonl").is_file() || dir.join("tantivy_index").is_dir()
+}
+
+fn find_newest_rag_snapshot_in_container(container: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(container).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    if is_valid_rag_snapshot_dir(container) {
+        return Some(container.to_path_buf());
+    }
+    let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(container).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.starts_with('_') {
+            continue;
+        }
+        if !is_valid_rag_snapshot_dir(&path) {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        candidates.push((mtime, name.to_string(), path));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, _, p)| p)
+}
+
+fn expand_tilde_local(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Shared cross-component offline RAG snapshot discovery (CLI, TUI, MCP, Desktop).
+///
+/// Precedence:
+/// 1. Explicit `--snapshot` argument (if valid)
+/// 2. `VAEGIS_RAG_SNAPSHOT_DIR` environment variable
+/// 3. Configured `rag_snapshot_dir` from `config.toml`
+/// 4. Platform default `paths.snapshot_dir` (direct snapshot or newest subdir)
+/// 5. `<models_dir>/snapshots/*` and `<models_dir>/../snapshots/*`
+/// 6. Legacy `<models_dir>/datasets/rag_snapshot`
+pub fn discover_best_rag_snapshot(
+    explicit: Option<&Path>,
+    config_snapshot_dir: Option<&str>,
+    models_dir: Option<&str>,
+    default_snapshot_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(exp) = explicit {
+        if let Some(found) = find_newest_rag_snapshot_in_container(exp) {
+            return Some(found);
+        }
+    }
+
+    if let Ok(env_dir) = env::var("VAEGIS_RAG_SNAPSHOT_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = expand_tilde_local(trimmed);
+            if let Some(found) = find_newest_rag_snapshot_in_container(&p) {
+                return Some(found);
+            }
+        }
+    }
+
+    if let Some(cfg_dir) = config_snapshot_dir {
+        let trimmed = cfg_dir.trim();
+        if !trimmed.is_empty() {
+            let p = expand_tilde_local(trimmed);
+            if let Some(found) = find_newest_rag_snapshot_in_container(&p) {
+                return Some(found);
+            }
+        }
+    }
+
+    if let Some(found) = find_newest_rag_snapshot_in_container(default_snapshot_dir) {
+        return Some(found);
+    }
+
+    if let Some(mdir) = models_dir {
+        let trimmed = mdir.trim();
+        if !trimmed.is_empty() {
+            let vault_root = expand_tilde_local(trimmed);
+            if let Some(found) =
+                find_newest_rag_snapshot_in_container(&vault_root.join("snapshots"))
+            {
+                return Some(found);
+            }
+            if let Some(parent) = vault_root.parent() {
+                if let Some(found) =
+                    find_newest_rag_snapshot_in_container(&parent.join("snapshots"))
+                {
+                    return Some(found);
+                }
+            }
+            let legacy = vault_root.join("datasets").join("rag_snapshot");
+            if is_valid_rag_snapshot_dir(&legacy) {
+                return Some(legacy);
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]

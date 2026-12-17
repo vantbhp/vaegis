@@ -12,16 +12,20 @@
 //!   2. CPU ONNX [`AiGuardEngine`] (`0 GB VRAM`) screens untrusted input for prompt injection:
 //!      defaults to clear warning + `<untrusted_artifact>` isolation wrapper so SOC analysts can
 //!      still dissect attack payloads safely; optional `strict_guard` hard-blocks flagged inputs.
-//!   3. Optional offline [`OfflineRagIndex`] (Tantivy BM25) injects top-3 MITRE ATT&CK / VN 2026
-//!      statute citations into the active turn without bloating long-term session history.
+//!   3. Optional offline [`OfflineRagIndex`] (Hybrid BM25 + INT8 Vector + 1–2 Hop GraphRAG) injects
+//!      up to 3 Seed + 4 GraphRAG citations (hard-capped at `<= 3,600` bytes) without bloating
+//!      long-term session history.
 //!   4. Strict loopback (`127.0.0.1` / `localhost` / `[::1]`) HTTP/1.1 SSE streaming with responsive
 //!      `AtomicBool` cancellation (`<250 ms` stop latency) and `NET TX: 0 B` non-loopback guarantee.
 //!   5. Output secret redaction applied to streamed deltas and final text.
 
+use crate::embed_onnx::OnnxEmbedder;
+use crate::graph_rag::KnowledgeNodeKind;
 use crate::guard_deterministic::SecretRedactor;
 use crate::guard_onnx::{AiGuardConfig, AiGuardEngine, GuardEngineMode, ThreatCategory};
 use crate::proxy::is_strict_loopback_http_url;
-use crate::rag_offline::OfflineRagIndex;
+use crate::rag_offline::{GraphRagHit, OfflineRagIndex};
+use crate::rerank_onnx::OnnxReranker;
 use crate::runtime::InferencePerfProfile;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -37,6 +41,10 @@ pub const DEFAULT_CHAT_MAX_TOKENS: u32 = 2048;
 
 /// Maximum bytes accepted from an attached file or piped stdin context (`64 KiB`).
 pub const MAX_CHAT_ATTACHMENT_BYTES: usize = 64 * 1024;
+
+/// Hard byte ceiling (`3,600` bytes, ~900 tokens) for injected Hybrid RAG + GraphRAG grounding
+/// context per chat turn so `VAegis-4B-Looped` keeps fast TTFT and ample response headroom.
+pub const MAX_CHAT_RAG_CONTEXT_BYTES: usize = 3_600;
 
 /// Maximum streamed response payload buffered in memory (`512 KiB`).
 const MAX_CHAT_RESPONSE_BYTES: usize = 512 * 1024;
@@ -204,7 +212,7 @@ pub struct ChatGuardSummary {
     pub note: String,
 }
 
-/// Compact offline RAG citation attached to a chat turn.
+/// Compact offline RAG / GraphRAG citation attached to a chat turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatRagCitation {
     pub id: String,
@@ -212,6 +220,15 @@ pub struct ChatRagCitation {
     pub source: String,
     pub score: f32,
     pub snippet: String,
+    /// `0` = Hybrid Seed Hit, `1`/`2` = GraphRAG expanded relation.
+    #[serde(default)]
+    pub hop: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    #[serde(default)]
+    pub is_kev: bool,
 }
 
 /// Context window utilization snapshot (approximate token count).
@@ -283,6 +300,8 @@ pub struct ChatTurnResult {
     pub assistant_reply: String,
     pub guard: ChatGuardSummary,
     pub rag_citations: Vec<ChatRagCitation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rag_mode: Option<String>,
     pub metrics: ChatTurnMetrics,
 }
 
@@ -593,6 +612,64 @@ pub fn stream_guarded_chat_turn<F>(
     guard_engine: Option<&AiGuardEngine>,
     rag_index: Option<&OfflineRagIndex>,
     cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<ChatTurnResult, String>
+where
+    F: FnMut(ChatStreamChunk),
+{
+    stream_guarded_chat_turn_with_embedder(
+        session,
+        raw_user_input,
+        options,
+        guard_engine,
+        rag_index,
+        None,
+        cancel,
+        on_chunk,
+    )
+}
+
+/// Runs one complete 5-layer air-gapped Security Chat turn with an optional CPU ONNX embedder
+/// for unified Hybrid Vector + GraphRAG retrieval and streams tokens via `on_chunk`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_guarded_chat_turn_with_embedder<F>(
+    session: &mut EphemeralChatSession,
+    raw_user_input: &str,
+    options: &ChatTurnOptions,
+    guard_engine: Option<&AiGuardEngine>,
+    rag_index: Option<&OfflineRagIndex>,
+    embedder: Option<&OnnxEmbedder>,
+    cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<ChatTurnResult, String>
+where
+    F: FnMut(ChatStreamChunk),
+{
+    stream_guarded_chat_turn_with_models(
+        session,
+        raw_user_input,
+        options,
+        guard_engine,
+        rag_index,
+        embedder,
+        None,
+        cancel,
+        on_chunk,
+    )
+}
+
+/// Runs one complete 5-layer air-gapped Security Chat turn with optional CPU ONNX embedder
+/// (`Qwen3-Embedding-0.6B`) and cross-encoder reranker (`Qwen3-Reranker-0.6B`).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_guarded_chat_turn_with_models<F>(
+    session: &mut EphemeralChatSession,
+    raw_user_input: &str,
+    options: &ChatTurnOptions,
+    guard_engine: Option<&AiGuardEngine>,
+    rag_index: Option<&OfflineRagIndex>,
+    embedder: Option<&OnnxEmbedder>,
+    reranker: Option<&OnnxReranker>,
+    cancel: &AtomicBool,
     mut on_chunk: F,
 ) -> Result<ChatTurnResult, String>
 where
@@ -636,6 +713,7 @@ where
             assistant_reply: block_msg,
             guard: guard_summary,
             rag_citations: Vec::new(),
+            rag_mode: None,
             metrics: ChatTurnMetrics {
                 endpoint: endpoint_norm,
                 model: None,
@@ -652,21 +730,24 @@ where
         });
     }
 
-    // Layer 3: Optional Offline Tantivy BM25 RAG Grounding (MITRE ATT&CK + 6 VN 2026 Laws).
-    let rag_citations = if options.use_rag {
-        query_chat_rag_citations(&safe_user_text, session.attached_context(), rag_index)
+    // Layer 3: Optional Offline Hybrid Vector + Cross-Encoder Rerank + 1–2 Hop GraphRAG Grounding (<= 3,600 bytes).
+    let (rag_citations, rag_mode) = if options.use_rag {
+        query_chat_rag_citations(
+            &safe_user_text,
+            session.attached_context(),
+            rag_index,
+            embedder,
+            reranker,
+        )
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
-    // Compose the wire user prompt for this turn (isolation wrapper + transient RAG context).
+    // Compose the wire user prompt for this turn (isolation wrapper + bounded transient RAG/GraphRAG context).
     let mut wire_user_content = String::new();
-    if !rag_citations.is_empty() {
-        wire_user_content.push_str("[Offline Knowledge Grounding — cite IDs when relevant]\n");
-        for c in &rag_citations {
-            let short_snip = truncate_utf8_bytes(c.snippet.trim(), 280);
-            wire_user_content.push_str(&format!("- [{}] {}: {}\n", c.id, c.title, short_snip));
-        }
+    let rag_block = format_rag_grounding_block(&rag_citations, MAX_CHAT_RAG_CONTEXT_BYTES);
+    if !rag_block.is_empty() {
+        wire_user_content.push_str(&rag_block);
         wire_user_content.push('\n');
     }
     if guard_summary.wrapped_untrusted {
@@ -726,6 +807,7 @@ where
             assistant_reply: stream_out.content,
             guard: guard_summary,
             rag_citations,
+            rag_mode,
             metrics: ChatTurnMetrics {
                 endpoint: endpoint_norm,
                 model: None,
@@ -787,6 +869,7 @@ where
         assistant_reply: final_reply,
         guard: guard_summary,
         rag_citations,
+        rag_mode,
         metrics: ChatTurnMetrics {
             endpoint: endpoint_norm,
             model: stream_out.model,
@@ -861,13 +944,83 @@ fn evaluate_chat_guard(
     }
 }
 
+fn graph_hit_priority_rank(hit: &GraphRagHit) -> u8 {
+    let lower_snip = hit.snippet.to_ascii_lowercase();
+    let mentions_fix = lower_snip.contains("fixed in")
+        || lower_snip.contains("patched in")
+        || lower_snip.contains("upgrade to")
+        || lower_snip.contains("remediation");
+    if hit.is_kev {
+        0
+    } else if hit.kind == KnowledgeNodeKind::VnCompliance {
+        1
+    } else if hit.kind == KnowledgeNodeKind::MitreAttack {
+        2
+    } else if hit.kind == KnowledgeNodeKind::OsvAdvisory || mentions_fix {
+        3
+    } else {
+        4
+    }
+}
+
+/// Formats Seed (`hop = 0`) and GraphRAG (`hop = 1..=2`) citations into a compact,
+/// model-friendly grounding block strictly capped at `max_bytes` UTF-8 bytes (`<= 3,600` bytes).
+pub fn format_rag_grounding_block(citations: &[ChatRagCitation], max_bytes: usize) -> String {
+    if citations.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+
+    const HEADER: &str = "[Offline RAG + GraphRAG Grounding — prioritize citing ONLY verified IDs below; never fabricate IDs or clauses if absent]\n";
+    if HEADER.len() >= max_bytes {
+        return truncate_utf8_bytes(HEADER, max_bytes).to_string();
+    }
+
+    let mut out = String::with_capacity(max_bytes.min(MAX_CHAT_RAG_CONTEXT_BYTES));
+    out.push_str(HEADER);
+
+    for c in citations {
+        let title_clean = truncate_utf8_bytes(c.title.trim(), 120);
+        let line = if c.hop == 0 {
+            let short_snip = truncate_utf8_bytes(c.snippet.trim(), 240);
+            format!("- [SEED {}] {} — {}\n", c.id, title_clean, short_snip)
+        } else {
+            let rel = c.relation.as_deref().unwrap_or("RELATED");
+            let path = truncate_utf8_bytes(c.hop_path.as_deref().unwrap_or(c.id.as_str()), 88);
+            let kev_flag = if c.is_kev { " | CISA-KEV" } else { "" };
+            let short_snip = truncate_utf8_bytes(c.snippet.trim(), 200);
+            format!(
+                "- [GRAPH {}-HOP | {}{} | {}] {} — {}\n",
+                c.hop, rel, kev_flag, path, title_clean, short_snip
+            )
+        };
+
+        if out.len() + line.len() <= max_bytes {
+            out.push_str(&line);
+        } else {
+            let remaining = max_bytes.saturating_sub(out.len());
+            if remaining >= 48 {
+                let clipped = truncate_utf8_bytes(&line, remaining.saturating_sub(1));
+                if !clipped.is_empty() {
+                    out.push_str(clipped);
+                    out.push('\n');
+                }
+            }
+            break;
+        }
+    }
+
+    out
+}
+
 fn query_chat_rag_citations(
     user_text: &str,
     attached: Option<&AttachedSecurityContext>,
     rag_index: Option<&OfflineRagIndex>,
-) -> Vec<ChatRagCitation> {
+    embedder: Option<&OnnxEmbedder>,
+    reranker: Option<&OnnxReranker>,
+) -> (Vec<ChatRagCitation>, Option<String>) {
     let Some(index) = rag_index else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let mut query = user_text.to_string();
     if let Some(ctx) = attached {
@@ -879,20 +1032,68 @@ fn query_chat_rag_citations(
         query.push_str(&ctx.title);
     }
     let trimmed_query = truncate_utf8_bytes(&query, 512);
-    let Ok(hits) = index.query(trimmed_query, None, 3) else {
-        return Vec::new();
+    let Ok(res) = index.query_hybrid_graph_with_reranker(trimmed_query, embedder, reranker, 3, 2)
+    else {
+        return (Vec::new(), None);
     };
-    hits.into_iter()
-        .filter(|h| h.bm25_score > 0.5 || h.rrf_score > 0.01)
+
+    let rag_mode = Some(res.mode_badge());
+    let mut citations: Vec<ChatRagCitation> = Vec::with_capacity(7);
+
+    // Up to 3 Seed hits (`hop = 0`)
+    for h in res
+        .seed_hits
+        .into_iter()
+        .filter(|h| h.bm25_score > 0.5 || h.vector_score > 0.15 || h.rrf_score > 0.01)
         .take(3)
-        .map(|h| ChatRagCitation {
+    {
+        let is_kev = h.category.eq_ignore_ascii_case("cve_kev")
+            || h.tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("cisa-kev") || t.eq_ignore_ascii_case("known-exploited"));
+        let display_score = if h.bm25_score > 0.0 {
+            h.bm25_score
+        } else {
+            h.vector_score.max(h.rrf_score)
+        };
+        citations.push(ChatRagCitation {
             id: h.id,
             title: h.title,
             source: h.source,
-            score: h.bm25_score,
+            score: display_score,
             snippet: h.snippet,
-        })
-        .collect()
+            hop: 0,
+            hop_path: None,
+            relation: None,
+            is_kev,
+        });
+    }
+
+    // Up to 4 prioritized GraphRAG 1–2 hop hits (KEV / VN 2026 / MITRE / Fixed Version first)
+    let mut graph_hits = res.graph_hits;
+    graph_hits.sort_by(|a, b| {
+        graph_hit_priority_rank(a)
+            .cmp(&graph_hit_priority_rank(b))
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.hop.cmp(&b.hop))
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
+    });
+
+    for g in graph_hits.into_iter().take(4) {
+        citations.push(ChatRagCitation {
+            id: g.doc_id,
+            title: g.title,
+            source: g.source,
+            score: g.score,
+            snippet: g.snippet,
+            hop: g.hop.max(1),
+            hop_path: Some(g.hop_path),
+            relation: Some(g.relation),
+            is_kev: g.is_kev,
+        });
+    }
+
+    (citations, rag_mode)
 }
 
 fn normalize_and_verify_loopback_endpoint(endpoint: Option<&str>) -> Result<String, String> {
@@ -1735,5 +1936,108 @@ mod tests {
         let _ = server_handle.join();
         assert!(res.metrics.cancelled);
         assert!(res.metrics.tokens_generated <= 2);
+    }
+
+    #[test]
+    fn hybrid_graph_rag_citations_pack_seed_and_graph_hops_within_hard_token_budget() {
+        let (endpoint, server_handle) = spawn_mock_sse_server(
+            vec!["Mitigate CWE-89 using parameterized SQL queries per VN-LUAT-ANM-116-2025.".to_string()],
+            0,
+        );
+        let rag = OfflineRagIndex::build_in_ram(default_vn_compliance_docs())
+            .expect("in-memory rag with graph");
+        let mut session = EphemeralChatSession::new_for_profile(InferencePerfProfile::Balanced);
+        let opts = ChatTurnOptions {
+            endpoint: Some(endpoint),
+            redact_secrets: true,
+            use_rag: true,
+            strict_guard: false,
+            max_tokens: 256,
+            temperature: 0.1,
+            timeout_secs: 10,
+        };
+        let cancel = AtomicBool::new(false);
+        let res = stream_guarded_chat_turn_with_embedder(
+            &mut session,
+            "Explain CWE-89 SQL injection and related MITRE / Vietnam 2026 compliance rules",
+            &opts,
+            None,
+            Some(&rag),
+            None,
+            &cancel,
+            |_| {},
+        )
+        .expect("chat turn with embedder should succeed");
+
+        let raw_http_req = server_handle.join().unwrap();
+        assert!(res.available);
+        assert!(
+            res.rag_mode.as_deref().is_some_and(|m| m.contains("GRAPH")),
+            "expected GraphRAG mode label, got: {:?}",
+            res.rag_mode
+        );
+
+        let seed_count = res.rag_citations.iter().filter(|c| c.hop == 0).count();
+        let graph_count = res.rag_citations.iter().filter(|c| c.hop >= 1).count();
+        assert!((1..=3).contains(&seed_count), "expected 1..=3 seed hits, got {seed_count}");
+        assert!(
+            (1..=4).contains(&graph_count),
+            "expected 1..=4 graph hits, got {graph_count}"
+        );
+        assert!(
+            res.rag_citations
+                .iter()
+                .filter(|c| c.hop >= 1)
+                .all(|c| c.hop_path.is_some() && c.relation.is_some()),
+            "graph citations must carry hop_path and relation"
+        );
+        assert!(raw_http_req.contains("[SEED "), "prompt should contain [SEED ...] block");
+        assert!(
+            raw_http_req.contains("[GRAPH "),
+            "prompt should contain [GRAPH ...] block"
+        );
+
+        // Stress-test the hard 3,600-byte context budget with oversized Vietnamese UTF-8 citations.
+        let oversized_citations: Vec<ChatRagCitation> = (0..12)
+            .map(|i| ChatRagCitation {
+                id: format!("VN-TEST-{i:02}"),
+                title: "Luật An ninh mạng & Bảo vệ dữ liệu cá nhân Việt Nam 2026 — tiêu đề dài để kiểm tra ngân sách ngữ cảnh ".repeat(3),
+                source: "VN 2026".to_string(),
+                score: 9.5,
+                snippet: "Nội dung chi tiết biện pháp kỹ thuật bảo vệ dữ liệu cá nhân chống SQL injection và rò rỉ khóa bí mật. ".repeat(10),
+                hop: if i < 3 { 0 } else { 1 },
+                hop_path: if i < 3 { None } else { Some("CWE-89 -> VN-LUAT-ANM-116-2025".to_string()) },
+                relation: if i < 3 { None } else { Some("VN_LAW_COVERS_CWE".to_string()) },
+                is_kev: i == 3,
+            })
+            .collect();
+        let block = format_rag_grounding_block(&oversized_citations, MAX_CHAT_RAG_CONTEXT_BYTES);
+        assert!(!block.is_empty());
+        assert!(
+            block.len() <= MAX_CHAT_RAG_CONTEXT_BYTES,
+            "grounding block exceeded hard budget: {} > {}",
+            block.len(),
+            MAX_CHAT_RAG_CONTEXT_BYTES
+        );
+        assert!(block.contains("[SEED VN-TEST-00]"));
+        assert!(block.contains("CISA-KEV"));
+    }
+
+    #[test]
+    fn chat_rag_citation_deserializes_legacy_json_without_graph_fields() {
+        let legacy_json = r#"{
+            "id": "CWE-89",
+            "title": "SQL Injection",
+            "source": "MITRE CWE",
+            "score": 8.4,
+            "snippet": "Use parameterized queries."
+        }"#;
+        let parsed: ChatRagCitation =
+            serde_json::from_str(legacy_json).expect("legacy ChatRagCitation JSON must deserialize");
+        assert_eq!(parsed.id, "CWE-89");
+        assert_eq!(parsed.hop, 0);
+        assert!(parsed.hop_path.is_none());
+        assert!(parsed.relation.is_none());
+        assert!(!parsed.is_kev);
     }
 }

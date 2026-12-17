@@ -1073,7 +1073,7 @@ mod tests {
         assert_eq!(app.ui_state, UiState::Populated);
 
         // Verify background TuiWorker handles async TriggerRescan and shuts down cleanly
-        let mut worker = TuiWorker::spawn(None);
+        let mut worker = TuiWorker::spawn_in_ram_rag_only(None);
         assert!(worker.send(WorkerCommand::TriggerRescan {
             scan_path: dir.path().to_path_buf(),
             tier: Tier::Community,
@@ -1594,7 +1594,7 @@ mod tests {
         let fake_onnx = dir.path().join("tampered-guard.onnx");
         fs::write(&fake_onnx, b"tampered-bytes-not-matching-pinned-sha256").unwrap();
 
-        let mut worker = TuiWorker::spawn(None);
+        let mut worker = TuiWorker::spawn_in_ram_rag_only(None);
         assert!(worker.send(WorkerCommand::ReloadGuardEngine {
             model_path: Some(fake_onnx),
             models_dir: None,
@@ -1812,7 +1812,7 @@ mod tests {
         assert!(streaming_wide.contains("4B ENGINE: ONLINE"));
         assert!(streaming_wide.contains("CTX:"));
         assert!(streaming_wide.contains("GUARD: ONNX"));
-        assert!(streaming_wide.contains("RAG: ON"));
+        assert!(streaming_wide.contains("RAG: AUTO (0d)"));
         assert!(streaming_wide.contains("REDACT: ON"));
         assert!(streaming_wide.contains("STRICT: OFF"));
         assert!(streaming_wide.contains("RAM-ONLY"));
@@ -1848,7 +1848,12 @@ mod tests {
                     source: "VN Law".to_string(),
                     score: 9.2,
                     snippet: "SQLi protection".to_string(),
+                    hop: 0,
+                    hop_path: None,
+                    relation: None,
+                    is_kev: false,
                 }],
+                rag_mode: None,
                 metrics: ChatTurnMetrics {
                     endpoint: "http://127.0.0.1:8080".to_string(),
                     model: Some("VAegis-4B-Looped".to_string()),
@@ -1873,6 +1878,7 @@ mod tests {
 
         let wide_done = app.render_to_string(120, 36);
         assert!(wide_done.contains("[GUARD WARNING]"));
+        assert!(wide_done.contains("[SEED]"));
         assert!(wide_done.contains("VN-PDPL-91-2025"));
         assert!(wide_done.contains("TTFT 124ms | 46.2 tok/s | Redactions: 1"));
 
@@ -1946,7 +1952,7 @@ mod tests {
             }
         });
 
-        let mut worker = TuiWorker::spawn(None);
+        let mut worker = TuiWorker::spawn_in_ram_rag_only(None);
         assert!(worker.send(WorkerCommand::CheckLlmHealth {
             endpoint: endpoint.clone(),
             model_path: None,
@@ -1980,11 +1986,19 @@ mod tests {
         }));
 
         let mut chunks = String::new();
+        let mut rag_status: Option<(usize, usize, String)> = None;
         let mut completed: Option<Box<crate::local_chat::ChatTurnResult>> = None;
-        let deadline2 = Instant::now() + Duration::from_secs(5);
+        let deadline2 = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline2 {
             while let Some(evt) = worker.try_recv() {
                 match evt {
+                    WorkerEvent::ChatRagStatus {
+                        doc_count,
+                        graph_edges,
+                        mode_label,
+                    } => {
+                        rag_status = Some((doc_count, graph_edges, mode_label));
+                    }
                     WorkerEvent::ChatChunk { delta, .. } => chunks.push_str(&delta),
                     WorkerEvent::ChatComplete { result, .. } => {
                         completed = Some(result);
@@ -1999,6 +2013,11 @@ mod tests {
         }
         worker.shutdown();
         let _ = server.join();
+
+        let (doc_count, _graph_edges, mode_label) =
+            rag_status.expect("worker must emit ChatRagStatus when use_rag=true");
+        assert!(doc_count > 0, "loaded RAG index must have > 0 docs");
+        assert!(!mode_label.is_empty(), "loaded RAG mode label must be non-empty");
 
         let res = completed.expect("worker must emit ChatComplete");
         assert!(res.available);
@@ -2265,7 +2284,7 @@ mod tests {
         );
         fs::write(&log_file, &content).unwrap();
 
-        let mut worker = TuiWorker::spawn(None);
+        let mut worker = TuiWorker::spawn_in_ram_rag_only(None);
         let cancel = Arc::new(AtomicBool::new(false));
         assert!(worker.send(WorkerCommand::AnalyzeLargeLog {
             sources: vec![log_file.display().to_string()],
@@ -2717,5 +2736,140 @@ mod tests {
             !fleet_frame.contains("overflow-fourth-indicator-hidden"),
             "Fleet view should list at most 3 correlation lines"
         );
+    }
+
+    #[test]
+    fn chat_rag_status_and_graphrag_kev_citations_render_cleanly_at_120x32() {
+        use crate::guard_onnx::ThreatCategory;
+        use crate::local_chat::{
+            ChatGuardSummary, ChatRagCitation, ChatTurnMetrics, ChatTurnResult, ContextUsage,
+        };
+
+        let mut app = TuiApp::new(Tier::Enterprise, sample_alerts(), sample_telemetry())
+            .with_guard_mode(GuardEngineMode::OnnxCpu);
+        app.mode = TuiMode::Chat;
+
+        // 1. Apply ChatRagStatus event from worker and verify state + 120x32 status sub-header
+        app.apply_worker_event(WorkerEvent::ChatRagStatus {
+            doc_count: 7322,
+            graph_edges: 18450,
+            mode_label: "HYBRID(ONNX)+GRAPH".to_string(),
+        });
+        assert_eq!(app.chat.rag_doc_count, 7322);
+        assert_eq!(app.chat.rag_graph_edges, 18450);
+        assert_eq!(app.chat.rag_mode_label, "HYBRID(ONNX)+GRAPH");
+
+        let pre_chat = app.render_to_string(120, 32);
+        assert!(pre_chat.contains("RAG: HYBRID(ONNX)+GRAPH (7322d)"));
+        assert!(pre_chat.contains("RAM-ONLY"));
+        assert!(pre_chat.contains("NET TX: 0 B"));
+
+        // 2. Apply ChatComplete with Seed + GraphRAG 1-hop KEV + 2-hop VN 2026 citations
+        let mut updated_session = app.chat.session.clone();
+        updated_session.push_exchange(
+            "Analyze CVE-2024-3094 impact under Vietnam 2026 Cybersecurity Law".to_string(),
+            "CVE-2024-3094 is an actively exploited supply-chain backdoor (CWE-506).".to_string(),
+        );
+        app.apply_worker_event(WorkerEvent::ChatComplete {
+            result: Box::new(ChatTurnResult {
+                available: true,
+                assistant_reply:
+                    "CVE-2024-3094 is an actively exploited supply-chain backdoor (CWE-506)."
+                        .to_string(),
+                guard: ChatGuardSummary {
+                    mode: GuardEngineMode::OnnxCpu,
+                    flagged: false,
+                    blocked: false,
+                    wrapped_untrusted: false,
+                    category: ThreatCategory::Benign,
+                    score: 0.02,
+                    latency_ms: 2.1,
+                    note: "Clean".to_string(),
+                },
+                rag_citations: vec![
+                    ChatRagCitation {
+                        id: "CVE-2024-3094".to_string(),
+                        title: "XZ Utils Supply-Chain Backdoor".to_string(),
+                        source: "NVD/KEV".to_string(),
+                        score: 0.98,
+                        snippet: "Malicious code in liblzma".to_string(),
+                        hop: 0,
+                        hop_path: None,
+                        relation: None,
+                        is_kev: true,
+                    },
+                    ChatRagCitation {
+                        id: "CWE-506".to_string(),
+                        title: "Embedded Malicious Code".to_string(),
+                        source: "MITRE CWE".to_string(),
+                        score: 0.87,
+                        snippet: "Backdoor weakness".to_string(),
+                        hop: 1,
+                        hop_path: Some("CVE-2024-3094 -> CWE-506".to_string()),
+                        relation: Some("MAPS_TO_CWE".to_string()),
+                        is_kev: true,
+                    },
+                    ChatRagCitation {
+                        id: "VN-ANM-116-2025".to_string(),
+                        title: "Luật An ninh mạng 116/2025/QH15".to_string(),
+                        source: "VN Law 2026".to_string(),
+                        score: 0.79,
+                        snippet: "Supply-chain incident reporting".to_string(),
+                        hop: 2,
+                        hop_path: Some("CVE-2024-3094 -> CWE-506 -> VN-ANM-116-2025".to_string()),
+                        relation: Some("COMPLIANCE_OBLIGATION".to_string()),
+                        is_kev: false,
+                    },
+                ],
+                rag_mode: Some("HYBRID(ONNX)+GRAPH".to_string()),
+                metrics: ChatTurnMetrics {
+                    endpoint: "http://127.0.0.1:8080".to_string(),
+                    model: Some("VAegis-4B-Looped".to_string()),
+                    ttft_ms: Some(95.0),
+                    prefill_tok_per_sec: Some(480.0),
+                    decode_tok_per_sec: Some(52.3),
+                    tokens_generated: 24,
+                    latency_ms: 420.0,
+                    redactions_applied: 0,
+                    cancelled: false,
+                    finish_reason: Some("stop".to_string()),
+                    context_usage: ContextUsage {
+                        used_tokens: 512,
+                        limit_tokens: 8192,
+                        percent_used: 6,
+                        trimmed_messages: 0,
+                    },
+                },
+            }),
+            updated_session: Box::new(updated_session),
+        });
+
+        let frame = app.render_to_string(120, 32);
+        assert!(frame.contains("RAG: HYBRID(ONNX)+GRAPH (7322d)"));
+        assert!(frame.contains("[SEED]"));
+        assert!(frame.contains("[G1]"));
+        assert!(frame.contains("[G2]"));
+        assert!(frame.contains("[KEV]"));
+        assert!(frame.contains("CVE-2024-3094 -> CWE-506"));
+        assert!(frame.contains("VN-ANM-116-2025"));
+
+        // Top bar and footer stay strictly within 120 columns
+        let top_bar = frame.lines().next().unwrap_or("");
+        assert!(top_bar.trim_end().chars().count() <= 120);
+        let footer_nav = frame.lines().nth(30).unwrap_or("");
+        assert!(footer_nav.trim_end().chars().count() <= 120);
+
+        // NO_COLOR invariant holds for GraphRAG / KEV citation badges
+        app = app.with_no_color(true);
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                assert_eq!(buf[(x, y)].fg, Color::Reset);
+                assert_eq!(buf[(x, y)].bg, Color::Reset);
+            }
+        }
     }
 }

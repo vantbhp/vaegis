@@ -6,8 +6,10 @@ pub mod baseline;
 pub mod canary;
 pub mod config;
 pub mod deps_audit;
+pub mod embed_onnx;
 pub mod exposure_graph;
 pub mod fleet;
+pub mod graph_rag;
 pub mod guard_deterministic;
 pub mod guard_onnx;
 pub mod hw_probe;
@@ -21,6 +23,7 @@ pub mod network_harness;
 pub mod paths;
 pub mod proxy;
 pub mod rag_offline;
+pub mod rerank_onnx;
 pub mod runtime;
 pub mod tui;
 
@@ -56,6 +59,19 @@ pub use deps_audit::{
     DepsAuditError, DepsAuditReport, KevAttackMetadata, KevFreshnessStatus, LockedDependency,
     OfflineAdvisory, OutdatedFinding, EMBEDDED_KEV_CATALOG_DATE, KEV_STALE_DAYS,
 };
+pub use embed_onnx::{
+    deterministic_hash_embed_f32, deterministic_hash_embed_int8, l2_normalize_truncate,
+    pool_hidden_states, quantize_symmetric_int8, EmbedEngineMode, EmbedError, EmbeddingModelSpec,
+    OnnxEmbedder, OnnxEmbedderConfig, PoolingStrategy, ARCTIC_EMBED_M_V2_DIM,
+    ARCTIC_EMBED_M_V2_MODEL_ID, DETERMINISTIC_HASH_DEFAULT_DIM, EMBED_CACHE_CAPACITY,
+    MULTILINGUAL_E5_SMALL_DIM, MULTILINGUAL_E5_SMALL_MODEL_ID, QWEN3_EMBED_0_6B_DIM,
+    QWEN3_EMBED_0_6B_MODEL_ID, QWEN3_EMBED_DEFAULT_QUERY_PREFIX,
+};
+pub use rerank_onnx::{
+    format_qwen3_reranker_prompt, yes_no_logits_to_probability, OnnxReranker, OnnxRerankerConfig,
+    RerankEngineMode, RerankError, RerankScore, DEFAULT_RERANK_MAX_CANDIDATES,
+    DEFAULT_RERANK_MAX_SEQ_LEN, QWEN3_RERANKER_0_6B_MODEL_ID, QWEN3_RERANKER_DEFAULT_INSTRUCTION,
+};
 pub use exposure_graph::{
     exposure_graph_to_scan_summary, exposure_graph_to_verified_alerts,
     render_exposure_graph_ascii, render_exposure_graph_markdown, AttackPath, CausalEdge,
@@ -69,6 +85,12 @@ pub use fleet::{
     validate_fleet_host, FleetCorrelationFinding, FleetCorrelationKind, FleetError, FleetHostEntry,
     FleetHostStatus, FleetInventory, FleetNodeReport, FleetReport, DEFAULT_FLEET_CONCURRENCY,
     MAX_FLEET_HOSTS,
+};
+pub use graph_rag::{
+    extract_security_entity_ids, GraphExpandedNode, GraphRagError, KnowledgeEdgeKind,
+    KnowledgeGraphStats, KnowledgeNodeKind, SecurityKnowledgeGraph, CANONICAL_VN_2026_LAW_IDS,
+    GRAPH_CSR_MAGIC, GRAPH_CSR_VERSION, MAX_GRAPH_FILE_BYTES, MAX_NEIGHBORS_PER_HOP,
+    NODE_FLAG_DOC_BACKED, NODE_FLAG_KEV, NODE_FLAG_RANSOMWARE, NODE_FLAG_VN_2026_CANONICAL,
 };
 pub use guard_deterministic::{
     apply_crown_jewel_policy, shannon_entropy, sort_alerts_by_priority, CandidateFinding,
@@ -88,11 +110,13 @@ pub use iac_audit::{
     audit_iac_directory, audit_iac_file, IacAuditError, IacAuditReport, IAC_RULE_COUNT,
 };
 pub use local_chat::{
-    estimate_tokens, sanitize_untrusted_delimiters, stream_guarded_chat_turn,
-    AttachedSecurityContext, ChatGuardSummary, ChatMessage, ChatRagCitation, ChatRole,
-    ChatStreamChunk, ChatTurnMetrics, ChatTurnOptions, ChatTurnResult, ContextUsage,
-    EphemeralChatSession, WireChatMessage, DEFAULT_CHAT_MAX_TOKENS, DEFAULT_LOCAL_LLM_ENDPOINT,
-    MAX_CHAT_ATTACHMENT_BYTES, SECURITY_CHAT_SYSTEM_PROMPT,
+    estimate_tokens, format_rag_grounding_block, sanitize_untrusted_delimiters,
+    stream_guarded_chat_turn, stream_guarded_chat_turn_with_embedder,
+    stream_guarded_chat_turn_with_models, AttachedSecurityContext,
+    ChatGuardSummary, ChatMessage, ChatRagCitation, ChatRole, ChatStreamChunk, ChatTurnMetrics,
+    ChatTurnOptions, ChatTurnResult, ContextUsage, EphemeralChatSession, WireChatMessage,
+    DEFAULT_CHAT_MAX_TOKENS, DEFAULT_LOCAL_LLM_ENDPOINT, MAX_CHAT_ATTACHMENT_BYTES,
+    MAX_CHAT_RAG_CONTEXT_BYTES, SECURITY_CHAT_SYSTEM_PROMPT,
 };
 pub use log_forensics::{
     analyze_log_file, analyze_log_files, analyze_log_reader, build_forensic_brief,
@@ -141,10 +165,11 @@ pub use network_harness::{
     MAX_RAW_EVENTS_BEFORE_BATCH,
 };
 pub use paths::{
-    default_platform_paths, discover_local_models, migrate_legacy_desktop_audit_if_needed,
-    read_file_context, resolve_platform_paths_for, ContextLine, DiscoveredLocalModels,
-    FileContextWindow, PathContextError, PlatformPaths, MAX_CONTEXT_FILE_BYTES,
-    MAX_CONTEXT_RADIUS, MAX_MODEL_DISCOVERY_DEPTH, PINNED_GUARD_ONNX_FILENAME,
+    default_platform_paths, discover_best_rag_snapshot, discover_local_models,
+    is_valid_rag_snapshot_dir, migrate_legacy_desktop_audit_if_needed, read_file_context,
+    resolve_platform_paths_for, ContextLine, DiscoveredLocalModels, FileContextWindow,
+    PathContextError, PlatformPaths, MAX_CONTEXT_FILE_BYTES, MAX_CONTEXT_RADIUS,
+    MAX_MODEL_DISCOVERY_DEPTH, PINNED_GUARD_ONNX_FILENAME,
 };
 pub use proxy::{
     build_router, export_report_html, export_sarif, export_sarif_with_blind_spots,
@@ -152,8 +177,9 @@ pub use proxy::{
     validate_loopback_addr, ProxyConfig, ProxyState, TriageRequest, TriageResponse,
 };
 pub use rag_offline::{
-    default_vn_compliance_docs, int8_cosine_similarity, rrf_score, OfflineRagIndex, RagDocument,
-    RagHit,
+    default_vn_compliance_docs, expand_bilingual_security_query, int8_cosine_similarity, rrf_score,
+    GraphRagHit, HybridGraphRagResult, OfflineRagIndex, RagDocument, RagHit, RagRetrievalMode,
+    MAX_VECTORS_INT8_BYTES, VECTORS_INT8_MAGIC,
 };
 pub use runtime::{
     build_launcher_plan, build_launcher_plan_with_profile, classify_llm_gguf_provenance,

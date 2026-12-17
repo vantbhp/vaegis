@@ -2122,26 +2122,7 @@ impl TuiApp {
 
     /// Air-Gapped Security Chat workbench (`3:CHAT`) — strictly loopback & ephemeral RAM-only.
     fn render_chat_workbench(&mut self, frame: &mut Frame, area: Rect) {
-        let status_height: u16 = if area.width >= 118 { 1 } else { 2 };
-        let has_attached = self.chat.session.attached_context().is_some();
-        let attached_height: u16 = if has_attached {
-            if area.width >= 100 { 1 } else { 2 }
-        } else {
-            0
-        };
-        let input_height: u16 = if area.height >= 16 { 4 } else { 3 };
-
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(status_height),
-                Constraint::Length(attached_height),
-                Constraint::Min(4),
-                Constraint::Length(input_height),
-            ])
-            .split(area);
-
-        // 1. Status bar strip
+        // 1. Build status bar strip first so we know whether it needs 1 or 2 rows without clipping.
         let ctx_usage = self.chat.session.current_context_usage();
         let (engine_label, engine_color) = match self.chat.llm_online {
             Some(true) => ("ONLINE", COLOR_EMERALD),
@@ -2157,7 +2138,17 @@ impl TuiApp {
         } else {
             Color::Cyan
         };
-        let status_spans = vec![
+        let rag_status_text = if self.chat.use_rag {
+            let mode = if self.chat.rag_mode_label.trim().is_empty() {
+                "AUTO"
+            } else {
+                self.chat.rag_mode_label.trim()
+            };
+            format!("{mode} ({}d)", self.chat.rag_doc_count)
+        } else {
+            "OFF".to_string()
+        };
+        let status_line = Line::from(vec![
             Span::styled(" 4B ENGINE: ", self.style_fg(COLOR_SLATE_MUTED)),
             Span::styled(engine_label, self.style_fg_bold(engine_color)),
             Span::styled(" · CTX: ", self.style_fg(COLOR_SLATE_MUTED)),
@@ -2172,7 +2163,7 @@ impl TuiApp {
             Span::styled(guard_short, self.style_fg_bold(Color::Cyan)),
             Span::styled(" · RAG: ", self.style_fg(COLOR_SLATE_MUTED)),
             Span::styled(
-                if self.chat.use_rag { "ON" } else { "OFF" },
+                rag_status_text,
                 self.style_fg_bold(if self.chat.use_rag {
                     COLOR_EMERALD
                 } else {
@@ -2204,8 +2195,33 @@ impl TuiApp {
                 format!("NET TX: {} B", self.telemetry.net_tx_bytes),
                 self.style_fg_bold(COLOR_EMERALD),
             ),
-        ];
-        let status_strip = Paragraph::new(Line::from(status_spans)).wrap(Wrap { trim: false });
+        ]);
+        let status_width = status_line.width();
+        let avail_width = area.width.max(1) as usize;
+        let status_height: u16 = if status_width <= avail_width {
+            1
+        } else {
+            (status_width + 16).div_ceil(avail_width).clamp(2, 3) as u16
+        };
+        let has_attached = self.chat.session.attached_context().is_some();
+        let attached_height: u16 = if has_attached {
+            if area.width >= 100 { 1 } else { 2 }
+        } else {
+            0
+        };
+        let input_height: u16 = if area.height >= 16 { 4 } else { 3 };
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(status_height),
+                Constraint::Length(attached_height),
+                Constraint::Min(4),
+                Constraint::Length(input_height),
+            ])
+            .split(area);
+
+        let status_strip = Paragraph::new(status_line).wrap(Wrap { trim: false });
         frame.render_widget(status_strip, chunks[0]);
 
         // 2. Optional slim Attached Context banner
@@ -2351,16 +2367,54 @@ impl TuiApp {
                             lines.push(Line::from(format!("  {raw_line}")));
                         }
                         if !entry.citations.is_empty() {
-                            let cites = entry
-                                .citations
-                                .iter()
-                                .map(|c| format!("[{}] {}", c.id, c.title))
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            lines.push(Line::from(vec![
-                                Span::styled("  RAG: ", self.style_fg_bold(Color::Cyan)),
-                                Span::styled(cites, self.style_fg(COLOR_SLATE_MUTED)),
-                            ]));
+                            for (idx, c) in entry.citations.iter().enumerate() {
+                                let mut cite_spans: Vec<Span<'static>> = Vec::new();
+                                if idx == 0 {
+                                    cite_spans
+                                        .push(Span::styled("  RAG: ", self.style_fg_bold(Color::Cyan)));
+                                } else {
+                                    cite_spans.push(Span::raw("       "));
+                                }
+                                let (hop_badge, hop_color) = match c.hop {
+                                    0 => ("[SEED]".to_string(), COLOR_EMERALD),
+                                    1 => ("[G1]".to_string(), COLOR_MAGENTA),
+                                    h => (format!("[G{h}]"), COLOR_AMBER),
+                                };
+                                cite_spans.push(Span::styled(
+                                    hop_badge,
+                                    self.style_fg_bold(hop_color),
+                                ));
+                                if c.is_kev {
+                                    cite_spans.push(Span::styled(
+                                        " [KEV]",
+                                        self.style_fg_bold(Color::Red),
+                                    ));
+                                }
+                                cite_spans.push(Span::styled(
+                                    format!(" [{}] {}", c.id, c.title),
+                                    self.style_fg(COLOR_SLATE_MUTED),
+                                ));
+                                if let Some(ref hop_path) = c.hop_path {
+                                    let trimmed = hop_path.trim();
+                                    if !trimmed.is_empty() {
+                                        cite_spans.push(Span::styled(
+                                            format!(" · {trimmed}"),
+                                            self.style_fg(Color::Cyan),
+                                        ));
+                                    }
+                                } else if c.hop > 0 {
+                                    if let Some(ref rel) = c.relation {
+                                        let trimmed = rel.trim();
+                                        if !trimmed.is_empty() {
+                                            cite_spans.push(Span::styled(
+                                                format!(" · {trimmed}"),
+                                                self.style_fg(Color::Cyan),
+                                            ));
+                                        }
+                                    }
+                                }
+                                lines.push(Line::from(cite_spans));
+                            }
                         }
                         if let Some(ref metrics) = entry.metrics_line {
                             lines.push(Line::from(Span::styled(

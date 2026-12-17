@@ -6,7 +6,10 @@
 //! - Optionally polls live host/network harness checks when `LiveWatchConfig` is attached.
 //! - Shuts down cleanly on `Drop` via `WorkerCommand::Shutdown`.
 
+use crate::audit_log::{append_audit_entry, sha256_hex, AuditEventInput};
 use crate::canary::active_canary_markers;
+use crate::config::load_effective_config;
+use crate::embed_onnx::{EmbedEngineMode, EmbeddingModelSpec, OnnxEmbedder, OnnxEmbedderConfig};
 use crate::fleet::{run_fleet_harness, FleetHostEntry, FleetReport};
 use crate::guard_deterministic::{DeterministicScanner, ScanOptions};
 use crate::guard_onnx::{
@@ -14,7 +17,7 @@ use crate::guard_onnx::{
     PINNED_GUARD_TOKENIZER_SHA256,
 };
 use crate::local_chat::{
-    stream_guarded_chat_turn, ChatTurnOptions, ChatTurnResult, EphemeralChatSession,
+    stream_guarded_chat_turn_with_models, ChatTurnOptions, ChatTurnResult, EphemeralChatSession,
 };
 use crate::log_forensics::{
     analyze_log_files, slice_log_window, LogAnalyzeOptions, LogForensicReport, LogForensicsError,
@@ -22,10 +25,11 @@ use crate::log_forensics::{
 };
 use crate::models::{ScanSummary, Tier};
 use crate::network_harness::{run_harness, HarnessConfig, HarnessReport};
-use crate::paths::{default_platform_paths, discover_local_models};
-use crate::rag_offline::{default_vn_compliance_docs, OfflineRagIndex};
+use crate::paths::{default_platform_paths, discover_best_rag_snapshot, discover_local_models};
+use crate::rag_offline::{default_vn_compliance_docs, OfflineRagIndex, RagRetrievalMode};
+use crate::rerank_onnx::{OnnxReranker, OnnxRerankerConfig, RerankEngineMode};
 use crate::runtime::probe_local_llm_health;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -140,6 +144,11 @@ pub enum WorkerEvent {
         model_provenance_badge: String,
         model_is_official: Option<bool>,
     },
+    ChatRagStatus {
+        doc_count: usize,
+        graph_edges: usize,
+        mode_label: String,
+    },
     ChatChunk {
         delta: String,
         ttft_ms: Option<f64>,
@@ -180,12 +189,21 @@ pub struct TuiWorker {
 impl TuiWorker {
     /// Spawns the lightweight background worker thread.
     pub fn spawn(live_watch: Option<LiveWatchConfig>) -> Self {
+        Self::spawn_inner(live_watch, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_in_ram_rag_only(live_watch: Option<LiveWatchConfig>) -> Self {
+        Self::spawn_inner(live_watch, true)
+    }
+
+    fn spawn_inner(live_watch: Option<LiveWatchConfig>, force_in_ram_rag: bool) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
 
         let handle = thread::Builder::new()
             .name("vaegis-tui-worker".to_string())
-            .spawn(move || worker_loop(cmd_rx, evt_tx, live_watch))
+            .spawn(move || worker_loop(cmd_rx, evt_tx, live_watch, force_in_ram_rag))
             .ok();
 
         Self {
@@ -252,12 +270,15 @@ fn worker_loop(
     cmd_rx: Receiver<WorkerCommand>,
     evt_tx: Sender<WorkerEvent>,
     mut live_watch: Option<LiveWatchConfig>,
+    force_in_ram_rag: bool,
 ) {
     let mut sys: Option<System> = None;
     let mut last_telemetry = Instant::now();
     let mut last_live_poll = Instant::now();
     let mut last_guard_engine: Option<Arc<AiGuardEngine>> = None;
     let mut cached_rag_index: Option<Arc<OfflineRagIndex>> = None;
+    let mut cached_embedder: Option<Arc<OnnxEmbedder>> = None;
+    let mut cached_reranker: Option<Arc<OnnxReranker>> = None;
 
     loop {
         match cmd_rx.recv_timeout(POLL_SLICE) {
@@ -389,27 +410,39 @@ fn worker_loop(
                 cancel,
             }) => {
                 if options.use_rag && cached_rag_index.is_none() {
-                    if let Ok(index) = OfflineRagIndex::build_in_ram(default_vn_compliance_docs()) {
-                        cached_rag_index = Some(Arc::new(index));
+                    let loaded = load_chat_rag_and_models(force_in_ram_rag);
+                    cached_rag_index = loaded.rag_index;
+                    cached_embedder = loaded.embedder;
+                    cached_reranker = loaded.reranker;
+                    if let Some(evt) = loaded.status_event {
+                        if evt_tx.send(evt).is_err() {
+                            break;
+                        }
                     }
                 }
                 let guard_arc = last_guard_engine.clone();
-                let rag_arc = if options.use_rag {
-                    cached_rag_index.clone()
+                let (rag_arc, embedder_arc, reranker_arc) = if options.use_rag {
+                    (
+                        cached_rag_index.clone(),
+                        cached_embedder.clone(),
+                        cached_reranker.clone(),
+                    )
                 } else {
-                    None
+                    (None, None, None)
                 };
                 let tx = evt_tx.clone();
                 let spawn_res = thread::Builder::new()
                     .name("vaegis-tui-chat-stream".to_string())
                     .spawn(move || {
                         let chunk_tx = tx.clone();
-                        let outcome = stream_guarded_chat_turn(
+                        let outcome = stream_guarded_chat_turn_with_models(
                             &mut session,
                             &user_input,
                             &options,
                             guard_arc.as_deref(),
                             rag_arc.as_deref(),
+                            embedder_arc.as_deref(),
+                            reranker_arc.as_deref(),
                             &cancel,
                             move |chunk| {
                                 if !chunk.done {
@@ -423,6 +456,27 @@ fn worker_loop(
                         );
                         match outcome {
                             Ok(result) => {
+                                // Strictly zero prompt/reply persistence: hash-only audit trail entry.
+                                let paths = default_platform_paths();
+                                let _ = append_audit_entry(
+                                    &paths.audit_log_path(),
+                                    &AuditEventInput {
+                                        actor_mode: "tui".to_string(),
+                                        action: "local_chat_turn".to_string(),
+                                        target_sha256: sha256_hex(user_input.as_bytes()),
+                                        verdict_summary: format!(
+                                            "tui 4B chat turn (available={}, rag_mode={}, rag_hits={}, flagged={}, blocked={}, cancelled={})",
+                                            result.available,
+                                            result.rag_mode.as_deref().unwrap_or("OFF"),
+                                            result.rag_citations.len(),
+                                            result.guard.flagged,
+                                            result.guard.blocked,
+                                            result.metrics.cancelled
+                                        ),
+                                        redaction_count: result.metrics.redactions_applied,
+                                        net_tx_bytes: 0,
+                                    },
+                                );
                                 let _ = tx.send(WorkerEvent::ChatComplete {
                                     result: Box::new(result),
                                     updated_session: Box::new(session),
@@ -606,6 +660,241 @@ fn worker_loop(
                 last_live_poll = Instant::now();
             }
         }
+    }
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn resolve_optional_chat_embedder(
+    rag_index: &OfflineRagIndex,
+    configured_embed_model: Option<&str>,
+    configured_models_dir: Option<&str>,
+    default_models_dir: &Path,
+) -> Option<Arc<OnnxEmbedder>> {
+    if rag_index.vector_count() == 0 || rag_index.vector_dim() == 0 {
+        return None;
+    }
+    let manifest_model = rag_index
+        .embed_model_name()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let manifest_lower = manifest_model.to_ascii_lowercase();
+    if manifest_lower.starts_with("deterministic-hash") || manifest_lower == "hash" {
+        return None;
+    }
+
+    let embed_onnx_path = configured_embed_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_tilde_path)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            configured_models_dir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde_path)
+                .and_then(|d| discover_local_models(&d).preferred_embed_onnx)
+        })
+        .or_else(|| discover_local_models(default_models_dir).preferred_embed_onnx)?;
+
+    let path_spec = EmbeddingModelSpec::from_model_path_and_manifest(
+        &embed_onnx_path,
+        None,
+        Some(rag_index.vector_dim()),
+    );
+    let spec = if path_spec.model_id == "custom-onnx-embed" {
+        EmbeddingModelSpec::from_model_path_and_manifest(
+            &embed_onnx_path,
+            Some(manifest_model),
+            Some(rag_index.vector_dim()),
+        )
+    } else {
+        path_spec
+    };
+
+    let embedder = OnnxEmbedder::load(OnnxEmbedderConfig {
+        onnx_path: embed_onnx_path,
+        tokenizer_path: None,
+        spec,
+    })
+    .ok()?;
+
+    if embedder.mode() == EmbedEngineMode::OnnxCpu
+        && embedder.matches_snapshot(Some(manifest_model), rag_index.vector_dim())
+    {
+        Some(Arc::new(embedder))
+    } else {
+        None
+    }
+}
+
+fn resolve_optional_chat_reranker(
+    rag_index: &OfflineRagIndex,
+    configured_rerank_model: Option<&str>,
+    configured_models_dir: Option<&str>,
+    default_models_dir: &Path,
+) -> Option<Arc<OnnxReranker>> {
+    let explicit_configured = configured_rerank_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // Auto-load the 949 MiB Qwen3-Reranker-0.6B in interactive TUI chat when explicitly configured
+    // OR when the active snapshot carries matching neural dense vectors (non-hash).
+    let has_neural_snapshot = rag_index
+        .embed_model_name()
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty() && !m.to_ascii_lowercase().contains("hash"));
+    if explicit_configured.is_none() && !has_neural_snapshot {
+        return None;
+    }
+
+    let rerank_onnx_path = explicit_configured
+        .map(expand_tilde_path)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            configured_models_dir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde_path)
+                .and_then(|d| discover_local_models(&d).preferred_rerank_onnx)
+        })
+        .or_else(|| discover_local_models(default_models_dir).preferred_rerank_onnx)?;
+
+    let reranker = OnnxReranker::load(OnnxRerankerConfig::qwen3_reranker_0_6b(rerank_onnx_path))
+        .ok()?;
+    if reranker.mode() == RerankEngineMode::OnnxCpu {
+        Some(Arc::new(reranker))
+    } else {
+        None
+    }
+}
+
+fn infer_rag_mode_label(
+    rag_index: &OfflineRagIndex,
+    embedder: Option<&OnnxEmbedder>,
+    reranker: Option<&OnnxReranker>,
+) -> String {
+    let has_graph = rag_index.graph().is_some();
+    let has_onnx_vec = embedder.is_some_and(|e| {
+        e.mode() == EmbedEngineMode::OnnxCpu
+            && rag_index.vector_count() > 0
+            && e.matches_snapshot(rag_index.embed_model_name(), rag_index.vector_dim())
+    });
+    let has_hash_vec = !has_onnx_vec
+        && rag_index.vector_count() > 0
+        && rag_index.vector_dim() > 0
+        && rag_index
+            .embed_model_name()
+            .is_none_or(|m| m.to_ascii_lowercase().contains("hash"));
+    let mode = match (has_onnx_vec, has_hash_vec, has_graph) {
+        (true, _, true) => RagRetrievalMode::HybridOnnxAndGraph,
+        (true, _, false) => RagRetrievalMode::HybridOnnxOnly,
+        (false, true, true) => RagRetrievalMode::HybridHashAndGraph,
+        (false, true, false) => RagRetrievalMode::HybridHashOnly,
+        (false, false, true) => RagRetrievalMode::Bm25AndGraph,
+        (false, false, false) => RagRetrievalMode::Bm25Only,
+    };
+    if reranker.is_some_and(|r| r.mode() == RerankEngineMode::OnnxCpu) {
+        format!("{}+RERANK", mode.label())
+    } else {
+        mode.label().to_string()
+    }
+}
+
+struct LoadedChatRagModels {
+    rag_index: Option<Arc<OfflineRagIndex>>,
+    embedder: Option<Arc<OnnxEmbedder>>,
+    reranker: Option<Arc<OnnxReranker>>,
+    status_event: Option<WorkerEvent>,
+}
+
+fn load_chat_rag_and_models(force_in_ram_rag: bool) -> LoadedChatRagModels {
+    if force_in_ram_rag {
+        let Some(idx) = OfflineRagIndex::build_in_ram(default_vn_compliance_docs())
+            .ok()
+            .map(Arc::new)
+        else {
+            return LoadedChatRagModels {
+                rag_index: None,
+                embedder: None,
+                reranker: None,
+                status_event: None,
+            };
+        };
+        let doc_count = idx.doc_count();
+        let graph_edges = idx.graph_stats().map(|s| s.edge_count).unwrap_or(0);
+        let mode_label = infer_rag_mode_label(&idx, None, None);
+        return LoadedChatRagModels {
+            rag_index: Some(idx),
+            embedder: None,
+            reranker: None,
+            status_event: Some(WorkerEvent::ChatRagStatus {
+                doc_count,
+                graph_edges,
+                mode_label,
+            }),
+        };
+    }
+
+    let paths = default_platform_paths();
+    let cfg = load_effective_config(&paths.config_file_path(), None)
+        .map(|loaded| loaded.config)
+        .unwrap_or_default();
+
+    let rag_index = match discover_best_rag_snapshot(
+        None,
+        cfg.rag_snapshot_dir.as_deref(),
+        cfg.models_dir.as_deref(),
+        &paths.snapshot_dir,
+    ) {
+        Some(snap_dir) => OfflineRagIndex::open_or_build_from_snapshot(&snap_dir)
+            .or_else(|_| OfflineRagIndex::build_in_ram(default_vn_compliance_docs())),
+        None => OfflineRagIndex::build_in_ram(default_vn_compliance_docs()),
+    }
+    .ok()
+    .map(Arc::new);
+
+    let Some(idx) = rag_index else {
+        return LoadedChatRagModels {
+            rag_index: None,
+            embedder: None,
+            reranker: None,
+            status_event: None,
+        };
+    };
+
+    let embedder = resolve_optional_chat_embedder(
+        &idx,
+        cfg.embed_model.as_deref(),
+        cfg.models_dir.as_deref(),
+        &paths.models_dir,
+    );
+    let reranker = resolve_optional_chat_reranker(
+        &idx,
+        cfg.rerank_model.as_deref(),
+        cfg.models_dir.as_deref(),
+        &paths.models_dir,
+    );
+    let doc_count = idx.doc_count();
+    let graph_edges = idx.graph_stats().map(|s| s.edge_count).unwrap_or(0);
+    let mode_label = infer_rag_mode_label(&idx, embedder.as_deref(), reranker.as_deref());
+
+    LoadedChatRagModels {
+        rag_index: Some(idx),
+        embedder,
+        reranker,
+        status_event: Some(WorkerEvent::ChatRagStatus {
+            doc_count,
+            graph_edges,
+            mode_label,
+        }),
     }
 }
 

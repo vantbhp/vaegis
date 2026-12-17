@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -23,7 +23,8 @@ use vaegis_core::{
     audit_iac_directory, audit_iac_file, audit_mcp_and_agent_configs_with_policy,
     build_launcher_plan_with_profile, canonical_rule_id, check_kev_catalog_freshness,
     check_outdated_online, compute_file_sha256, compute_fit_plan, default_platform_paths,
-    default_vn_compliance_docs, detect_performance_cores, discover_local_models,
+    default_vn_compliance_docs, detect_performance_cores, discover_best_rag_snapshot,
+    discover_local_models,
     discover_ssh_config_hosts, doctor_check, emit_caddy_tarpit_config, emit_canary_bundle,
     emit_canary_entry, emit_nginx_tarpit_config, export_cyclonedx_sbom, export_report_html,
     export_sarif_with_blind_spots, exposure_graph_to_scan_summary,
@@ -36,25 +37,28 @@ use vaegis_core::{
     render_exposure_graph_markdown, render_log_report_markdown, run_fleet_harness, run_harness,
     run_interactive_tui, run_stdio_mcp_proxy, save_baseline_atomic, save_config,
     save_fleet_inventory_atomic, select_profile, serve_proxy, set_config_value, sha256_hex,
-    slice_log_window, sort_alerts_by_priority, stream_guarded_chat_turn, test_ssh_connection,
+    slice_log_window, sort_alerts_by_priority, stream_guarded_chat_turn_with_models,
+    test_ssh_connection,
     update_advisory_snapshot_online, upsert_fleet_host, validate_webhook_url,
     validate_weight_extension, verify_audit_chain, verify_weight_artifact, AiGuardConfig,
     AiGuardEngine, AlertTier, AttachedSecurityContext, AuditEventInput, AuditLogEntry,
     BaselineEntry, BaselineStore, CanaryEntry, CanaryKind, ChatGuardSummary, ChatRagCitation,
     ChatTurnMetrics, ChatTurnOptions, ChatTurnResult, DepsAuditReport, DeterministicScanner,
-    DoctorReport, EphemeralChatSession, ExposureGraphBuilder, ExposureGraphReport, FitPill,
-    FleetHostEntry, FleetHostStatus, FleetReport, GuardEngineMode, GuardError, HardwareFitPlan,
-    HarnessConfig, HarnessReport, HarnessSeverity, HarnessVerificationStatus,
-    InferencePerfProfile, KevFreshnessStatus, LoadedConfig, LocalLlmHealth, LogAnalyzeOptions,
-    LogForensicReport, LogFormat, LogProgress, LogSliceWindow, McpProxyMode, McpProxyPolicy,
-    OfflineRagIndex, PlatformPaths, ProxyConfig, ScanOptions, ScanSummary, SecretRedactor,
+    DoctorReport, EmbedEngineMode, EmbeddingModelSpec, EphemeralChatSession, ExposureGraphBuilder,
+    ExposureGraphReport, FitPill, FleetHostEntry, FleetHostStatus, FleetReport, GuardEngineMode,
+    GuardError, HardwareFitPlan, HarnessConfig, HarnessReport, HarnessSeverity,
+    HarnessVerificationStatus, InferencePerfProfile, KevFreshnessStatus, LoadedConfig,
+    LocalLlmHealth, LogAnalyzeOptions, LogForensicReport, LogFormat, LogProgress, LogSliceWindow,
+    McpProxyMode, McpProxyPolicy, OfflineRagIndex, OnnxEmbedder, OnnxEmbedderConfig, OnnxReranker,
+    OnnxRerankerConfig, PlatformPaths, ProxyConfig, RerankEngineMode, ScanOptions, ScanSummary,
+    SecretRedactor, SecurityKnowledgeGraph,
     Severity, SshLogStreamConfig, TelemetrySnapshot, Tier, TuiApp, VaegisConfig, VerifiedAlert,
     WeightFormat, WeightSecurityError, DEFAULT_FLEET_CONCURRENCY, DEFAULT_FORENSIC_BRIEF_MAX_BYTES,
     DEFAULT_LOCAL_LLM_ENDPOINT, DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_LINE_BYTES,
     DEFAULT_TOP_K_CHOKE_POINTS, FORBIDDEN_PICKLE_EXTENSIONS, GENESIS_PREV_HASH,
-    LOW_RAM_FORENSIC_BRIEF_MAX_BYTES, MAX_CHAT_ATTACHMENT_BYTES, PINNED_GUARD_ONNX_FILENAME,
-    PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256, VALID_ACTOR_MODES, VALID_CONFIG_KEYS,
-    VALID_PERF_PROFILES,
+    LOW_RAM_FORENSIC_BRIEF_MAX_BYTES, MAX_CHAT_ATTACHMENT_BYTES, MAX_VECTORS_INT8_BYTES,
+    PINNED_GUARD_ONNX_FILENAME, PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
+    VALID_ACTOR_MODES, VALID_CONFIG_KEYS, VALID_PERF_PROFILES, VECTORS_INT8_MAGIC,
 };
 
 const BRAND_NAME: &str = "VAegis Community";
@@ -601,6 +605,79 @@ enum LogCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum KnowledgeCommands {
+    /// Inspect active offline RAG snapshot, INT8 vectors, CSR Security Knowledge Graph, and local ONNX embedder status.
+    Status {
+        /// Optional explicit offline RAG snapshot directory.
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        /// Optional explicit local ONNX multilingual embedding model path.
+        #[arg(long = "embed-model")]
+        embed_model: Option<PathBuf>,
+        /// Output machine-readable JSON status report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build deterministic CSR Security Knowledge Graph (`graph_edges.bin`) from snapshot `documents.jsonl`.
+    #[command(name = "build-graph")]
+    BuildGraph {
+        /// Optional explicit offline RAG snapshot directory.
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        /// Output machine-readable JSON build report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-embed snapshot `documents.jsonl` into `vectors_int8.bin` using native CPU ONNX Runtime (0 GB VRAM, NET TX: 0 B).
+    Reembed {
+        /// Optional explicit offline RAG snapshot directory.
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        /// Optional explicit local ONNX multilingual embedding model path.
+        #[arg(long = "embed-model")]
+        embed_model: Option<PathBuf>,
+        /// Matryoshka / output vector dimension (default: 256).
+        #[arg(long, default_value_t = 256)]
+        dim: usize,
+        /// Streaming batch size for CPU ONNX document embedding (default: 64).
+        #[arg(long = "batch-size", default_value_t = 64)]
+        batch_size: usize,
+        /// Optional limit on number of documents to embed.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Output machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query offline Hybrid BM25 + INT8 Vector + 1-2 Hop CSR GraphRAG knowledge base (NET TX: 0 B).
+    Query {
+        /// Search query (CVE, CWE, MITRE ATT&CK, package, or Vietnam 2026 compliance topic).
+        query: String,
+        /// Optional explicit offline RAG snapshot directory.
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        /// Optional explicit local ONNX multilingual embedding model path.
+        #[arg(long = "embed-model")]
+        embed_model: Option<PathBuf>,
+        /// Enable CPU ONNX Cross-Encoder reranking (`Qwen3-Reranker-0.6B`, 0 GB VRAM).
+        #[arg(long)]
+        rerank: bool,
+        /// Optional explicit local ONNX cross-encoder reranker model path (implies `--rerank`).
+        #[arg(long = "rerank-model")]
+        rerank_model: Option<PathBuf>,
+        /// Maximum seed hits to return (default: 5).
+        #[arg(long = "top-k", default_value_t = 5)]
+        top_k: usize,
+        /// Maximum GraphRAG traversal hops (0..=2, default: 2).
+        #[arg(long, default_value_t = 2)]
+        hops: u8,
+        /// Output machine-readable JSON result.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Inspect local hardware, static VRAM/RAM pool profile, and air-gapped readiness.
@@ -740,6 +817,11 @@ enum Commands {
         /// Output machine-readable JSON benchmark report.
         #[arg(long)]
         json: bool,
+    },
+    /// Inspect, build GraphRAG, re-embed (CPU ONNX), and query the offline CVE/MITRE/VN-2026 knowledge base (NET TX: 0 B).
+    Knowledge {
+        #[command(subcommand)]
+        action: KnowledgeCommands,
     },
     /// Inspect and manage air-gapped VAegis configuration (`config.toml`, `./vaegis.toml`, `VAEGIS_*`).
     Config {
@@ -1545,14 +1627,880 @@ fn record_audit_best_effort(audit_path: &Path, input: &AuditEventInput) {
     }
 }
 
-fn resolve_snapshot_dir(explicit: Option<PathBuf>, default_dir: &Path) -> Option<PathBuf> {
-    if explicit.is_some() {
-        return explicit;
+fn resolve_snapshot_dir(
+    explicit: Option<PathBuf>,
+    cfg: &VaegisConfig,
+    default_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(exp) = explicit {
+        return discover_best_rag_snapshot(Some(&exp), None, None, &exp).or(Some(exp));
     }
-    if default_dir.is_dir() {
-        Some(default_dir.to_path_buf())
+    discover_best_rag_snapshot(
+        None,
+        cfg.rag_snapshot_dir.as_deref(),
+        cfg.models_dir.as_deref(),
+        default_dir,
+    )
+}
+
+fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn resolve_effective_embed_model(
+    explicit_embed_model: Option<&Path>,
+    cfg: &VaegisConfig,
+    fallback_models_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_embed_model {
+        return Some(explicit.to_path_buf());
+    }
+    if let Some(raw) = cfg
+        .embed_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = expand_user_path(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(raw_dir) = cfg
+        .models_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mdir = expand_user_path(raw_dir);
+        if let Some(found) = discover_local_models(&mdir).preferred_embed_onnx {
+            return Some(found);
+        }
+    }
+    discover_local_models(fallback_models_dir).preferred_embed_onnx
+}
+
+fn resolve_effective_rerank_model(
+    explicit_rerank_model: Option<&Path>,
+    cfg: &VaegisConfig,
+    fallback_models_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_rerank_model {
+        return Some(explicit.to_path_buf());
+    }
+    if let Some(raw) = cfg
+        .rerank_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = expand_user_path(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(raw_dir) = cfg
+        .models_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mdir = expand_user_path(raw_dir);
+        if let Some(found) = discover_local_models(&mdir).preferred_rerank_onnx {
+            return Some(found);
+        }
+    }
+    discover_local_models(fallback_models_dir).preferred_rerank_onnx
+}
+
+fn init_optional_reranker(
+    cfg: &VaegisConfig,
+    explicit_rerank_model: Option<&Path>,
+) -> Option<OnnxReranker> {
+    let fallback_models_dir = default_platform_paths().models_dir;
+    let onnx_path =
+        resolve_effective_rerank_model(explicit_rerank_model, cfg, &fallback_models_dir)?;
+    let reranker = OnnxReranker::load(OnnxRerankerConfig::qwen3_reranker_0_6b(onnx_path)).ok()?;
+    (reranker.mode() == RerankEngineMode::OnnxCpu).then_some(reranker)
+}
+
+fn rag_has_neural_vectors(rag_index: Option<&OfflineRagIndex>) -> bool {
+    let Some(idx) = rag_index else {
+        return false;
+    };
+    if idx.vector_count() == 0 || idx.vector_dim() == 0 {
+        return false;
+    }
+    idx.embed_model_name().is_some_and(|m| {
+        let lower = m.trim().to_ascii_lowercase();
+        !lower.is_empty() && !lower.contains("hash")
+    })
+}
+
+fn init_optional_embedder(
+    cfg: &VaegisConfig,
+    explicit_embed_model: Option<&Path>,
+    rag_index: Option<&OfflineRagIndex>,
+) -> Option<OnnxEmbedder> {
+    let fallback_models_dir = default_platform_paths().models_dir;
+    let onnx_path = resolve_effective_embed_model(explicit_embed_model, cfg, &fallback_models_dir)?;
+    let spec = EmbeddingModelSpec::from_model_path_and_manifest(
+        &onnx_path,
+        rag_index.and_then(|r| r.embed_model_name()),
+        rag_index.map(|r| r.vector_dim()).filter(|&d| d > 0),
+    );
+    OnnxEmbedder::load(OnnxEmbedderConfig {
+        onnx_path,
+        tokenizer_path: None,
+        spec,
+    })
+    .ok()
+}
+
+fn init_compatible_chat_embedder(
+    cfg: &VaegisConfig,
+    rag_index: Option<&OfflineRagIndex>,
+) -> Option<Arc<OnnxEmbedder>> {
+    if !rag_has_neural_vectors(rag_index) {
+        return None;
+    }
+    let idx = rag_index?;
+    let emb = init_optional_embedder(cfg, None, Some(idx))?;
+    if emb.mode() == EmbedEngineMode::OnnxCpu
+        && emb.matches_snapshot(idx.embed_model_name(), idx.vector_dim())
+    {
+        Some(Arc::new(emb))
     } else {
         None
+    }
+}
+
+fn init_compatible_chat_reranker(
+    cfg: &VaegisConfig,
+    rag_index: Option<&OfflineRagIndex>,
+) -> Option<Arc<OnnxReranker>> {
+    let explicit_configured = cfg
+        .rerank_model
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !explicit_configured && !rag_has_neural_vectors(rag_index) {
+        return None;
+    }
+    init_optional_reranker(cfg, None).map(Arc::new)
+}
+
+fn create_symlink_safe_part_file(dest_dir: &Path, base_name: &str) -> Result<(PathBuf, File)> {
+    reject_symlink_path(dest_dir)?;
+    let pid = std::process::id();
+    for attempt in 0u32..32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = dest_dir.join(format!(".{base_name}.{pid}.{nanos}.{attempt}.part"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!(
+        "failed to create unique temporary part file for '{}' inside '{}'",
+        base_name,
+        dest_dir.display()
+    )
+}
+
+fn write_file_atomic_no_symlink(target: &Path, bytes: &[u8]) -> Result<()> {
+    reject_symlink_path(target)?;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    reject_symlink_path(parent)?;
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("vaegis.tmp");
+    let (tmp_path, mut tmp_file) = create_symlink_safe_part_file(parent, file_name)?;
+    let write_res = (|| -> io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.flush()?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = reject_symlink_path(target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KnowledgeStatusOutput {
+    snapshot_dir: Option<String>,
+    using_builtin_seed: bool,
+    doc_count: usize,
+    embed_model_manifest: Option<String>,
+    vector_dim: usize,
+    vector_count: usize,
+    graph_nodes: usize,
+    graph_edges: usize,
+    graph_kev_nodes: usize,
+    graph_vn_2026_nodes: usize,
+    local_embed_onnx_path: Option<String>,
+    local_rerank_onnx_path: Option<String>,
+    embedder_mode: String,
+    embedder_matches_snapshot: bool,
+    retrieval_mode: String,
+    vram_gb: f64,
+    net_tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KnowledgeBuildGraphOutput {
+    snapshot_dir: String,
+    graph_file: String,
+    format: String,
+    nodes: usize,
+    edges: usize,
+    doc_backed_nodes: usize,
+    kev_nodes: usize,
+    vn_2026_nodes: usize,
+    bytes: u64,
+    sha256: String,
+    elapsed_ms: f64,
+    manifest_updated: bool,
+    net_tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KnowledgeReembedOutput {
+    snapshot_dir: String,
+    docs_embedded: usize,
+    dim: usize,
+    embed_model: String,
+    embedder_mode: String,
+    elapsed_secs: f64,
+    docs_per_sec: f64,
+    vectors_bin_bytes: u64,
+    vectors_bin_sha256: String,
+    vectors_meta_bytes: u64,
+    vectors_meta_sha256: String,
+    manifest_updated: bool,
+    vram_gb: f64,
+    net_tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KnowledgeQueryOutput {
+    snapshot_dir: Option<String>,
+    query: String,
+    top_k: usize,
+    hops: u8,
+    mode: vaegis_core::RagRetrievalMode,
+    mode_label: String,
+    elapsed_ms: f64,
+    total_docs: usize,
+    graph_nodes: usize,
+    graph_edges: usize,
+    extracted_entities: Vec<String>,
+    seed_hits: Vec<vaegis_core::RagHit>,
+    graph_hits: Vec<vaegis_core::GraphRagHit>,
+    net_tx_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReembedJsonlDoc {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    content: String,
+}
+
+fn compose_reembed_text(title: &str, content: &str, max_chars: usize) -> String {
+    let t = title.trim();
+    let c = content.trim();
+    let mut out = String::with_capacity(max_chars.min(t.len().saturating_add(c.len()).saturating_add(2)));
+    let mut remaining = max_chars;
+    if !t.is_empty() {
+        for ch in t.chars().take(remaining) {
+            out.push(ch);
+            remaining = remaining.saturating_sub(1);
+        }
+    }
+    if !c.is_empty() && remaining > 1 {
+        if !out.is_empty() {
+            out.push('\n');
+            remaining = remaining.saturating_sub(1);
+        }
+        for ch in c.chars().take(remaining) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn count_jsonl_records_fast(path: &Path) -> Result<usize> {
+    reject_symlink_path(path)?;
+    let file = File::open(path)
+        .with_context(|| format!("failed to open '{}'", path.display()))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut count = 0usize;
+    let mut line = String::new();
+    while reader.read_line(&mut line)? > 0 {
+        if !line.trim().is_empty() {
+            count += 1;
+        }
+        line.clear();
+    }
+    Ok(count)
+}
+
+fn update_manifest_json_atomic<F>(snapshot_dir: &Path, mut updater: F) -> Result<bool>
+where
+    F: FnMut(&mut serde_json::Map<String, serde_json::Value>),
+{
+    let manifest_path = snapshot_dir.join("manifest.json");
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to modify symlink manifest.json at '{}'",
+                    manifest_path.display()
+                );
+            }
+            if !meta.is_file() {
+                return Ok(false);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+
+    let raw = fs::read(&manifest_path)
+        .with_context(|| format!("failed to read '{}'", manifest_path.display()))?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&raw)
+        .with_context(|| format!("failed to parse '{}'", manifest_path.display()))?;
+    let Some(obj) = doc.as_object_mut() else {
+        bail!(
+            "manifest.json at '{}' is not a JSON object",
+            manifest_path.display()
+        );
+    };
+    updater(obj);
+    let mut encoded = serde_json::to_vec_pretty(&doc)?;
+    encoded.push(b'\n');
+    write_file_atomic_no_symlink(&manifest_path, &encoded)?;
+    Ok(true)
+}
+
+fn build_graph_for_snapshot(snapshot_dir: &Path) -> Result<KnowledgeBuildGraphOutput> {
+    reject_symlink_path(snapshot_dir)?;
+    let jsonl_path = snapshot_dir.join("documents.jsonl");
+    reject_symlink_path(&jsonl_path)?;
+    if !jsonl_path.is_file() {
+        bail!(
+            "snapshot '{}' does not contain 'documents.jsonl'",
+            snapshot_dir.display()
+        );
+    }
+
+    let graph_path = snapshot_dir.join("graph_edges.bin");
+    reject_symlink_path(&graph_path)?;
+
+    let started = Instant::now();
+    let graph = SecurityKnowledgeGraph::build_from_documents_jsonl(
+        &jsonl_path,
+        &default_vn_compliance_docs(),
+    )
+    .map_err(|e| anyhow!("failed to build security knowledge graph: {e}"))?;
+    let sha256 = graph
+        .save_binary_csr(&graph_path)
+        .map_err(|e| anyhow!("failed to save '{}': {e}", graph_path.display()))?;
+    let bytes = fs::symlink_metadata(&graph_path)
+        .with_context(|| format!("failed to inspect '{}'", graph_path.display()))?
+        .len();
+    let elapsed_ms = round_ms(started.elapsed().as_secs_f64() * 1000.0);
+    let stats = graph.stats();
+
+    let manifest_updated = update_manifest_json_atomic(snapshot_dir, |obj| {
+        obj.insert(
+            "graph_rag".to_string(),
+            serde_json::json!({
+                "file": "graph_edges.bin",
+                "format": "VAEGGRF1",
+                "nodes": stats.node_count,
+                "edges": stats.edge_count,
+                "kev_nodes": stats.kev_nodes,
+                "vn_2026_nodes": stats.vn_2026_nodes,
+                "sha256": sha256,
+            }),
+        );
+        if let Some(files) = obj.get_mut("files").and_then(|v| v.as_object_mut()) {
+            files.insert(
+                "graph_edges.bin".to_string(),
+                serde_json::json!({
+                    "bytes": bytes,
+                    "sha256": sha256,
+                }),
+            );
+        }
+    })?;
+
+    Ok(KnowledgeBuildGraphOutput {
+        snapshot_dir: snapshot_dir.display().to_string(),
+        graph_file: graph_path.display().to_string(),
+        format: "VAEGGRF1".to_string(),
+        nodes: stats.node_count,
+        edges: stats.edge_count,
+        doc_backed_nodes: stats.doc_backed_nodes,
+        kev_nodes: stats.kev_nodes,
+        vn_2026_nodes: stats.vn_2026_nodes,
+        bytes,
+        sha256,
+        elapsed_ms,
+        manifest_updated,
+        net_tx_bytes: 0,
+    })
+}
+
+fn reembed_snapshot_with_embedder(
+    snapshot_dir: &Path,
+    embedder: &OnnxEmbedder,
+    batch_size: usize,
+    limit: Option<usize>,
+) -> Result<KnowledgeReembedOutput> {
+    const REEMBED_MAX_CHARS: usize = 1200;
+    const PROGRESS_INTERVAL_DOCS: usize = 2000;
+
+    reject_symlink_path(snapshot_dir)?;
+    let jsonl_path = snapshot_dir.join("documents.jsonl");
+    reject_symlink_path(&jsonl_path)?;
+    if !jsonl_path.is_file() {
+        bail!(
+            "snapshot '{}' does not contain 'documents.jsonl'",
+            snapshot_dir.display()
+        );
+    }
+
+    let vectors_bin_path = snapshot_dir.join("vectors_int8.bin");
+    let vectors_meta_path = snapshot_dir.join("vectors_meta.json");
+    let manifest_path = snapshot_dir.join("manifest.json");
+    reject_symlink_path(&vectors_bin_path)?;
+    reject_symlink_path(&vectors_meta_path)?;
+    reject_symlink_path(&manifest_path)?;
+
+    let eff_dim = embedder.dim();
+    if eff_dim == 0 {
+        bail!("embedding dimension must be > 0");
+    }
+    let eff_batch_size = batch_size.clamp(1, 512);
+    let total_records = count_jsonl_records_fast(&jsonl_path)?;
+    let target_total = match limit {
+        Some(cap) => total_records.min(cap),
+        None => total_records,
+    };
+
+    if target_total
+        .checked_mul(eff_dim)
+        .is_none_or(|bytes| bytes > MAX_VECTORS_INT8_BYTES)
+    {
+        bail!(
+            "reembed output ({target_total} docs x {eff_dim} dims) would exceed MAX_VECTORS_INT8_BYTES ({MAX_VECTORS_INT8_BYTES} bytes)"
+        );
+    }
+
+    let (tmp_part_path, mut part_file) =
+        create_symlink_safe_part_file(snapshot_dir, "vectors_int8.bin")?;
+
+    let started = Instant::now();
+    let stream_res = (|| -> Result<(usize, Vec<String>)> {
+        // Reserve 16-byte VAEGINT8 header (`magic` + `u32 count` + `u32 dim`).
+        part_file.write_all(VECTORS_INT8_MAGIC)?;
+        part_file.write_all(&0u32.to_le_bytes())?;
+        part_file.write_all(&(eff_dim as u32).to_le_bytes())?;
+
+        let file = File::open(&jsonl_path)
+            .with_context(|| format!("failed to open '{}'", jsonl_path.display()))?;
+        let reader = BufReader::with_capacity(256 * 1024, file);
+
+        let mut doc_ids: Vec<String> = Vec::with_capacity(target_total);
+        let mut batch_texts: Vec<String> = Vec::with_capacity(eff_batch_size);
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(eff_batch_size * eff_dim);
+        let mut docs_embedded = 0usize;
+        let mut last_progress_bucket = 0usize;
+
+        let flush_batch = |batch_texts: &mut Vec<String>,
+                           raw_buf: &mut Vec<u8>,
+                           part_file: &mut File,
+                           docs_embedded: &mut usize,
+                           last_progress_bucket: &mut usize|
+         -> Result<()> {
+            if batch_texts.is_empty() {
+                return Ok(());
+            }
+            let batch_refs: Vec<&str> = batch_texts.iter().map(String::as_str).collect();
+            let vecs = embedder
+                .embed_documents_int8_batch(&batch_refs)
+                .map_err(|e| anyhow!("batch embedding failed: {e}"))?;
+            if vecs.len() != batch_texts.len() {
+                bail!(
+                    "embedder returned {} vectors for {} inputs",
+                    vecs.len(),
+                    batch_texts.len()
+                );
+            }
+            raw_buf.clear();
+            for v in &vecs {
+                if v.len() != eff_dim {
+                    bail!(
+                        "embedder vector dimension mismatch: expected {eff_dim}, got {}",
+                        v.len()
+                    );
+                }
+                raw_buf.extend(v.iter().map(|&x| x as u8));
+            }
+            part_file.write_all(raw_buf)?;
+            *docs_embedded += vecs.len();
+            if (*docs_embedded)
+                .checked_mul(eff_dim)
+                .is_none_or(|bytes| bytes > MAX_VECTORS_INT8_BYTES)
+            {
+                bail!(
+                    "reembed payload exceeded MAX_VECTORS_INT8_BYTES ({MAX_VECTORS_INT8_BYTES} bytes)"
+                );
+            }
+            let bucket = *docs_embedded / PROGRESS_INTERVAL_DOCS;
+            if bucket > *last_progress_bucket {
+                let elapsed_s = started.elapsed().as_secs_f64().max(1e-6);
+                let rate = (*docs_embedded as f64) / elapsed_s;
+                let rem = target_total.saturating_sub(*docs_embedded);
+                let eta_s = if rate > 0.0 { (rem as f64) / rate } else { 0.0 };
+                eprintln!(
+                    "  [REEMBED] {}/{target_total} docs ({rate:.1} docs/s, elapsed {elapsed_s:.1}s, ETA {eta_s:.1}s)",
+                    *docs_embedded
+                );
+                *last_progress_bucket = bucket;
+            }
+            batch_texts.clear();
+            Ok(())
+        };
+
+        for (line_idx, line_res) in reader.lines().enumerate() {
+            if let Some(cap) = limit {
+                if doc_ids.len() >= cap {
+                    break;
+                }
+            }
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: ReembedJsonlDoc = serde_json::from_str(trimmed).with_context(|| {
+                format!(
+                    "invalid JSONL record at {}:{}",
+                    jsonl_path.display(),
+                    line_idx + 1
+                )
+            })?;
+            let doc_id = parsed.id.trim().to_string();
+            if doc_id.is_empty() {
+                continue;
+            }
+            let text = compose_reembed_text(&parsed.title, &parsed.content, REEMBED_MAX_CHARS);
+            doc_ids.push(doc_id);
+            batch_texts.push(text);
+            if batch_texts.len() >= eff_batch_size {
+                flush_batch(
+                    &mut batch_texts,
+                    &mut raw_buf,
+                    &mut part_file,
+                    &mut docs_embedded,
+                    &mut last_progress_bucket,
+                )?;
+            }
+        }
+
+        flush_batch(
+            &mut batch_texts,
+            &mut raw_buf,
+            &mut part_file,
+            &mut docs_embedded,
+            &mut last_progress_bucket,
+        )?;
+
+        if docs_embedded != doc_ids.len() {
+            bail!(
+                "internal count mismatch: embedded {docs_embedded} vectors for {} doc_ids",
+                doc_ids.len()
+            );
+        }
+        if docs_embedded > u32::MAX as usize {
+            bail!("embedded document count {docs_embedded} exceeds u32::MAX");
+        }
+
+        // Patch exact record count & dimension in the 16-byte VAEGINT8 header before fsync + rename.
+        part_file.seek(SeekFrom::Start(8))?;
+        part_file.write_all(&(docs_embedded as u32).to_le_bytes())?;
+        part_file.write_all(&(eff_dim as u32).to_le_bytes())?;
+        part_file.flush()?;
+        part_file.sync_all()?;
+
+        Ok((docs_embedded, doc_ids))
+    })();
+
+    drop(part_file);
+
+    let (docs_embedded, doc_ids) = match stream_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_part_path);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = reject_symlink_path(&vectors_bin_path) {
+        let _ = fs::remove_file(&tmp_part_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_part_path, &vectors_bin_path) {
+        let _ = fs::remove_file(&tmp_part_path);
+        return Err(err.into());
+    }
+
+    let (vectors_bin_sha256, vectors_bin_bytes) = compute_file_sha256(&vectors_bin_path)?;
+    let embed_model_id = embedder.spec().model_id.clone();
+
+    let meta_json = serde_json::json!({
+        "doc_ids": doc_ids,
+        "embed_model": embed_model_id,
+        "dim": eff_dim,
+        "num_docs": docs_embedded,
+        "vectors_bin_sha256": vectors_bin_sha256,
+    });
+    let mut meta_bytes = serde_json::to_vec_pretty(&meta_json)?;
+    meta_bytes.push(b'\n');
+    write_file_atomic_no_symlink(&vectors_meta_path, &meta_bytes)?;
+    let (vectors_meta_sha256, vectors_meta_bytes) = compute_file_sha256(&vectors_meta_path)?;
+
+    let manifest_updated = update_manifest_json_atomic(snapshot_dir, |obj| {
+        obj.insert(
+            "embed_model".to_string(),
+            serde_json::Value::String(embed_model_id.clone()),
+        );
+        obj.insert("vector_dim".to_string(), serde_json::json!(eff_dim));
+        let files_entry = obj
+            .entry("files".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !files_entry.is_object() {
+            *files_entry = serde_json::json!({});
+        }
+        if let Some(files) = files_entry.as_object_mut() {
+            files.insert(
+                "vectors_int8.bin".to_string(),
+                serde_json::json!({
+                    "bytes": vectors_bin_bytes,
+                    "sha256": vectors_bin_sha256,
+                }),
+            );
+            files.insert(
+                "vectors_meta.json".to_string(),
+                serde_json::json!({
+                    "bytes": vectors_meta_bytes,
+                    "sha256": vectors_meta_sha256,
+                }),
+            );
+        }
+    })?;
+
+    let elapsed_raw = started.elapsed().as_secs_f64();
+    let elapsed_secs = (elapsed_raw * 100.0).round() / 100.0;
+    let docs_per_sec = if elapsed_raw > 0.0 {
+        (((docs_embedded as f64) / elapsed_raw) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    Ok(KnowledgeReembedOutput {
+        snapshot_dir: snapshot_dir.display().to_string(),
+        docs_embedded,
+        dim: eff_dim,
+        embed_model: embed_model_id,
+        embedder_mode: embedder.mode().short_label().to_string(),
+        elapsed_secs,
+        docs_per_sec,
+        vectors_bin_bytes,
+        vectors_bin_sha256,
+        vectors_meta_bytes,
+        vectors_meta_sha256,
+        manifest_updated,
+        vram_gb: 0.0,
+        net_tx_bytes: 0,
+    })
+}
+
+fn print_knowledge_status_human(out: &KnowledgeStatusOutput) {
+    println!("VAEGIS // OFFLINE KNOWLEDGE BASE STATUS [0 GB VRAM | NET TX: 0 B]");
+    println!(
+        "Snapshot Dir    : {}",
+        out.snapshot_dir
+            .as_deref()
+            .unwrap_or("(built-in VN 2026 / MITRE / CWE seed)")
+    );
+    println!("Retrieval Mode  : {}", out.retrieval_mode);
+    println!("Documents       : {}", out.doc_count);
+    println!(
+        "Vectors (INT8)  : {} vectors x {}D (manifest embed_model: {})",
+        out.vector_count,
+        out.vector_dim,
+        out.embed_model_manifest.as_deref().unwrap_or("none")
+    );
+    println!(
+        "Knowledge Graph : {} nodes | {} edges | {} KEV | {} VN-2026 laws",
+        out.graph_nodes, out.graph_edges, out.graph_kev_nodes, out.graph_vn_2026_nodes
+    );
+    println!(
+        "Local Embedder  : {} (matches_snapshot={})",
+        out.embedder_mode, out.embedder_matches_snapshot
+    );
+    println!(
+        "Embed ONNX Path : {}",
+        out.local_embed_onnx_path.as_deref().unwrap_or("not found")
+    );
+    println!(
+        "Rerank ONNX Path: {}",
+        out.local_rerank_onnx_path.as_deref().unwrap_or("not found")
+    );
+    println!("Network Egress  : {} B", out.net_tx_bytes);
+}
+
+fn print_knowledge_build_graph_human(out: &KnowledgeBuildGraphOutput) {
+    println!("VAEGIS // KNOWLEDGE GRAPH BUILD COMPLETE [VAEGGRF1 CSR | NET TX: 0 B]");
+    println!("Snapshot Dir    : {}", out.snapshot_dir);
+    println!("Graph File      : {} ({})", out.graph_file, format_bytes_human(out.bytes));
+    println!(
+        "Graph Stats     : {} nodes ({} doc-backed) | {} edges | {} KEV | {} VN-2026",
+        out.nodes, out.doc_backed_nodes, out.edges, out.kev_nodes, out.vn_2026_nodes
+    );
+    println!("Elapsed         : {:.2} ms", out.elapsed_ms);
+    println!("SHA-256         : {}", out.sha256);
+    println!("Manifest Update : {}", out.manifest_updated);
+}
+
+fn print_knowledge_reembed_human(out: &KnowledgeReembedOutput) {
+    println!("VAEGIS // SNAPSHOT RE-EMBED COMPLETE [CPU ONNX | 0 GB VRAM | NET TX: 0 B]");
+    println!("Snapshot Dir    : {}", out.snapshot_dir);
+    println!("Embed Model     : {} ({})", out.embed_model, out.embedder_mode);
+    println!(
+        "Embedded        : {} docs x {}D in {:.2}s ({:.1} docs/s)",
+        out.docs_embedded, out.dim, out.elapsed_secs, out.docs_per_sec
+    );
+    println!(
+        "vectors_int8.bin: {} (sha256: {})",
+        format_bytes_human(out.vectors_bin_bytes),
+        out.vectors_bin_sha256
+    );
+    println!(
+        "vectors_meta    : {} (sha256: {})",
+        format_bytes_human(out.vectors_meta_bytes),
+        out.vectors_meta_sha256
+    );
+    println!("Manifest Update : {}", out.manifest_updated);
+}
+
+fn print_knowledge_query_human(out: &KnowledgeQueryOutput) {
+    println!("VAEGIS // OFFLINE KNOWLEDGE QUERY [AIR-GAPPED | NET TX: 0 B]");
+    println!(
+        "Snapshot        : {}",
+        out.snapshot_dir
+            .as_deref()
+            .unwrap_or("(built-in VN 2026 / MITRE / CWE seed)")
+    );
+    println!(
+        "Retrieval Mode  : {} | Elapsed: {:.2} ms | Docs: {} | Graph: {} nodes / {} edges",
+        out.mode_label, out.elapsed_ms, out.total_docs, out.graph_nodes, out.graph_edges
+    );
+    println!(
+        "Entities        : {}",
+        if out.extracted_entities.is_empty() {
+            "(none)".to_string()
+        } else {
+            out.extracted_entities.join(", ")
+        }
+    );
+
+    println!(
+        "\n--- Seed Hits (BM25 + Dense Vector RRF) [{}] ---",
+        out.seed_hits.len()
+    );
+    if out.seed_hits.is_empty() {
+        println!("  (no seed hits)");
+    } else {
+        for (idx, hit) in out.seed_hits.iter().enumerate() {
+            println!(
+                "  {}. [{}] ({} | {}) rrf={:.4} bm25={:.2} vec={:.3}",
+                idx + 1,
+                hit.id,
+                hit.category,
+                hit.source,
+                hit.rrf_score,
+                hit.bm25_score,
+                hit.vector_score
+            );
+            println!("     Title  : {}", hit.title);
+            println!("     Snippet: {}", hit.snippet);
+        }
+    }
+
+    println!(
+        "\n--- GraphRAG Expanded Relations (1-2 Hop) [{}] ---",
+        out.graph_hits.len()
+    );
+    if out.graph_hits.is_empty() {
+        println!("  (no graph expansions)");
+    } else {
+        for (idx, gh) in out.graph_hits.iter().enumerate() {
+            let kev_badge = if gh.is_kev { " [KEV]" } else { "" };
+            println!(
+                "  {}. [{}]{kev_badge} [{}-HOP | {} | score={:.2}] ({})",
+                idx + 1,
+                gh.doc_id,
+                gh.hop,
+                gh.relation,
+                gh.score,
+                gh.category
+            );
+            println!("     Path   : {}", gh.hop_path);
+            println!("     Title  : {}", gh.title);
+            println!("     Snippet: {}", gh.snippet);
+        }
     }
 }
 
@@ -2538,6 +3486,8 @@ struct ChatCliJsonOutput {
     assistant_reply: String,
     guard: ChatGuardSummary,
     rag_citations: Vec<ChatRagCitation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rag_mode: Option<String>,
     metrics: ChatTurnMetrics,
     ram_only: bool,
     net_tx_bytes: u64,
@@ -2634,8 +3584,38 @@ fn format_chat_rag_footer(citations: &[ChatRagCitation]) -> Option<String> {
     if citations.is_empty() {
         return None;
     }
-    let ids: Vec<&str> = citations.iter().map(|c| c.id.as_str()).collect();
-    Some(format!("[RAG Citations: {}]", ids.join(", ")))
+    let items: Vec<String> = citations
+        .iter()
+        .map(|c| {
+            let kev = if c.is_kev { " [KEV]" } else { "" };
+            if c.hop > 0 {
+                format!("{}{kev} [GRAPH {}-HOP]", c.id, c.hop)
+            } else {
+                format!("{}{kev}", c.id)
+            }
+        })
+        .collect();
+    Some(format!("[RAG Citations: {}]", items.join(", ")))
+}
+
+fn format_chat_rag_status(
+    rag_enabled: bool,
+    rag_index: Option<&OfflineRagIndex>,
+    has_live_embedder: bool,
+) -> String {
+    let doc_count = rag_index.map(|r| r.doc_count()).unwrap_or(0);
+    let graph_edges = rag_index
+        .and_then(|r| r.graph())
+        .map(|g| g.edge_count())
+        .unwrap_or(0);
+    let mode_label = if rag_enabled {
+        rag_index
+            .map(|r| r.status_label(has_live_embedder))
+            .unwrap_or_else(|| "ON".to_string())
+    } else {
+        "OFF".to_string()
+    };
+    format!("{mode_label} ({doc_count} docs, {graph_edges} graph edges)")
 }
 
 fn build_chat_json_output(
@@ -2653,6 +3633,7 @@ fn build_chat_json_output(
         assistant_reply: result.assistant_reply,
         guard: result.guard,
         rag_citations: result.rag_citations,
+        rag_mode: result.rag_mode,
         metrics: result.metrics,
         ram_only: true,
         net_tx_bytes: 0,
@@ -2782,12 +3763,14 @@ fn execute_one_shot_chat_sync<W: Write, E: Write>(
     )?;
 
     let mut printed_any = false;
-    let result = stream_guarded_chat_turn(
+    let result = stream_guarded_chat_turn_with_models(
         session,
         &user_prompt,
         options,
         guard_engine,
         rag_index,
+        None,
+        None,
         cancel_flag,
         |chunk| {
             if !json_mode && !chunk.delta.is_empty() {
@@ -2860,24 +3843,29 @@ async fn ensure_auto_llm_for_chat(
     Ok((launch.output.endpoint, cleanup_guard))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_cancellable_chat_turn(
     mut session: EphemeralChatSession,
     prompt: String,
     options: ChatTurnOptions,
     guard_engine: Option<Arc<AiGuardEngine>>,
     rag_index: Option<Arc<OfflineRagIndex>>,
+    embedder: Option<Arc<OnnxEmbedder>>,
+    reranker: Option<Arc<OnnxReranker>>,
     stream_to_stdout: bool,
 ) -> Result<(EphemeralChatSession, std::result::Result<ChatTurnResult, String>, bool)> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_worker = Arc::clone(&cancel_flag);
     let mut handle = tokio::task::spawn_blocking(move || {
         let mut printed_any = false;
-        let res = stream_guarded_chat_turn(
+        let res = stream_guarded_chat_turn_with_models(
             &mut session,
             &prompt,
             &options,
             guard_engine.as_deref(),
             rag_index.as_deref(),
+            embedder.as_deref(),
+            reranker.as_deref(),
             &cancel_worker,
             |chunk| {
                 if stream_to_stdout && !chunk.delta.is_empty() {
@@ -2926,6 +3914,7 @@ fn handle_chat_slash_command<W: Write>(
     options: &mut ChatTurnOptions,
     rag_index: &mut Option<Arc<OfflineRagIndex>>,
     snapshot_dir: Option<&Path>,
+    has_live_embedder: bool,
     endpoint: &str,
     profile: InferencePerfProfile,
     guard_label: &str,
@@ -2986,13 +3975,12 @@ fn handle_chat_slash_command<W: Write>(
                 if enabled && rag_index.is_none() {
                     *rag_index = init_chat_rag_index(snapshot_dir).map(Arc::new);
                 }
-                let docs = rag_index.as_ref().map(|r| r.doc_count()).unwrap_or(0);
-                writeln!(
-                    writer,
-                    "[RAG: {} ({} offline docs)]",
-                    if options.use_rag { "ON" } else { "OFF" },
-                    docs
-                )?;
+                let rag_summary = format_chat_rag_status(
+                    options.use_rag,
+                    rag_index.as_deref(),
+                    has_live_embedder,
+                );
+                writeln!(writer, "[RAG: {rag_summary}]")?;
             } else {
                 writeln!(
                     writer,
@@ -3082,7 +4070,11 @@ fn handle_chat_slash_command<W: Write>(
                 "OFFLINE".to_string()
             };
             let usage = session.current_context_usage();
-            let rag_docs = rag_index.as_ref().map(|r| r.doc_count()).unwrap_or(0);
+            let rag_summary = format_chat_rag_status(
+                options.use_rag,
+                rag_index.as_deref(),
+                has_live_embedder,
+            );
             writeln!(writer, "Endpoint : {endpoint} [{ep_state}]")?;
             writeln!(
                 writer,
@@ -3095,8 +4087,7 @@ fn handle_chat_slash_command<W: Write>(
             )?;
             writeln!(
                 writer,
-                "Pipeline : Guard={guard_label} | RAG={} ({rag_docs} docs) | Redact={} | Strict={}",
-                if options.use_rag { "ON" } else { "OFF" },
+                "Pipeline : Guard={guard_label} | RAG: {rag_summary} | Redact={} | Strict={}",
                 if options.redact_secrets { "ON" } else { "OFF" },
                 if options.strict_guard { "ON" } else { "OFF" },
             )?;
@@ -3123,8 +4114,7 @@ fn print_chat_repl_banner(
     profile: InferencePerfProfile,
     session: &EphemeralChatSession,
     guard_label: &str,
-    rag_enabled: bool,
-    rag_doc_count: usize,
+    rag_summary: &str,
     redact_enabled: bool,
     strict_guard: bool,
     auto_llm: bool,
@@ -3139,10 +4129,9 @@ fn print_chat_repl_banner(
     };
     println!("VAEGIS // AIR-GAPPED SECURITY CHAT [RAM-ONLY | NET TX: 0 B | DOMAIN-LOCKED]");
     println!(
-        "Endpoint: {endpoint} [{ep_status}] | Profile: {} (CTX {}) | Guard: {guard_label} | RAG: {} ({rag_doc_count} docs) | Redact: {} | Strict: {}",
+        "Endpoint: {endpoint} [{ep_status}] | Profile: {} (CTX {}) | Guard: {guard_label} | RAG: {rag_summary} | Redact: {} | Strict: {}",
         profile.as_str(),
         session.context_limit_tokens(),
-        if rag_enabled { "ON" } else { "OFF" },
         if redact_enabled { "ON" } else { "OFF" },
         if strict_guard { "ON" } else { "OFF" },
     );
@@ -3163,20 +4152,27 @@ async fn run_chat_repl(
     mut options: ChatTurnOptions,
     guard_engine: Arc<AiGuardEngine>,
     mut rag_index: Option<Arc<OfflineRagIndex>>,
+    mut embedder: Option<Arc<OnnxEmbedder>>,
+    mut reranker: Option<Arc<OnnxReranker>>,
+    eff_cfg: VaegisConfig,
     snapshot_dir: Option<PathBuf>,
     endpoint: String,
     profile: InferencePerfProfile,
     auto_llm: bool,
 ) -> Result<u8> {
     let guard_label = guard_engine.mode().short_label().to_string();
-    let rag_docs = rag_index.as_ref().map(|r| r.doc_count()).unwrap_or(0);
+    let has_live_embedder = embedder.is_some();
+    let rag_summary = format_chat_rag_status(
+        options.use_rag,
+        rag_index.as_deref(),
+        has_live_embedder,
+    );
     print_chat_repl_banner(
         &endpoint,
         profile,
         &session,
         &guard_label,
-        options.use_rag,
-        rag_docs,
+        &rag_summary,
         options.redact_secrets,
         options.strict_guard,
         auto_llm,
@@ -3244,17 +4240,25 @@ async fn run_chat_repl(
             continue;
         }
         if trimmed.starts_with('/') {
-            match handle_chat_slash_command(
+            let outcome = handle_chat_slash_command(
                 trimmed,
                 &mut session,
                 &mut options,
                 &mut rag_index,
                 snapshot_dir.as_deref(),
+                embedder.is_some(),
                 &endpoint,
                 profile,
                 &guard_label,
                 &mut stdout,
-            )? {
+            )?;
+            if options.use_rag && embedder.is_none() && rag_has_neural_vectors(rag_index.as_deref()) {
+                embedder = init_compatible_chat_embedder(&eff_cfg, rag_index.as_deref());
+            }
+            if options.use_rag && reranker.is_none() {
+                reranker = init_compatible_chat_reranker(&eff_cfg, rag_index.as_deref());
+            }
+            match outcome {
                 ChatReplCommandOutcome::Continue => continue,
                 ChatReplCommandOutcome::Exit => break,
             }
@@ -3266,6 +4270,8 @@ async fn run_chat_repl(
             options.clone(),
             Some(Arc::clone(&guard_engine)),
             rag_index.clone(),
+            embedder.clone(),
+            reranker.clone(),
             true,
         )
         .await?;
@@ -7049,9 +8055,19 @@ async fn run_cli() -> Result<u8> {
                 eff_cfg.guard_threshold,
             )?);
 
-            let snapshot_dir = resolve_snapshot_dir(None, &paths.snapshot_dir);
+            let snapshot_dir = resolve_snapshot_dir(None, eff_cfg, &paths.snapshot_dir);
             let rag_index = if !no_rag {
                 init_chat_rag_index(snapshot_dir.as_deref()).map(Arc::new)
+            } else {
+                None
+            };
+            let embedder = if !no_rag {
+                init_compatible_chat_embedder(eff_cfg, rag_index.as_deref())
+            } else {
+                None
+            };
+            let reranker = if !no_rag {
+                init_compatible_chat_reranker(eff_cfg, rag_index.as_deref())
             } else {
                 None
             };
@@ -7100,6 +8116,9 @@ async fn run_cli() -> Result<u8> {
                     options,
                     guard_engine,
                     rag_index,
+                    embedder,
+                    reranker,
+                    eff_cfg.clone(),
                     snapshot_dir,
                     eff_endpoint,
                     profile,
@@ -7120,6 +8139,8 @@ async fn run_cli() -> Result<u8> {
                     options,
                     Some(guard_engine),
                     rag_index,
+                    embedder,
+                    reranker,
                     !json,
                 )
                 .await?;
@@ -7662,8 +8683,10 @@ async fn run_cli() -> Result<u8> {
                     let mut session = EphemeralChatSession::new_for_profile(profile);
                     session.set_attached_context(attached, true);
 
-                    let snapshot_dir = resolve_snapshot_dir(None, &paths.snapshot_dir);
+                    let snapshot_dir = resolve_snapshot_dir(None, eff_cfg, &paths.snapshot_dir);
                     let rag_index = init_chat_rag_index(snapshot_dir.as_deref()).map(Arc::new);
+                    let embedder = init_compatible_chat_embedder(eff_cfg, rag_index.as_deref());
+                    let reranker = init_compatible_chat_reranker(eff_cfg, rag_index.as_deref());
                     let chat_opts = ChatTurnOptions {
                         endpoint: Some(eff_endpoint.clone()),
                         redact_secrets: true,
@@ -7683,6 +8706,8 @@ async fn run_cli() -> Result<u8> {
                         chat_opts,
                         Some(Arc::clone(&guard_engine)),
                         rag_index,
+                        embedder,
+                        reranker,
                         false,
                     )
                     .await?;
@@ -8713,7 +9738,7 @@ async fn run_cli() -> Result<u8> {
                 return Ok(if probe.reachable { EXIT_OK } else { EXIT_ERROR });
             }
 
-            let effective_snapshot = resolve_snapshot_dir(None, &paths.snapshot_dir);
+            let effective_snapshot = resolve_snapshot_dir(None, eff_cfg, &paths.snapshot_dir);
             let guard_model_path = resolve_effective_guard_model(model, eff_cfg, &eff_models_dir);
             let cfg = HarnessConfig {
                 ssh_target: ssh,
@@ -8807,7 +9832,7 @@ async fn run_cli() -> Result<u8> {
             let eff_ssh_known_hosts = ssh_known_hosts
                 .or_else(|| eff_cfg.ssh_known_hosts.as_deref().map(PathBuf::from));
 
-            let effective_snapshot = resolve_snapshot_dir(None, &paths.snapshot_dir);
+            let effective_snapshot = resolve_snapshot_dir(None, eff_cfg, &paths.snapshot_dir);
             let guard_model_path = resolve_effective_guard_model(model, eff_cfg, &eff_models_dir);
             let cfg = HarnessConfig {
                 ssh_target: ssh,
@@ -8945,9 +9970,13 @@ async fn run_cli() -> Result<u8> {
             // on TuiWorker right after the UI renders!
             let hw = vaegis_core::probe_hardware();
             let plan = select_profile(hw.vram_total_gb, hw.ram_total_gb, hw.accelerator.clone());
-            let effective_snapshot = resolve_snapshot_dir(snapshot, &paths.snapshot_dir);
-            let db_version = if effective_snapshot.is_some() {
-                "snapshot (offline)".to_string()
+            let effective_snapshot = resolve_snapshot_dir(snapshot, &eff_cfg, &paths.snapshot_dir);
+            let db_version = if let Some(ref snap_dir) = effective_snapshot {
+                snap_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| format!("{n} (offline)"))
+                    .unwrap_or_else(|| "snapshot (offline)".to_string())
             } else {
                 "builtin-vn-2026.12".to_string()
             };
@@ -9133,7 +10162,7 @@ async fn run_cli() -> Result<u8> {
                 }
             }
 
-            let effective_snapshot = resolve_snapshot_dir(snapshot, &paths.snapshot_dir);
+            let effective_snapshot = resolve_snapshot_dir(snapshot, eff_cfg, &paths.snapshot_dir);
             let guard_model_path = resolve_effective_guard_model(model, eff_cfg, &eff_models_dir);
 
             // Fail-fast on tampered ONNX/tokenizer hashes & report accurate Guard mode in banner.
@@ -9192,10 +10221,14 @@ async fn run_cli() -> Result<u8> {
             let loaded_cfg = load_effective_config(&user_cfg_path, cwd.as_deref())?;
             let eff_cfg = &loaded_cfg.config;
             let eff_models_dir = effective_models_dir(eff_cfg, &paths);
-            let effective_snapshot = resolve_snapshot_dir(snapshot, &paths.snapshot_dir);
+            let effective_snapshot = resolve_snapshot_dir(snapshot, eff_cfg, &paths.snapshot_dir);
             let guard_model_path = resolve_effective_guard_model(model, eff_cfg, &eff_models_dir);
+            let embed_model_path = resolve_effective_embed_model(None, eff_cfg, &eff_models_dir);
+            let rerank_model_path = resolve_effective_rerank_model(None, eff_cfg, &eff_models_dir);
             let mut server = mcp::McpServer::new(mcp::McpServerConfig {
                 guard_model_path,
+                embed_model_path,
+                rerank_model_path,
                 snapshot_dir: effective_snapshot,
                 audit_log_path: audit_path,
             })?;
@@ -9669,7 +10702,7 @@ async fn run_cli() -> Result<u8> {
 
             let eff_ssh_known_hosts = eff_cfg.ssh_known_hosts.as_deref().map(PathBuf::from);
             if let Some(ref ssh_target) = ssh {
-                let effective_snapshot = resolve_snapshot_dir(None, &paths.snapshot_dir);
+                let effective_snapshot = resolve_snapshot_dir(None, eff_cfg, &paths.snapshot_dir);
                 let guard_model_path =
                     resolve_effective_guard_model(None, eff_cfg, &eff_models_dir);
                 let cfg = HarnessConfig {
@@ -9754,7 +10787,7 @@ async fn run_cli() -> Result<u8> {
             let loaded_cfg = load_effective_config(&user_cfg_path, cwd.as_deref())?;
             let eff_cfg = &loaded_cfg.config;
             let eff_models_dir = effective_models_dir(eff_cfg, &paths);
-            let effective_snapshot = resolve_snapshot_dir(None, &paths.snapshot_dir);
+            let effective_snapshot = resolve_snapshot_dir(None, eff_cfg, &paths.snapshot_dir);
             let guard_model_path = resolve_effective_guard_model(model, eff_cfg, &eff_models_dir);
             demo::run_demo(&demo::DemoConfig {
                 tui,
@@ -9851,6 +10884,230 @@ async fn run_cli() -> Result<u8> {
             }
             Ok(EXIT_OK)
         }
+
+        Commands::Knowledge { action } => match action {
+            KnowledgeCommands::Status {
+                snapshot,
+                embed_model,
+                json,
+            } => {
+                validate_explicit_snapshot_dir(&snapshot)?;
+                let loaded_cfg = load_effective_config(&user_cfg_path, cwd.as_deref())?;
+                let eff_cfg = &loaded_cfg.config;
+                let eff_models_dir = effective_models_dir(eff_cfg, &paths);
+                let snapshot_dir = resolve_snapshot_dir(snapshot, eff_cfg, &paths.snapshot_dir);
+
+                let (rag_index, using_builtin_seed) = match snapshot_dir.as_deref() {
+                    Some(dir) => match OfflineRagIndex::open_or_build_from_snapshot(dir) {
+                        Ok(idx) => (idx, false),
+                        Err(err) => {
+                            eprintln!(
+                                "  [KNOWLEDGE WARN] failed to open snapshot '{}': {err}; falling back to built-in VN/MITRE/CWE seed",
+                                dir.display()
+                            );
+                            (
+                                OfflineRagIndex::build_in_ram(default_vn_compliance_docs())?,
+                                true,
+                            )
+                        }
+                    },
+                    None => (
+                        OfflineRagIndex::build_in_ram(default_vn_compliance_docs())?,
+                        true,
+                    ),
+                };
+
+                let local_embed_onnx =
+                    resolve_effective_embed_model(embed_model.as_deref(), eff_cfg, &eff_models_dir);
+                let local_rerank_onnx =
+                    resolve_effective_rerank_model(None, eff_cfg, &eff_models_dir);
+                let embedder =
+                    init_optional_embedder(eff_cfg, embed_model.as_deref(), Some(&rag_index));
+                let embedder_matches_snapshot = embedder.as_ref().is_some_and(|e| {
+                    e.mode() == EmbedEngineMode::OnnxCpu
+                        && e.matches_snapshot(rag_index.embed_model_name(), rag_index.vector_dim())
+                });
+                let embedder_mode = match embedder.as_ref() {
+                    Some(e) => e.mode().short_label().to_string(),
+                    None => "NONE (hash/bm25 fallback)".to_string(),
+                };
+                let gstats = rag_index.graph_stats();
+                let out = KnowledgeStatusOutput {
+                    snapshot_dir: rag_index
+                        .snapshot_dir()
+                        .map(|p| p.display().to_string())
+                        .or_else(|| snapshot_dir.as_ref().map(|p| p.display().to_string())),
+                    using_builtin_seed,
+                    doc_count: rag_index.doc_count(),
+                    embed_model_manifest: rag_index.embed_model_name().map(ToString::to_string),
+                    vector_dim: rag_index.vector_dim(),
+                    vector_count: rag_index.vector_count(),
+                    graph_nodes: gstats.as_ref().map(|g| g.node_count).unwrap_or(0),
+                    graph_edges: gstats.as_ref().map(|g| g.edge_count).unwrap_or(0),
+                    graph_kev_nodes: gstats.as_ref().map(|g| g.kev_nodes).unwrap_or(0),
+                    graph_vn_2026_nodes: gstats.as_ref().map(|g| g.vn_2026_nodes).unwrap_or(0),
+                    local_embed_onnx_path: local_embed_onnx.map(|p| p.display().to_string()),
+                    local_rerank_onnx_path: local_rerank_onnx.map(|p| p.display().to_string()),
+                    embedder_mode,
+                    embedder_matches_snapshot,
+                    retrieval_mode: rag_index.status_label(embedder_matches_snapshot),
+                    vram_gb: 0.0,
+                    net_tx_bytes: 0,
+                };
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    print_knowledge_status_human(&out);
+                }
+                Ok(EXIT_OK)
+            }
+
+            KnowledgeCommands::BuildGraph { snapshot, json } => {
+                validate_explicit_snapshot_dir(&snapshot)?;
+                let loaded_cfg = load_effective_config(&user_cfg_path, cwd.as_deref())?;
+                let eff_cfg = &loaded_cfg.config;
+                let snapshot_dir = resolve_snapshot_dir(snapshot, eff_cfg, &paths.snapshot_dir)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "no offline RAG snapshot found; pass --snapshot <DIR> or configure rag_snapshot_dir"
+                        )
+                    })?;
+
+                let out = build_graph_for_snapshot(&snapshot_dir)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    print_knowledge_build_graph_human(&out);
+                }
+                Ok(EXIT_OK)
+            }
+
+            KnowledgeCommands::Reembed {
+                snapshot,
+                embed_model,
+                dim,
+                batch_size,
+                limit,
+                json,
+            } => {
+                validate_explicit_snapshot_dir(&snapshot)?;
+                if dim == 0 {
+                    bail!("--dim must be > 0");
+                }
+                let loaded_cfg = load_effective_config(&user_cfg_path, cwd.as_deref())?;
+                let eff_cfg = &loaded_cfg.config;
+                let eff_models_dir = effective_models_dir(eff_cfg, &paths);
+                let snapshot_dir = resolve_snapshot_dir(snapshot, eff_cfg, &paths.snapshot_dir)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "no offline RAG snapshot found; pass --snapshot <DIR> or configure rag_snapshot_dir"
+                        )
+                    })?;
+
+                let onnx_path =
+                    resolve_effective_embed_model(embed_model.as_deref(), eff_cfg, &eff_models_dir)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "no local ONNX embedding model found; pass --embed-model <PATH> or place an ONNX embedding model under '{}'",
+                                eff_models_dir.display()
+                            )
+                        })?;
+
+                let spec =
+                    EmbeddingModelSpec::from_model_path_and_manifest(&onnx_path, None, Some(dim));
+                let embedder = OnnxEmbedder::load(OnnxEmbedderConfig {
+                    onnx_path: onnx_path.clone(),
+                    tokenizer_path: None,
+                    spec,
+                })
+                .map_err(|e| {
+                    anyhow!(
+                        "failed to load CPU ONNX embedding model '{}': {e}",
+                        onnx_path.display()
+                    )
+                })?;
+
+                let out =
+                    reembed_snapshot_with_embedder(&snapshot_dir, &embedder, batch_size, limit)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    print_knowledge_reembed_human(&out);
+                }
+                Ok(EXIT_OK)
+            }
+
+            KnowledgeCommands::Query {
+                query,
+                snapshot,
+                embed_model,
+                rerank,
+                rerank_model,
+                top_k,
+                hops,
+                json,
+            } => {
+                validate_explicit_snapshot_dir(&snapshot)?;
+                let loaded_cfg = load_effective_config(&user_cfg_path, cwd.as_deref())?;
+                let eff_cfg = &loaded_cfg.config;
+                let snapshot_dir = resolve_snapshot_dir(snapshot, eff_cfg, &paths.snapshot_dir);
+
+                let rag_index = match snapshot_dir.as_deref() {
+                    Some(dir) => OfflineRagIndex::open_or_build_from_snapshot(dir)?,
+                    None => OfflineRagIndex::build_in_ram(default_vn_compliance_docs())?,
+                };
+
+                let embedder = if embed_model.is_some() || rag_has_neural_vectors(Some(&rag_index))
+                {
+                    init_optional_embedder(eff_cfg, embed_model.as_deref(), Some(&rag_index))
+                } else {
+                    None
+                };
+
+                let reranker = if rerank || rerank_model.is_some() {
+                    init_optional_reranker(eff_cfg, rerank_model.as_deref())
+                } else {
+                    None
+                };
+
+                let eff_top_k = top_k.clamp(1, 50);
+                let eff_hops = hops.min(2);
+                let res = rag_index.query_hybrid_graph_with_reranker(
+                    &query,
+                    embedder.as_ref(),
+                    reranker.as_ref(),
+                    eff_top_k,
+                    eff_hops,
+                )?;
+
+                let out = KnowledgeQueryOutput {
+                    snapshot_dir: rag_index
+                        .snapshot_dir()
+                        .map(|p| p.display().to_string()),
+                    query,
+                    top_k: eff_top_k,
+                    hops: eff_hops,
+                    mode_label: res.mode_badge(),
+                    mode: res.mode,
+                    elapsed_ms: res.elapsed_ms,
+                    total_docs: res.total_docs,
+                    graph_nodes: res.graph_nodes,
+                    graph_edges: res.graph_edges,
+                    extracted_entities: res.extracted_entities,
+                    seed_hits: res.seed_hits,
+                    graph_hits: res.graph_hits,
+                    net_tx_bytes: 0,
+                };
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    print_knowledge_query_human(&out);
+                }
+                Ok(EXIT_OK)
+            }
+        },
 
         Commands::Completions { shell } => {
             print!("{}", generate_completions(shell));
@@ -10826,13 +12083,43 @@ mod tests {
 
     #[test]
     fn resolve_snapshot_dir_prefers_explicit_and_checks_existence() {
+        let dir = tempdir().unwrap();
+        let cfg = VaegisConfig::default();
         let explicit = Some(PathBuf::from("custom-snapshot"));
-        let missing = PathBuf::from("nonexistent-vaegis-snapshot-dir-for-test");
-        assert_eq!(resolve_snapshot_dir(explicit.clone(), &missing), explicit);
-        assert_eq!(resolve_snapshot_dir(None, &missing), None);
+        let missing = dir.path().join("nonexistent-vaegis-snapshot-dir-for-test");
+        assert_eq!(
+            resolve_snapshot_dir(explicit.clone(), &cfg, &missing),
+            explicit
+        );
+        assert_eq!(resolve_snapshot_dir(None, &cfg, &missing), None);
 
-        let existing = env::temp_dir();
-        assert_eq!(resolve_snapshot_dir(None, &existing), Some(existing));
+        // Empty directory without documents.jsonl or tantivy_index must NOT be returned.
+        let empty_dir = dir.path().join("empty_snapshots");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert_eq!(resolve_snapshot_dir(None, &cfg, &empty_dir), None);
+
+        // Valid snapshot nested inside container directory is discovered automatically.
+        let valid_snap = empty_dir.join("cve_mitre_vn_v2026_12");
+        fs::create_dir_all(&valid_snap).unwrap();
+        fs::write(valid_snap.join("documents.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            resolve_snapshot_dir(None, &cfg, &empty_dir),
+            Some(valid_snap.clone())
+        );
+
+        // Configured models_dir/snapshots/<snap> is also discovered.
+        let vault_root = dir.path().join("vault");
+        let vault_snap = vault_root.join("snapshots").join("cve_mitre_vn_v2026_12");
+        fs::create_dir_all(&vault_snap).unwrap();
+        fs::write(vault_snap.join("documents.jsonl"), "{}\n").unwrap();
+        let cfg_with_models = VaegisConfig {
+            models_dir: Some(vault_root.to_string_lossy().into_owned()),
+            ..VaegisConfig::default()
+        };
+        assert_eq!(
+            resolve_snapshot_dir(None, &cfg_with_models, &missing),
+            Some(vault_snap)
+        );
     }
 
     #[test]
@@ -11491,6 +12778,7 @@ mod tests {
                 &mut options,
                 &mut rag_index,
                 None,
+                false,
                 DEFAULT_LOCAL_LLM_ENDPOINT,
                 InferencePerfProfile::Balanced,
                 "REGEX",
@@ -11507,6 +12795,7 @@ mod tests {
             &mut options,
             &mut rag_index,
             None,
+            false,
             DEFAULT_LOCAL_LLM_ENDPOINT,
             InferencePerfProfile::Balanced,
             "REGEX",
@@ -11523,6 +12812,7 @@ mod tests {
             &mut options,
             &mut rag_index,
             None,
+            false,
             DEFAULT_LOCAL_LLM_ENDPOINT,
             InferencePerfProfile::Balanced,
             "REGEX",
@@ -11537,6 +12827,7 @@ mod tests {
             &mut options,
             &mut rag_index,
             None,
+            false,
             DEFAULT_LOCAL_LLM_ENDPOINT,
             InferencePerfProfile::Balanced,
             "REGEX",
@@ -11552,6 +12843,7 @@ mod tests {
             &mut options,
             &mut rag_index,
             None,
+            false,
             DEFAULT_LOCAL_LLM_ENDPOINT,
             InferencePerfProfile::Balanced,
             "REGEX",
@@ -11568,6 +12860,7 @@ mod tests {
             &mut options,
             &mut rag_index,
             None,
+            false,
             DEFAULT_LOCAL_LLM_ENDPOINT,
             InferencePerfProfile::Balanced,
             "REGEX",
@@ -11584,24 +12877,30 @@ mod tests {
             &mut options,
             &mut rag_index,
             None,
+            false,
             DEFAULT_LOCAL_LLM_ENDPOINT,
             InferencePerfProfile::Balanced,
             "REGEX",
             &mut out,
         )
         .unwrap();
+        out.clear();
         handle_chat_slash_command(
             "/status",
             &mut session,
             &mut options,
             &mut rag_index,
             None,
+            false,
             DEFAULT_LOCAL_LLM_ENDPOINT,
             InferencePerfProfile::Balanced,
             "REGEX",
             &mut out,
         )
         .unwrap();
+        let status_text = String::from_utf8_lossy(&out);
+        assert!(status_text.contains("RAG: "));
+        assert!(status_text.contains("graph edges)"));
 
         // /exit returns Exit
         assert_eq!(
@@ -11611,6 +12910,7 @@ mod tests {
                 &mut options,
                 &mut rag_index,
                 None,
+                false,
                 DEFAULT_LOCAL_LLM_ENDPOINT,
                 InferencePerfProfile::Balanced,
                 "REGEX",
@@ -12111,5 +13411,282 @@ mod tests {
             false,
             InspectFailOn::L3
         ));
+    }
+
+    #[test]
+    fn cli_knowledge_parses_all_subcommands_and_flags() {
+        let parsed_status = Cli::try_parse_from([
+            "vaegis",
+            "knowledge",
+            "status",
+            "--snapshot",
+            "/tmp/snap",
+            "--embed-model",
+            "/tmp/embed.onnx",
+            "--json",
+        ])
+        .expect("parse knowledge status");
+        match parsed_status.command {
+            Commands::Knowledge {
+                action:
+                    KnowledgeCommands::Status {
+                        snapshot,
+                        embed_model,
+                        json,
+                    },
+            } => {
+                assert_eq!(snapshot, Some(PathBuf::from("/tmp/snap")));
+                assert_eq!(embed_model, Some(PathBuf::from("/tmp/embed.onnx")));
+                assert!(json);
+            }
+            other => panic!("expected Knowledge::Status, got {other:?}"),
+        }
+
+        let parsed_build_graph = Cli::try_parse_from([
+            "vaegis",
+            "knowledge",
+            "build-graph",
+            "--snapshot",
+            "/tmp/snap",
+            "--json",
+        ])
+        .expect("parse knowledge build-graph");
+        match parsed_build_graph.command {
+            Commands::Knowledge {
+                action: KnowledgeCommands::BuildGraph { snapshot, json },
+            } => {
+                assert_eq!(snapshot, Some(PathBuf::from("/tmp/snap")));
+                assert!(json);
+            }
+            other => panic!("expected Knowledge::BuildGraph, got {other:?}"),
+        }
+
+        let parsed_reembed_defaults =
+            Cli::try_parse_from(["vaegis", "knowledge", "reembed"]).expect("parse reembed defaults");
+        match parsed_reembed_defaults.command {
+            Commands::Knowledge {
+                action:
+                    KnowledgeCommands::Reembed {
+                        snapshot,
+                        embed_model,
+                        dim,
+                        batch_size,
+                        limit,
+                        json,
+                    },
+            } => {
+                assert!(snapshot.is_none());
+                assert!(embed_model.is_none());
+                assert_eq!(dim, 256);
+                assert_eq!(batch_size, 64);
+                assert!(limit.is_none());
+                assert!(!json);
+            }
+            other => panic!("expected Knowledge::Reembed, got {other:?}"),
+        }
+
+        let parsed_reembed_flags = Cli::try_parse_from([
+            "vaegis",
+            "knowledge",
+            "reembed",
+            "--snapshot",
+            "/tmp/snap",
+            "--embed-model",
+            "/tmp/arctic.onnx",
+            "--dim",
+            "384",
+            "--batch-size",
+            "32",
+            "--limit",
+            "500",
+            "--json",
+        ])
+        .expect("parse reembed flags");
+        match parsed_reembed_flags.command {
+            Commands::Knowledge {
+                action:
+                    KnowledgeCommands::Reembed {
+                        snapshot,
+                        embed_model,
+                        dim,
+                        batch_size,
+                        limit,
+                        json,
+                    },
+            } => {
+                assert_eq!(snapshot, Some(PathBuf::from("/tmp/snap")));
+                assert_eq!(embed_model, Some(PathBuf::from("/tmp/arctic.onnx")));
+                assert_eq!(dim, 384);
+                assert_eq!(batch_size, 32);
+                assert_eq!(limit, Some(500));
+                assert!(json);
+            }
+            other => panic!("expected Knowledge::Reembed, got {other:?}"),
+        }
+
+        let parsed_query = Cli::try_parse_from([
+            "vaegis",
+            "knowledge",
+            "query",
+            "CWE-89 SQL injection",
+            "--snapshot",
+            "/tmp/snap",
+            "--embed-model",
+            "/tmp/qwen3-embed.onnx",
+            "--rerank",
+            "--rerank-model",
+            "/tmp/qwen3-rerank.onnx",
+            "--top-k",
+            "8",
+            "--hops",
+            "1",
+            "--json",
+        ])
+        .expect("parse knowledge query");
+        match parsed_query.command {
+            Commands::Knowledge {
+                action:
+                    KnowledgeCommands::Query {
+                        query,
+                        snapshot,
+                        embed_model,
+                        rerank,
+                        rerank_model,
+                        top_k,
+                        hops,
+                        json,
+                    },
+            } => {
+                assert_eq!(query, "CWE-89 SQL injection");
+                assert_eq!(snapshot, Some(PathBuf::from("/tmp/snap")));
+                assert_eq!(embed_model, Some(PathBuf::from("/tmp/qwen3-embed.onnx")));
+                assert!(rerank);
+                assert_eq!(rerank_model, Some(PathBuf::from("/tmp/qwen3-rerank.onnx")));
+                assert_eq!(top_k, 8);
+                assert_eq!(hops, 1);
+                assert!(json);
+            }
+            other => panic!("expected Knowledge::Query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn knowledge_build_graph_and_reembed_roundtrip_and_chat_graph_footer() {
+        let dir = tempdir().unwrap();
+        let snap = dir.path().join("snap_test");
+        fs::create_dir_all(&snap).unwrap();
+
+        let docs = [
+            serde_json::json!({
+                "id": "CVE-2026-77001",
+                "title": "CVE-2026-77001 Remote SQL Injection in Payment API",
+                "source": "NVD Offline Snapshot",
+                "category": "cve_kev",
+                "tags": ["CWE-89", "cisa-kev"],
+                "content": "Unparameterized SQL query leads to remote database disclosure."
+            }),
+            serde_json::json!({
+                "id": "CWE-89",
+                "title": "CWE-89 SQL Injection",
+                "source": "MITRE CWE",
+                "category": "cwe",
+                "tags": ["CWE-89", "SQLI"],
+                "content": "Use parameterized prepared statements to neutralize SQL injection."
+            }),
+        ];
+        let jsonl_body = docs
+            .iter()
+            .map(|d| serde_json::to_string(d).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(snap.join("documents.jsonl"), format!("{jsonl_body}\n")).unwrap();
+        fs::write(
+            snap.join("manifest.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "snapshot_version": "test_v1",
+                "total_documents": 2,
+                "custom_keep_field": "preserve_me",
+                "files": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Build deterministic CSR graph and verify manifest.json preserves existing fields
+        let graph_out = build_graph_for_snapshot(&snap).unwrap();
+        assert_eq!(graph_out.format, "VAEGGRF1");
+        assert!(graph_out.nodes > 0);
+        assert!(graph_out.edges > 0);
+        assert!(graph_out.kev_nodes >= 1);
+        assert!(graph_out.vn_2026_nodes >= 6);
+        assert!(graph_out.manifest_updated);
+        assert_eq!(graph_out.net_tx_bytes, 0);
+        assert!(snap.join("graph_edges.bin").is_file());
+
+        // 2. Streaming reembed with patched VAEGINT8 header + atomic vectors_meta.json + manifest update
+        let fallback_embedder = OnnxEmbedder::fallback_hash(64);
+        let reembed_out =
+            reembed_snapshot_with_embedder(&snap, &fallback_embedder, 1, None).unwrap();
+        assert_eq!(reembed_out.docs_embedded, 2);
+        assert_eq!(reembed_out.dim, 64);
+        assert_eq!(reembed_out.embed_model, "deterministic-hash-64");
+        assert_eq!(reembed_out.vectors_bin_bytes, 16 + 2 * 64);
+        assert!(reembed_out.manifest_updated);
+        assert_eq!(reembed_out.net_tx_bytes, 0);
+
+        let manifest_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(snap.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest_val["custom_keep_field"], "preserve_me");
+        assert_eq!(manifest_val["embed_model"], "deterministic-hash-64");
+        assert_eq!(manifest_val["vector_dim"], 64);
+        assert_eq!(manifest_val["graph_rag"]["format"], "VAEGGRF1");
+        assert_eq!(
+            manifest_val["files"]["vectors_int8.bin"]["sha256"],
+            reembed_out.vectors_bin_sha256
+        );
+        assert_eq!(
+            manifest_val["files"]["vectors_meta.json"]["sha256"],
+            reembed_out.vectors_meta_sha256
+        );
+
+        // 3. Reopen snapshot via OfflineRagIndex and run unified Hybrid + GraphRAG query
+        let idx = OfflineRagIndex::open_or_build_from_snapshot(&snap).unwrap();
+        assert_eq!(idx.vector_count(), 2);
+        assert_eq!(idx.vector_dim(), 64);
+        assert!(idx.graph().is_some());
+        let qres = idx
+            .query_hybrid_graph("CVE-2026-77001 SQL injection", None, 3, 2)
+            .unwrap();
+        assert!(!qres.seed_hits.is_empty());
+        assert!(!qres.graph_hits.is_empty());
+
+        // 4. Verify chat citation footer surfaces [GRAPH <hop>-HOP] and [KEV] badges
+        let footer = format_chat_rag_footer(&[
+            ChatRagCitation {
+                id: "CVE-2026-77001".to_string(),
+                title: "SQLi".to_string(),
+                source: "NVD".to_string(),
+                score: 0.9,
+                snippet: "SQLi".to_string(),
+                hop: 0,
+                hop_path: None,
+                relation: None,
+                is_kev: true,
+            },
+            ChatRagCitation {
+                id: "VN-LUAT-ANM-116-2025".to_string(),
+                title: "Luat ANM".to_string(),
+                source: "VN".to_string(),
+                score: 0.8,
+                snippet: "Law".to_string(),
+                hop: 2,
+                hop_path: Some("CVE-2026-77001 -> CWE-89 -> VN-LUAT-ANM-116-2025".to_string()),
+                relation: Some("VN_LAW_COVERS_CWE".to_string()),
+                is_kev: false,
+            },
+        ])
+        .unwrap();
+        assert!(footer.contains("CVE-2026-77001 [KEV]"));
+        assert!(footer.contains("VN-LUAT-ANM-116-2025 [GRAPH 2-HOP]"));
     }
 }

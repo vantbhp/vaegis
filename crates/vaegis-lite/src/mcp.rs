@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use vaegis_core::{
     append_audit_entry, audit_dependencies, audit_iac_directory, audit_mcp_and_agent_configs,
-    default_platform_paths, default_vn_compliance_docs, render_exposure_graph_markdown,
-    run_harness, sha256_hex, AiGuardConfig, AiGuardEngine, AuditEventInput, DeterministicScanner,
-    ExposureGraphBuilder, HarnessConfig, OfflineRagIndex, ScanOptions, SecretRedactor, Tier,
+    default_platform_paths, default_vn_compliance_docs, discover_best_rag_snapshot,
+    render_exposure_graph_markdown, run_harness, sha256_hex, AiGuardConfig, AiGuardEngine,
+    AuditEventInput, DeterministicScanner, EmbedEngineMode, EmbeddingModelSpec,
+    ExposureGraphBuilder, HarnessConfig, OfflineRagIndex, OnnxEmbedder, OnnxEmbedderConfig,
+    OnnxReranker, OnnxRerankerConfig, RerankEngineMode, ScanOptions, SecretRedactor, Tier,
     DEFAULT_TOP_K_CHOKE_POINTS, PINNED_GUARD_ONNX_SHA256, PINNED_GUARD_TOKENIZER_SHA256,
 };
 
@@ -18,6 +20,8 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 #[derive(Debug, Clone)]
 pub struct McpServerConfig {
     pub guard_model_path: Option<PathBuf>,
+    pub embed_model_path: Option<PathBuf>,
+    pub rerank_model_path: Option<PathBuf>,
     pub snapshot_dir: Option<PathBuf>,
     pub audit_log_path: PathBuf,
 }
@@ -57,13 +61,18 @@ pub struct McpServer {
     redactor: SecretRedactor,
     default_guard: Option<AiGuardEngine>,
     rag_index: Option<OfflineRagIndex>,
+    embedder: Option<OnnxEmbedder>,
+    reranker: Option<OnnxReranker>,
 }
 
 impl McpServer {
     pub fn new(config: McpServerConfig) -> Result<Self> {
         let default_guard = Some(build_guard_engine(config.guard_model_path.clone(), 0.65)?);
-        let rag_index = match &config.snapshot_dir {
-            Some(dir) if dir.is_dir() => match OfflineRagIndex::open_or_build_from_snapshot(dir) {
+        let resolved_snapshot = config.snapshot_dir.as_deref().and_then(|dir| {
+            discover_best_rag_snapshot(Some(dir), None, None, dir)
+        });
+        let rag_index = match resolved_snapshot {
+            Some(ref dir) => match OfflineRagIndex::open_or_build_from_snapshot(dir) {
                 Ok(idx) => Some(idx),
                 Err(err) => {
                     eprintln!(
@@ -73,8 +82,17 @@ impl McpServer {
                     Some(OfflineRagIndex::build_in_ram(default_vn_compliance_docs())?)
                 }
             },
-            _ => Some(OfflineRagIndex::build_in_ram(default_vn_compliance_docs())?),
+            None => Some(OfflineRagIndex::build_in_ram(default_vn_compliance_docs())?),
         };
+
+        let embedder = init_optional_mcp_embedder(
+            config.embed_model_path.as_deref(),
+            rag_index.as_ref(),
+        );
+        let reranker = init_optional_mcp_reranker(
+            config.rerank_model_path.as_deref(),
+            rag_index.as_ref(),
+        );
 
         Ok(Self {
             config,
@@ -82,6 +100,8 @@ impl McpServer {
             redactor: SecretRedactor::new(),
             default_guard,
             rag_index,
+            embedder,
+            reranker,
         })
     }
 
@@ -573,20 +593,50 @@ impl McpServer {
             .and_then(Value::as_u64)
             .unwrap_or(5)
             .clamp(1, 20) as usize;
+        let hops = args
+            .get("hops")
+            .and_then(Value::as_u64)
+            .unwrap_or(2)
+            .min(2) as u8;
+        let allow_rerank = args
+            .get("rerank")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         let idx = self
             .rag_index
             .as_ref()
             .ok_or_else(|| anyhow!("offline compliance RAG index is unavailable"))?;
-        let hits = idx.query(query, None, top_k)?;
+        let active_reranker = if allow_rerank {
+            self.reranker.as_ref()
+        } else {
+            None
+        };
+        let res = idx.query_hybrid_graph_with_reranker(
+            query,
+            self.embedder.as_ref(),
+            active_reranker,
+            top_k,
+            hops,
+        )?;
 
         Ok(json!({
             "air_gapped": true,
             "net_tx_bytes": 0,
             "query": query,
             "top_k": top_k,
-            "indexed_documents": idx.doc_count(),
-            "hits": hits,
+            "hops": hops,
+            "reranked": res.reranked,
+            "mode": res.mode,
+            "mode_label": res.mode_badge(),
+            "elapsed_ms": res.elapsed_ms,
+            "indexed_documents": res.total_docs,
+            "graph_nodes": res.graph_nodes,
+            "graph_edges": res.graph_edges,
+            "extracted_entities": res.extracted_entities,
+            "hits": res.seed_hits,
+            "seed_hits": res.seed_hits,
+            "graph_hits": res.graph_hits,
         }))
     }
 
@@ -683,6 +733,61 @@ impl McpServer {
             "report": report,
         }))
     }
+}
+
+fn init_optional_mcp_embedder(
+    embed_model_path: Option<&Path>,
+    rag_index: Option<&OfflineRagIndex>,
+) -> Option<OnnxEmbedder> {
+    let onnx_path = embed_model_path?;
+    let idx = rag_index?;
+    if idx.vector_count() == 0 || idx.vector_dim() == 0 {
+        return None;
+    }
+    let manifest_model = idx.embed_model_name()?;
+    let lower = manifest_model.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("hash") {
+        return None;
+    }
+    let spec = EmbeddingModelSpec::from_model_path_and_manifest(
+        onnx_path,
+        Some(manifest_model),
+        Some(idx.vector_dim()),
+    );
+    let embedder = OnnxEmbedder::load(OnnxEmbedderConfig {
+        onnx_path: onnx_path.to_path_buf(),
+        tokenizer_path: None,
+        spec,
+    })
+    .ok()?;
+    if embedder.mode() == EmbedEngineMode::OnnxCpu
+        && embedder.matches_snapshot(idx.embed_model_name(), idx.vector_dim())
+    {
+        Some(embedder)
+    } else {
+        None
+    }
+}
+
+fn init_optional_mcp_reranker(
+    rerank_model_path: Option<&Path>,
+    rag_index: Option<&OfflineRagIndex>,
+) -> Option<OnnxReranker> {
+    let onnx_path = rerank_model_path?;
+    let idx = rag_index?;
+    if idx.vector_count() == 0 || idx.vector_dim() == 0 {
+        return None;
+    }
+    let manifest_model = idx.embed_model_name()?;
+    let lower = manifest_model.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("hash") {
+        return None;
+    }
+    let reranker = OnnxReranker::load(OnnxRerankerConfig::qwen3_reranker_0_6b(
+        onnx_path.to_path_buf(),
+    ))
+    .ok()?;
+    (reranker.mode() == RerankEngineMode::OnnxCpu).then_some(reranker)
 }
 
 fn build_guard_engine(model_path: Option<PathBuf>, threshold: f32) -> Result<AiGuardEngine> {
@@ -816,7 +921,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "vaegis_search_compliance",
-            "description": "Search the air-gapped offline RAG corpus (2026 Vietnam cybersecurity/PDPL/AI laws, TT09/TT50 NHNN, MITRE ATT&CK, CWE, CVE-2026-15976) with 0 bytes network egress.",
+            "description": "Search the air-gapped offline Hybrid BM25 + INT8 Vector + 1-2 Hop GraphRAG security & compliance corpus (2026 Vietnam cybersecurity/PDPL/AI laws, TT09/TT50 NHNN, MITRE ATT&CK, CWE, CVE, CISA KEV) with 0 bytes network egress.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -828,7 +933,17 @@ fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 20,
-                        "description": "Maximum number of hits to return (default: 5)."
+                        "description": "Maximum number of seed hits to return (default: 5)."
+                    },
+                    "hops": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2,
+                        "description": "Maximum 1-2 hop GraphRAG relation expansion depth (0 disables graph expansion, default: 2)."
+                    },
+                    "rerank": {
+                        "type": "boolean",
+                        "description": "Apply local CPU ONNX cross-encoder reranking (Qwen3-Reranker-0.6B, 0 GB VRAM) when available (default: true)."
                     }
                 },
                 "required": ["query"],
@@ -891,6 +1006,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut server = McpServer::new(McpServerConfig {
             guard_model_path: None,
+            embed_model_path: None,
+            rerank_model_path: None,
             snapshot_dir: None,
             audit_log_path: dir.path().join("audit.jsonl"),
         })
@@ -955,6 +1072,8 @@ mod tests {
         let audit_path = dir.path().join("audit.jsonl");
         let mut server = McpServer::new(McpServerConfig {
             guard_model_path: None,
+            embed_model_path: None,
+            rerank_model_path: None,
             snapshot_dir: None,
             audit_log_path: audit_path.clone(),
         })
@@ -1050,6 +1169,8 @@ mod tests {
         let audit_path = dir.path().join("audit.jsonl");
         let mut server = McpServer::new(McpServerConfig {
             guard_model_path: None,
+            embed_model_path: None,
+            rerank_model_path: None,
             snapshot_dir: None,
             audit_log_path: audit_path.clone(),
         })
@@ -1106,6 +1227,8 @@ mod tests {
         let audit_path = dir.path().join("audit.jsonl");
         let mut server = McpServer::new(McpServerConfig {
             guard_model_path: None,
+            embed_model_path: None,
+            rerank_model_path: None,
             snapshot_dir: None,
             audit_log_path: audit_path,
         })
@@ -1187,6 +1310,8 @@ mod tests {
         let audit_path = dir.path().join("audit.jsonl");
         let mut server = McpServer::new(McpServerConfig {
             guard_model_path: None,
+            embed_model_path: None,
+            rerank_model_path: None,
             snapshot_dir: None,
             audit_log_path: audit_path.clone(),
         })
@@ -1225,5 +1350,110 @@ mod tests {
         let chain = verify_audit_chain(&audit_path).unwrap();
         assert!(chain.valid);
         assert_eq!(chain.total_entries, 1);
+    }
+
+    #[test]
+    fn mcp_search_compliance_returns_hybrid_seed_and_graph_relations_offline() {
+        let dir = tempdir().unwrap();
+        let container_dir = dir.path().join("snapshots");
+        let snap_dir = container_dir.join("cve_mitre_vn_v2026_12");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let sample_docs = [
+            serde_json::json!({
+                "id": "CVE-2026-88001",
+                "title": "CVE-2026-88001 SQL Injection in API Gateway",
+                "source": "NVD Offline Snapshot",
+                "category": "cve_kev",
+                "tags": ["CWE-89", "cisa-kev", "SQLI"],
+                "content": "Remote SQL injection vulnerability allowing unauthorized database query execution via unparameterized SQL input."
+            }),
+            serde_json::json!({
+                "id": "CWE-89",
+                "title": "CWE-89 Improper Neutralization of Special Elements used in an SQL Command",
+                "source": "MITRE CWE",
+                "category": "cwe",
+                "tags": ["CWE-89", "SQLI"],
+                "content": "SQL injection weakness remediated via parameterized prepared statements."
+            }),
+        ];
+        let jsonl_body = sample_docs
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(snap_dir.join("documents.jsonl"), format!("{jsonl_body}\n")).unwrap();
+
+        let mut server = McpServer::new(McpServerConfig {
+            guard_model_path: None,
+            embed_model_path: None,
+            rerank_model_path: None,
+            snapshot_dir: Some(container_dir),
+            audit_log_path: dir.path().join("audit.jsonl"),
+        })
+        .unwrap();
+
+        let responses = run_rpc_messages(
+            &mut server,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 50,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vaegis_search_compliance",
+                        "arguments": {
+                            "query": "CVE-2026-88001 SQL injection",
+                            "top_k": 3,
+                            "hops": 2
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 51,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vaegis_search_compliance",
+                        "arguments": {
+                            "query": "CVE-2026-88001 SQL injection",
+                            "top_k": 3,
+                            "hops": 0
+                        }
+                    }
+                }),
+            ],
+        );
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["result"]["isError"], false);
+        let with_graph = &responses[0]["result"]["structuredContent"];
+        assert_eq!(with_graph["air_gapped"], true);
+        assert_eq!(with_graph["net_tx_bytes"], 0);
+        assert_eq!(with_graph["hops"], 2);
+        assert_eq!(with_graph["reranked"], false);
+        assert!(with_graph["graph_edges"].as_u64().unwrap_or(0) > 0);
+        assert!(with_graph["mode_label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("GRAPH"));
+        let seed_hits = with_graph["seed_hits"].as_array().unwrap();
+        assert!(!seed_hits.is_empty());
+        assert_eq!(seed_hits, with_graph["hits"].as_array().unwrap());
+        let graph_hits = with_graph["graph_hits"].as_array().unwrap();
+        assert!(
+            !graph_hits.is_empty(),
+            "expected 1-2 hop GraphRAG relations (e.g. VN-LUAT-ANM-116-2025 / MITRE-T1190) for CVE-2026-88001 -> CWE-89"
+        );
+        assert!(graph_hits.iter().any(|g| {
+            let id = g["doc_id"].as_str().unwrap_or("");
+            id.starts_with("VN-") || id.starts_with("MITRE-") || id == "CWE-89"
+        }));
+
+        // hops=0 disables GraphRAG expansion while retaining seed hits
+        assert_eq!(responses[1]["result"]["isError"], false);
+        let no_graph = &responses[1]["result"]["structuredContent"];
+        assert_eq!(no_graph["hops"], 0);
+        assert!(no_graph["graph_hits"].as_array().unwrap().is_empty());
+        assert!(!no_graph["seed_hits"].as_array().unwrap().is_empty());
     }
 }

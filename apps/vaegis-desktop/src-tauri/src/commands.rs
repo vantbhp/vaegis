@@ -9381,8 +9381,13 @@ mod tests {
         out
     }
 
+    static LOG_FORENSICS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn log_forensics_analyze_gzip_slice_and_export_roundtrip() {
+        let _test_guard = LOG_FORENSICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let gz_path = dir.path().join("nginx_access.log.gz");
         let plain_path = dir.path().join("nginx_access.log");
@@ -9474,6 +9479,9 @@ mod tests {
 
     #[test]
     fn log_forensics_cancel_analysis_signals_active_flag() {
+        let _test_guard = LOG_FORENSICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let guard = ActiveLogCancelGuard::install("req-cancel-test".to_string());
         assert!(!guard.flag().load(Ordering::SeqCst));
 

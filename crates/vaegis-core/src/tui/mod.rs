@@ -188,6 +188,7 @@ pub fn run_interactive_tui(mut app: TuiApp) -> Result<()> {
                     redact_secrets: app.chat.redact_secrets,
                     use_rag: app.chat.use_rag,
                     strict_guard: app.chat.strict_guard,
+                    live_session_summary: app.build_chat_live_session_summary(),
                     ..ChatTurnOptions::default()
                 };
                 let dispatched = worker.send(WorkerCommand::SendChatTurn {
@@ -1281,6 +1282,7 @@ mod tests {
                 cpu_pct: 4.5,
                 mem_pct: 2.1,
                 rss_kb: 32768,
+                codesign_status: None,
             }],
             notes: Vec::new(),
         });

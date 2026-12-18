@@ -744,6 +744,7 @@ export interface HarnessProcessEntry {
   cpu_pct?: number;
   mem_pct?: number;
   rss_kb?: number;
+  codesign_status?: string | null;
 }
 
 export interface HarnessProcLineageResult {

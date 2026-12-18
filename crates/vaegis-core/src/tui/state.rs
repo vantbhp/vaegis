@@ -2990,6 +2990,42 @@ impl TuiApp {
         );
     }
 
+    /// Builds a compact, bounded live host & active alerts summary for automatic transient
+    /// injection into `[3:CHAT]` so VAegis-4B always sees current `1:LIVE` alerts even without `[A]`.
+    pub fn build_chat_live_session_summary(&self) -> Option<String> {
+        if let Some(ref report) = self.latest_harness_report {
+            return Some(crate::local_chat::format_harness_report_live_summary(report));
+        }
+        if self.live_items.is_empty() {
+            return None;
+        }
+        let mut out = format!(
+            "Host: localhost (1:LIVE)\nActive live alerts: {} (showing top {}):\n",
+            self.live_items.len(),
+            self.live_items.len().min(5)
+        );
+        for item in self.live_items.iter().take(5) {
+            let ev = item
+                .exact_quote
+                .as_deref()
+                .or_else(|| item.code_lines.first().map(String::as_str))
+                .unwrap_or(item.why_it_matters.as_str());
+            let line = format!(
+                "- [{}] {} | {} | {}\n",
+                item.severity,
+                item.id,
+                item.title.trim(),
+                ev.trim()
+            );
+            if out.len() + line.len() <= crate::local_chat::MAX_CHAT_LIVE_SUMMARY_BYTES {
+                out.push_str(&line);
+            } else {
+                break;
+            }
+        }
+        Some(out.trim_end().to_string())
+    }
+
     /// Attaches the currently selected `1:LIVE` or `2:STATIC` item as redacted security context,
     /// switches to `[3:CHAT]`, focuses the input bar, and pre-fills a concise starter prompt (`A`).
     pub fn ask_4b_about_selected_item(&mut self) {

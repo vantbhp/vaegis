@@ -85,11 +85,8 @@ const BENIGN_HIDDEN_DIR_SEGMENTS: &[&str] = &[
     "/.orbstack/",
     "/.docker/",
     "/.nix-profile/",
-    "/.pyenv/",
     "/.sdkman/",
-    "/.pyenv/",
     "/.cache/JetBrains/",
-    "/.pyenv/",
 ];
 
 #[derive(Debug, Error)]
@@ -214,6 +211,8 @@ pub struct ProcessEntry {
     pub mem_pct: f32,
     #[serde(default)]
     pub rss_kb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codesign_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1036,6 +1035,175 @@ pub fn test_ssh_connection(
 // Tool 1: proc_lineage (Local sysinfo + Remote SSH Read-Only)
 // ============================================================================
 
+/// Narrowly recognizes Apple macOS system asset graft paths under
+/// `/System/Volumes/Update/MobileAsset/.../.graft/...` where `.graft` is the sole hidden segment
+/// and no `..` traversal appears. Never permits `/.graft/` under user-writable locations (`/tmp`,
+/// `/Users`, etc.).
+fn is_benign_macos_system_graft(path: &str) -> bool {
+    if !path.starts_with("/System/Volumes/Update/MobileAsset/") || !path.contains("/.graft/") {
+        return false;
+    }
+    let mut saw_graft = false;
+    for seg in path.split('/') {
+        if seg == ".." {
+            return false;
+        }
+        if seg.starts_with('.') && seg.len() > 1 {
+            if seg == ".graft" {
+                saw_graft = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_graft
+}
+
+/// Parsed macOS `codesign` read-only provenance summary.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacOsCodeSignVerdict {
+    verify_ok: bool,
+    is_apple_platform_signed: bool,
+    summary: String,
+}
+
+/// Parses combined `codesign -dvvv` stderr + `--verify --no-strict` outcome into a compact
+/// single-line provenance badge for `ProcessEntry` and `HarnessFinding` evidence.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_codesign_output(dvvv_output: &str, verify_ok: bool) -> MacOsCodeSignVerdict {
+    let mut authorities: Vec<String> = Vec::new();
+    let mut team_id: Option<String> = None;
+    let mut platform_id: Option<String> = None;
+    let lower = dvvv_output.to_ascii_lowercase();
+
+    if lower.contains("code object is not signed at all") {
+        return MacOsCodeSignVerdict {
+            verify_ok: false,
+            is_apple_platform_signed: false,
+            summary: "unsigned".to_string(),
+        };
+    }
+
+    for line in dvvv_output.lines() {
+        let trimmed = line.trim();
+        if let Some(auth) = trimmed.strip_prefix("Authority=") {
+            let clean = auth.trim();
+            if !clean.is_empty() {
+                authorities.push(clean.to_string());
+            }
+        } else if let Some(tid) = trimmed.strip_prefix("TeamIdentifier=") {
+            let clean = tid.trim();
+            if !clean.is_empty() && !clean.eq_ignore_ascii_case("not set") {
+                team_id = Some(clean.to_string());
+            }
+        } else if let Some(pid) = trimmed.strip_prefix("Platform identifier=") {
+            let clean = pid.trim();
+            if !clean.is_empty() {
+                platform_id = Some(clean.to_string());
+            }
+        }
+    }
+
+    let has_apple_root = authorities.iter().any(|a| a == "Apple Root CA");
+    let has_apple_os_signer = authorities.iter().any(|a| {
+        a == "macOS Software Signing"
+            || a == "Software Signing"
+            || a == "Apple Code Signing Certification Authority"
+    });
+    let is_apple_platform_signed = verify_ok && has_apple_root && has_apple_os_signer;
+
+    let summary = if is_apple_platform_signed {
+        let leaf = authorities
+            .first()
+            .map(String::as_str)
+            .unwrap_or("macOS Software Signing");
+        match platform_id {
+            Some(pid) => format!("valid(Apple: {leaf} -> Apple Root CA, platform={pid})"),
+            None => format!("valid(Apple: {leaf} -> Apple Root CA)"),
+        }
+    } else if verify_ok && !authorities.is_empty() {
+        let leaf = authorities[0].as_str();
+        match team_id {
+            Some(tid) => format!("valid(TeamID={tid}, Authority={leaf})"),
+            None => format!("valid(Authority={leaf})"),
+        }
+    } else if verify_ok {
+        "valid(adhoc-or-local)".to_string()
+    } else if !authorities.is_empty() {
+        format!("invalid(verify_failed, Authority={})", authorities[0])
+    } else {
+        "invalid(unverified)".to_string()
+    };
+
+    MacOsCodeSignVerdict {
+        verify_ok,
+        is_apple_platform_signed,
+        summary,
+    }
+}
+
+/// Strictly read-only macOS `codesign` inspection (`-dvvv` + `--verify --no-strict`) with bounded
+/// timeout, invoked only for flagged/queried local processes.
+#[cfg(target_os = "macos")]
+fn inspect_macos_codesign_readonly(exe_path: &Path, timeout_secs: u64) -> Option<MacOsCodeSignVerdict> {
+    let exe_str = exe_path.to_str()?;
+    let bounded_timeout = timeout_secs.clamp(2, 5);
+    let dvvv = run_command_with_timeout(
+        "/usr/bin/codesign",
+        &["-dvvv", "--", exe_str],
+        bounded_timeout,
+    )
+    .ok()?;
+    let verify = run_command_with_timeout(
+        "/usr/bin/codesign",
+        &["--verify", "--no-strict", "--", exe_str],
+        bounded_timeout,
+    )
+    .ok();
+    let verify_ok = verify.map(|v| v.status_code == Some(0)).unwrap_or(false);
+    let combined = if dvvv.stderr.is_empty() {
+        dvvv.stdout
+    } else {
+        dvvv.stderr
+    };
+    Some(parse_macos_codesign_output(&combined, verify_ok))
+}
+
+/// Generates an OS-appropriate Read-Only HITL containment/inspection command for a suspicious PID.
+fn format_proc_containment_cmd(
+    pid: u32,
+    exe_path: Option<&str>,
+    is_remote_ssh: bool,
+    host_os: &str,
+) -> String {
+    if is_remote_ssh || host_os == "linux" {
+        return format!("kill -STOP {pid} && ls -la /proc/{pid}/exe");
+    }
+    if host_os == "macos" {
+        if let Some(exe) = exe_path.map(str::trim).filter(|p| {
+            !p.is_empty()
+                && !p.contains('\'')
+                && !p.contains('\n')
+                && !p.contains('\r')
+                && !p.chars().any(|c| c.is_control())
+        }) {
+            return format!(
+                "kill -STOP {pid} && ps -p {pid} -o pid,ppid,user,lstart,command && codesign -dvvv -- '{exe}'"
+            );
+        }
+        return format!(
+            "kill -STOP {pid} && ps -p {pid} -o pid,ppid,user,lstart,command && lsof -p {pid} -d txt"
+        );
+    }
+    if host_os == "windows" {
+        return format!(
+            "Get-Process -Id {pid} | Format-List Id,ProcessName,Path,StartTime; Get-AuthenticodeSignature (Get-Process -Id {pid}).Path"
+        );
+    }
+    format!("kill -STOP {pid} && ps -p {pid} -o pid,ppid,user,command")
+}
+
 fn detect_suspicious_exec_reasons(exe_path: Option<&str>, cmdline: &str) -> Vec<String> {
     let mut reasons = Vec::new();
     let candidate_path = exe_path.or_else(|| cmdline.split_whitespace().next());
@@ -1051,9 +1219,10 @@ fn detect_suspicious_exec_reasons(exe_path: Option<&str>, cmdline: &str) -> Vec<
             reasons.push("exec_deleted_binary".to_string());
         }
         if p.contains("/.") {
-            let is_benign = BENIGN_HIDDEN_DIR_SEGMENTS
-                .iter()
-                .any(|seg| p.contains(seg));
+            let is_benign = is_benign_macos_system_graft(p)
+                || BENIGN_HIDDEN_DIR_SEGMENTS
+                    .iter()
+                    .any(|seg| p.contains(seg));
             if !is_benign {
                 reasons.push("exec_from_hidden_dot_dir".to_string());
             }
@@ -1275,6 +1444,7 @@ fn proc_lineage_with_opts(
                 cpu_pct,
                 mem_pct,
                 rss_kb,
+                codesign_status: None,
             });
         }
 
@@ -1326,6 +1496,8 @@ fn proc_lineage_with_opts(
     let total_mem_bytes = sys.total_memory();
     let current_pid = std::process::id();
     let mut hash_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    #[cfg(target_os = "macos")]
+    let mut codesign_cache: HashMap<PathBuf, Option<MacOsCodeSignVerdict>> = HashMap::new();
     let mut hashed_unique_count = 0usize;
     let mut entries = Vec::new();
 
@@ -1360,7 +1532,46 @@ fn proc_lineage_with_opts(
         let (redacted_cmd, hits) = redactor.redact(&raw_cmd);
         total_redactions += hits.len();
 
-        let suspicious_reasons = detect_suspicious_exec_reasons(exe_path.as_deref(), &redacted_cmd);
+        #[allow(unused_mut)]
+        let mut suspicious_reasons =
+            detect_suspicious_exec_reasons(exe_path.as_deref(), &redacted_cmd);
+
+        #[allow(unused_mut)]
+        let mut codesign_status: Option<String> = None;
+        #[cfg(target_os = "macos")]
+        {
+            let should_check_codesign =
+                pid_opt == Some(pid_u32) || !suspicious_reasons.is_empty();
+            if should_check_codesign {
+                if let Some(ref pb) = exe_path_buf {
+                    let verdict = if let Some(cached) = codesign_cache.get(pb) {
+                        cached.clone()
+                    } else {
+                        let checked = inspect_macos_codesign_readonly(pb, timeout_secs);
+                        codesign_cache.insert(pb.clone(), checked.clone());
+                        checked
+                    };
+                    if let Some(v) = verdict {
+                        codesign_status = Some(v.summary.clone());
+                        let is_only_hidden_dir_on_apple_system = suspicious_reasons.len() == 1
+                            && suspicious_reasons[0] == "exec_from_hidden_dot_dir"
+                            && exe_path
+                                .as_deref()
+                                .map(|p| p.starts_with("/System/"))
+                                .unwrap_or(false)
+                            && v.is_apple_platform_signed;
+                        if is_only_hidden_dir_on_apple_system {
+                            suspicious_reasons.clear();
+                            notes.push(format!(
+                                "Suppressed hidden-dir false positive for Apple-signed system binary PID {} ({}): {}",
+                                pid_u32, name, v.summary
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         let should_hash = pid_opt == Some(pid_u32)
             || pid_u32 == current_pid
             || !suspicious_reasons.is_empty()
@@ -1408,6 +1619,7 @@ fn proc_lineage_with_opts(
             cpu_pct,
             mem_pct,
             rss_kb,
+            codesign_status,
         });
     }
 
@@ -3943,6 +4155,7 @@ fn build_remote_proc_lineage(
             cpu_pct,
             mem_pct,
             rss_kb,
+            codesign_status: None,
         });
     }
 
@@ -4815,14 +5028,26 @@ pub fn run_harness(config: &HarnessConfig) -> Result<HarnessReport, HarnessError
                 } else {
                     (HarnessSeverity::High, AlertTier::L2Suspect)
                 };
+                let codesign_suffix = proc_entry
+                    .codesign_status
+                    .as_deref()
+                    .map(|cs| format!(" codesign={cs}"))
+                    .unwrap_or_default();
                 let quote = format!(
-                    "PID={} PPID={:?} name={} exe={} reasons=[{}] lineage={}",
+                    "PID={} PPID={:?} name={} exe={} reasons=[{}]{} lineage={}",
                     proc_entry.pid,
                     proc_entry.ppid,
                     proc_entry.name,
                     proc_entry.exe_path.as_deref().unwrap_or("unknown"),
                     proc_entry.suspicious_reasons.join(","),
+                    codesign_suffix,
                     proc_entry.lineage.join(" -> ")
+                );
+                let containment_cmd = format_proc_containment_cmd(
+                    proc_entry.pid,
+                    proc_entry.exe_path.as_deref(),
+                    config.ssh_target.is_some(),
+                    std::env::consts::OS,
                 );
                 findings.push(HarnessFinding {
                     id: format!("HRN-{finding_seq:03}"),
@@ -4835,10 +5060,7 @@ pub fn run_harness(config: &HarnessConfig) -> Result<HarnessReport, HarnessError
                     tier,
                     verification_status: HarnessVerificationStatus::Unverified,
                     evidence_quote: quote,
-                    suggested_containment_cmd: format!(
-                        "kill -STOP {} && ls -la /proc/{}/exe",
-                        proc_entry.pid, proc_entry.pid
-                    ),
+                    suggested_containment_cmd: containment_cmd,
                     mitre_attack: Some("T1059 / T1036".to_string()),
                     prompt_injection_detected: false,
                     anchor: FindingAnchor {
@@ -6061,5 +6283,71 @@ mod tests {
             extract_ip_and_port("[::ffff:127.0.0.1]:80"),
             Some(("127.0.0.1".to_string(), Some(80)))
         );
+    }
+
+    #[test]
+    fn macos_mobileasset_graft_allowlist_and_codesign_parser_and_os_playbook() {
+        let apple_graft = "/System/Volumes/Update/MobileAsset/MobileAssetBrain/23F112AE-F4E6-475F-A4DB-169FF2D9E653/.graft/System/Library/CoreServices/com.apple.MobileAsset.DownloadService.Backported.xpc/Contents/MacOS/com.apple.MobileAsset.DownloadService.Backported";
+        assert!(is_benign_macos_system_graft(apple_graft));
+        assert!(
+            detect_suspicious_exec_reasons(Some(apple_graft), apple_graft).is_empty(),
+            "Apple MobileAssetBrain /.graft/ binary must not trigger exec_from_hidden_dot_dir"
+        );
+
+        // Adversarial paths with /.graft/ outside /System/Volumes/Update/MobileAsset/ or extra dot dirs MUST still alert
+        let evil_tmp_graft = "/tmp/.graft/payload";
+        assert!(!is_benign_macos_system_graft(evil_tmp_graft));
+        let evil_tmp_reasons = detect_suspicious_exec_reasons(Some(evil_tmp_graft), evil_tmp_graft);
+        assert!(evil_tmp_reasons.iter().any(|r| r == "exec_from_hidden_dot_dir"));
+
+        let evil_nested_dot = "/System/Volumes/Update/MobileAsset/MobileAssetBrain/UUID/.graft/.hidden/evil";
+        assert!(!is_benign_macos_system_graft(evil_nested_dot));
+        assert!(detect_suspicious_exec_reasons(Some(evil_nested_dot), evil_nested_dot)
+            .iter()
+            .any(|r| r == "exec_from_hidden_dot_dir"));
+
+        let evil_traversal = "/System/Volumes/Update/MobileAsset/../../tmp/.graft/evil";
+        assert!(!is_benign_macos_system_graft(evil_traversal));
+
+        // CodeSign parser: Apple platform signed vs third-party vs unsigned vs tampered
+        let apple_dvvv = "\
+Executable=/System/Volumes/Update/MobileAsset/foo
+Identifier=com.apple.MobileAsset.DownloadService.Backported
+Platform identifier=27
+Authority=macOS Software Signing
+Authority=Apple Code Signing Certification Authority
+Authority=Apple Root CA
+TeamIdentifier=not set
+";
+        let apple_verdict = parse_macos_codesign_output(apple_dvvv, true);
+        assert!(apple_verdict.verify_ok);
+        assert!(apple_verdict.is_apple_platform_signed);
+        assert!(apple_verdict.summary.contains("Apple Root CA"));
+        assert!(apple_verdict.summary.contains("platform=27"));
+
+        let unsigned_verdict =
+            parse_macos_codesign_output("/tmp/x: code object is not signed at all", false);
+        assert!(!unsigned_verdict.verify_ok);
+        assert!(!unsigned_verdict.is_apple_platform_signed);
+        assert_eq!(unsigned_verdict.summary, "unsigned");
+
+        let tampered_verdict = parse_macos_codesign_output(apple_dvvv, false);
+        assert!(!tampered_verdict.verify_ok);
+        assert!(!tampered_verdict.is_apple_platform_signed);
+        assert!(tampered_verdict.summary.starts_with("invalid("));
+
+        // OS-aware HITL Containment Playbook
+        let mac_cmd = format_proc_containment_cmd(63603, Some("/Users/test/.hidden/bin"), false, "macos");
+        assert!(mac_cmd.contains("ps -p 63603") && mac_cmd.contains("codesign -dvvv -- '/Users/test/.hidden/bin'"));
+        assert!(!mac_cmd.contains("/proc/"));
+
+        let mac_no_exe = format_proc_containment_cmd(63603, None, false, "macos");
+        assert!(mac_no_exe.contains("lsof -p 63603 -d txt") && !mac_no_exe.contains("/proc/"));
+
+        let linux_remote = format_proc_containment_cmd(63603, Some("/tmp/x"), true, "macos");
+        assert_eq!(linux_remote, "kill -STOP 63603 && ls -la /proc/63603/exe");
+
+        let win_cmd = format_proc_containment_cmd(4420, None, false, "windows");
+        assert!(win_cmd.contains("Get-AuthenticodeSignature"));
     }
 }

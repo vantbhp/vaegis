@@ -4,6 +4,21 @@ All notable changes to **VAegis Community** (`vantbhp/vaegis`) are documented in
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.6] - 2026-12-18
+
+### Added
+
+- **macOS Read-Only `codesign` Provenance & OS-Aware HITL Playbooks (`crates/vaegis-core/src/network_harness.rs`):**
+  - Added bounded, strictly read-only `/usr/bin/codesign` provenance inspection (`-dvvv` + `--verify --no-strict`, cached per unique binary) for flagged or queried local macOS processes, surfacing `codesign_status` on `ProcessEntry` and inside `HRN-*` finding evidence quotes.
+  - Added OS-aware Read-Only HITL containment playbooks: macOS local findings now suggest `ps -p <pid> -o pid,ppid,user,lstart,command && codesign -dvvv -- '<exe>'` (or `lsof -p <pid> -d txt`), Windows local findings suggest PowerShell `Get-AuthenticodeSignature`, while Linux local and remote SSH VPS findings preserve `ls -la /proc/<pid>/exe`.
+- **Automatic Live Host & Active Alerts Context in `3:CHAT` (`crates/vaegis-core/src/local_chat.rs`, `tui/state.rs`, `tui/mod.rs`, `apps/vaegis-desktop/src-tauri/src/commands.rs`):**
+  - Added bounded (`<= 1,600` bytes), redacted, RAM-only `[LIVE HOST & ACTIVE ALERTS SNAPSHOT]` (`format_harness_report_live_summary`) injected transiently per turn in both TUI `3:CHAT` and Desktop `Chat (⌘8)` (updated automatically after each live harness run) so `VAegis-4B-Looped` always sees current `1:LIVE` alerts even without manually pressing `[A]`, while keeping message `0` immutable for KV prefix caching and wiping cleanly on `clear()` / `Drop`.
+
+### Fixed
+
+- **macOS Apple MobileAsset `.graft` False Positive (`network_harness.rs`):** Narrowly allowlisted Apple system asset graft paths under `/System/Volumes/Update/MobileAsset/.../.graft/...` (rejecting path traversal and any extra hidden dot-directories) and suppressed `exec_from_hidden_dot_dir` false positives for verified Apple platform-signed `/System/` binaries (such as `com.apple.MobileAsset.DownloadService.Backported`), while still alerting on adversarial hidden paths like `/tmp/.graft/...`. Also deduplicated `BENIGN_HIDDEN_DIR_SEGMENTS`.
+- **Smart Chat RAG Scoping & Relevance Gating (`local_chat.rs`):** Eliminated unrelated CVE/Law RAG drift when triaging local/live host alerts (`SKIPPED(LOCAL_TRIAGE)` when no explicit CVE/CWE/MITRE/compliance intent is requested), stopped polluting RAG queries with synthetic harness rule IDs (`HRN-*`, `LIVE-PROC_LINEAGE`), enforced calibrated cross-encoder (`rrf_score >= 0.35`) and BM25/vector thresholds instead of the always-true `rrf_score > 0.01` floor, and suppressed orphan GraphRAG hops when zero seeds pass relevance gating.
+
 ## [1.1.5] - 2026-12-17
 
 ### Added

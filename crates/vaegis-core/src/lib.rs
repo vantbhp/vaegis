@@ -110,13 +110,14 @@ pub use iac_audit::{
     audit_iac_directory, audit_iac_file, IacAuditError, IacAuditReport, IAC_RULE_COUNT,
 };
 pub use local_chat::{
-    estimate_tokens, format_rag_grounding_block, sanitize_untrusted_delimiters,
-    stream_guarded_chat_turn, stream_guarded_chat_turn_with_embedder,
-    stream_guarded_chat_turn_with_models, AttachedSecurityContext,
-    ChatGuardSummary, ChatMessage, ChatRagCitation, ChatRole, ChatStreamChunk, ChatTurnMetrics,
-    ChatTurnOptions, ChatTurnResult, ContextUsage, EphemeralChatSession, WireChatMessage,
-    DEFAULT_CHAT_MAX_TOKENS, DEFAULT_LOCAL_LLM_ENDPOINT, MAX_CHAT_ATTACHMENT_BYTES,
-    MAX_CHAT_RAG_CONTEXT_BYTES, SECURITY_CHAT_SYSTEM_PROMPT,
+    estimate_tokens, format_harness_report_live_summary, format_rag_grounding_block,
+    sanitize_untrusted_delimiters, stream_guarded_chat_turn,
+    stream_guarded_chat_turn_with_embedder, stream_guarded_chat_turn_with_models,
+    AttachedSecurityContext, ChatGuardSummary, ChatMessage, ChatRagCitation, ChatRole,
+    ChatStreamChunk, ChatTurnMetrics, ChatTurnOptions, ChatTurnResult, ContextUsage,
+    EphemeralChatSession, WireChatMessage, DEFAULT_CHAT_MAX_TOKENS, DEFAULT_LOCAL_LLM_ENDPOINT,
+    MAX_CHAT_ATTACHMENT_BYTES, MAX_CHAT_LIVE_SUMMARY_BYTES, MAX_CHAT_RAG_CONTEXT_BYTES,
+    SECURITY_CHAT_SYSTEM_PROMPT,
 };
 pub use log_forensics::{
     analyze_log_file, analyze_log_files, analyze_log_reader, build_forensic_brief,

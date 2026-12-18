@@ -4224,6 +4224,7 @@ mod tests {
                 cpu_pct: 5.0,
                 mem_pct: 1.0,
                 rss_kb: 2048,
+                codesign_status: None,
             }],
             notes: Vec::new(),
         });

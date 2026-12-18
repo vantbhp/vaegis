@@ -1349,6 +1349,7 @@ Host finetune finetune.example.internal
                 cpu_pct: 5.0,
                 mem_pct: 1.0,
                 rss_kb: 4096,
+                codesign_status: None,
             }],
             notes: Vec::new(),
         });
@@ -1431,6 +1432,7 @@ Host finetune finetune.example.internal
                 cpu_pct: 4.0,
                 mem_pct: 1.0,
                 rss_kb: 4096,
+                codesign_status: None,
             }],
             notes: Vec::new(),
         });

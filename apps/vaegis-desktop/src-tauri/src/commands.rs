@@ -57,8 +57,8 @@ use vaegis_core::{
     hw_probe::{detect_performance_cores, probe_hardware, select_profile},
     iac_audit::audit_iac_directory,
     local_chat::{
-        stream_guarded_chat_turn_with_models, AttachedSecurityContext, ChatStreamChunk,
-        ChatTurnOptions, EphemeralChatSession,
+        format_harness_report_live_summary, stream_guarded_chat_turn_with_models,
+        AttachedSecurityContext, ChatStreamChunk, ChatTurnOptions, EphemeralChatSession,
     },
     rerank_onnx::{OnnxReranker, OnnxRerankerConfig, RerankEngineMode},
     log_forensics::{
@@ -4223,6 +4223,13 @@ pub fn run_host_harness_impl(
     };
 
     let report = run_harness(&cfg).map_err(|e| e.to_string())?;
+    {
+        let summary = format_harness_report_live_summary(&report);
+        let mut session = DESKTOP_CHAT_SESSION
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        session.set_live_session_summary(summary, true);
+    }
     append_desktop_audit_best_effort(
         "harness",
         report.target.as_bytes(),
@@ -6197,6 +6204,7 @@ where
         max_tokens,
         temperature: 0.15,
         timeout_secs: 60,
+        live_session_summary: None,
     };
 
     let (result, attach_redactions, turn_count, attached_context_title) = {

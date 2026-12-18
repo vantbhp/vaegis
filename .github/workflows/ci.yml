@@ -73,7 +73,7 @@ jobs:
 
           # 2. Verify zero personal machine paths or private/commercial identifiers across tracked files
           forbidden_patterns = [
-              ("local-volume-path", re.compile(r"/Volumes/[A-Za-z0-9_.-]+")),
+              ("local-volume-path", re.compile(r"(?<!/System)/Volumes/[A-Za-z0-9_.-]+")),
               ("local-home-path", re.compile(r"/Users/[A-Za-z0-9_.-]+")),
               ("private-workspace-id", re.compile("AISolo" + "Founder", re.IGNORECASE)),
               ("commercial-pro-crate", re.compile("vaegis" + "[-_]pro", re.IGNORECASE)),

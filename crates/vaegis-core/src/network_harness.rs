@@ -3572,7 +3572,7 @@ pub fn parse_remote_host_telemetry(target: &str, raw: &str) -> HostTelemetryResu
                     let used_gb = (used_kb as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0;
                     let used_pct = pct_str
                         .parse::<f32>()
-                        .unwrap_or_else(|_| ((used_kb as f64 / total_kb as f64) * 100.0) as f32);
+                        .unwrap_or(((used_kb as f64 / total_kb as f64) * 100.0) as f32);
                     disks.push(DiskUsageEntry {
                         mount_point,
                         filesystem: filesystem.to_string(),

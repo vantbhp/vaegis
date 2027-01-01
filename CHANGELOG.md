@@ -4,6 +4,17 @@ All notable changes to **VAegis Community** (`vantbhp/vaegis`) are documented in
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.7] - 2027-01-01
+
+### Changed
+
+- **Rust Toolchain Upgrade (`rust-toolchain.toml`):** Upgraded pinned Rust toolchain from `1.100.1` to `1.101.0` (`rustfmt` + `clippy`).
+- **Workspace & Tauri Rust Dependencies (`Cargo.toml`, `Cargo.lock`, `apps/vaegis-desktop/src-tauri/Cargo.toml`, `Cargo.lock`):**
+  - Upgraded `tokenizers` `1.0.0-rc.6 -> 1.0.1` (stable), `tokio` `1.54.2 -> 1.55.1`, `reqwest` `0.13.5 -> 0.13.6`, `flate2` `1.1 -> 1.2.0`, `jiff` `1.1 -> 1.2.0`, `thiserror` `2.0.21 -> 2.0.30`, `tracing` `0.1.44 -> 0.1.45`, `tracing-subscriber` `0.3.23 -> 0.3.24`, `tao` `0.38.0 -> 0.38.1`, `wry` `0.58.2 -> 0.58.3`, and `muda` `0.22.2 -> 0.22.3`.
+  - Replaced yanked transitive crate `field-offset v0.3.6` with `v0.3.8` in Desktop Tauri `Cargo.lock` to satisfy strict `cargo-deny` advisory checks.
+- **Desktop Frontend Dependencies (`apps/vaegis-desktop/package.json`, `pnpm-lock.yaml`):** Upgraded `lucide-react` `1.91.0 -> 1.98.0`, `vite` `8.4.2 -> 8.4.6`, `@vitejs/plugin-react` `6.3.1 -> 6.4.0`, `typescript` `7.0.2 -> 7.1.2`, and `@types/react` `19.3.3 -> 19.3.4`.
+- **CI/CD & Supply-Chain Workflows (`.github/workflows/codeql.yml`, `scorecard.yml`, `.github/dependabot.yml`):** Upgraded pinned `github/codeql-action/{init,analyze,upload-sarif}` from `v4.39.6` to `v4.39.7` (`536ab0cf61cdc964bbc218ac93b5274e7c297b2c`) and grouped `github/codeql-action*` updates in Dependabot to prevent split-version CodeQL failures.
+
 ## [1.1.6] - 2026-12-18
 
 ### Added

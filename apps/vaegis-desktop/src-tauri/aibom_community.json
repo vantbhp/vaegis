@@ -6,8 +6,8 @@
   "wave": 1,
   "license": "Apache-2.0 / MIT",
   "distribution": {
-    "github_repo": "https://github.com/vantbhp/vaegis",
-    "homebrew_tap": "vantbhp/vaegis",
+    "github_repo": "https://github.com/vantbhp/vaegis-sec",
+    "homebrew_tap": "vantbhp/vaegis-sec",
     "huggingface_llm_repo": "vantbhp/VAegis-4B-Looped",
     "huggingface_guard_repo": "vantbhp/VAegis-Guard-Enterprise-NonCN-ONNX",
     "website": "https://v-aegis.com"

@@ -74,7 +74,7 @@ runs:
         esac
 
         ARCHIVE="vaegis-v${VERSION}-${TARGET}.tar.gz"
-        BASE_URL="https://github.com/vantbhp/vaegis/releases/download/v${VERSION}"
+        BASE_URL="https://github.com/vantbhp/vaegis-sec/releases/download/v${VERSION}"
         WORK_DIR="${RUNNER_TEMP}/vaegis-action-v${VERSION}"
         mkdir -p "${WORK_DIR}"
 

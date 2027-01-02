@@ -1,4 +1,4 @@
-VAegis Community Edition (vaegis-public: vaegis-core, vaegis-lite)
+VAegis-Sec Community Edition (vaegis-sec / vaegis-public: vaegis-core, vaegis-lite)
 Copyright 2026 VAegis Contributors (https://v-aegis.com)
 
 This product includes software developed by VAegis Contributors and is licensed
@@ -90,5 +90,6 @@ name, "V-AEGIS" wordmark, shield emblem, or "v-aegis.com" branding on modified
 derivatives, uncensored/abliterated model fine-tunes, or third-party forks
 except as required for reasonable and customary attribution of origin. Official
 VAegis Community releases are cryptographically verifiable via Ed25519, Sigstore
-Cosign OIDC (`github.com/vantbhp/vaegis`), SLSA build provenance, and pinned
+Cosign OIDC (`github.com/vantbhp/vaegis-sec`, or `github.com/vantbhp/vaegis`
+for historical tags `<= v1.1.7`), SLSA build provenance, and pinned
 SHA-256 model digests documented in SECURITY.md.

@@ -6,9 +6,9 @@
   </picture>
 </p>
 
-# VAegis Community (`vantbhp/vaegis`)
+# VAegis-Sec Community (`vantbhp/vaegis-sec`)
 
-**One air-gapped, counter-agentic security appliance in Rust — replacing a fragile 4–5 container DIY stack.**
+**One air-gapped, counter-agentic security appliance in Rust: replacing a fragile 4-5 container DIY stack.**
 
 Licensed under **Apache-2.0**. Built for zero-egress operation (`NET TX: 0 B`), native CPU ONNX Prompt Injection defense (`0 GB VRAM`), Inline L7 MCP Runtime Firewall (`vaegis mcp-proxy`), Counter-AOF behavioral log & cross-host fleet correlation, Unified Exposure & Choke-Point Attack Graph, passive deception canaries, deterministic evidence verification (`[✓ VER]` / `[? UNV]`), strict supply-chain safety (`CVE-2026-15976` pickle ban), tamper-evident audit logging, and read-only local + Zero-Agent SSH host/network inspection.
 
@@ -25,11 +25,11 @@ Licensed under **Apache-2.0**. Built for zero-egress operation (`NET TX: 0 B`), 
 ### Homebrew (macOS)
 
 ```bash
-brew tap vantbhp/vaegis
-brew install vaegis
-brew install --cask vaegis-app
+brew tap vantbhp/vaegis-sec
+brew install vaegis-sec
+brew install --cask vaegis-sec-app
 
-# Unsigned Community Preview — verify SHA256SUMS-desktop first, then clear quarantine:
+# Unsigned Community Preview: verify SHA256SUMS-desktop first, then clear quarantine:
 shasum -a 256 -c SHA256SUMS-desktop --ignore-missing
 xattr -dr com.apple.quarantine /Applications/VAegis.app
 ```
@@ -59,8 +59,8 @@ xattr -dr com.apple.quarantine /Applications/VAegis.app
 ### Build from Source (Strata-Style, Zero Prebuilt Binaries)
 
 ```bash
-git clone https://github.com/vantbhp/vaegis.git
-cd vaegis
+git clone https://github.com/vantbhp/vaegis-sec.git
+cd vaegis-sec
 
 # CLI & TUI (with native CPU ONNX Guard)
 cargo test --workspace --locked --features onnx-runtime
@@ -152,13 +152,13 @@ Fail pull requests deterministically when findings reach a severity threshold (`
 vaegis scan . --fail-on high --sarif vaegis-results.sarif
 ```
 
-## GitHub Action (`uses: vantbhp/vaegis@v1`) & Pre-Commit Hook
+## GitHub Action (`uses: vantbhp/vaegis-sec@v1`) & Pre-Commit Hook
 
 ### GitHub Actions
 
 ```yaml
-- name: Run VAegis Security Scan
-  uses: vantbhp/vaegis@v1 # pin to a 40-char commit SHA in production workflows
+- name: Run VAegis-Sec Security Scan
+  uses: vantbhp/vaegis-sec@v1 # pin to a 40-char commit SHA in production workflows
   with:
     path: "."
     fail-on: "high"
@@ -169,7 +169,7 @@ vaegis scan . --fail-on high --sarif vaegis-results.sarif
 
 ```yaml
 repos:
-  - repo: https://github.com/vantbhp/vaegis
+  - repo: https://github.com/vantbhp/vaegis-sec
     rev: v1.1.7
     hooks:
       - id: vaegis-scan

@@ -2,7 +2,7 @@
 .SYNOPSIS
     VAegis Community CLI Installer for Windows 10/11 (x64).
 .DESCRIPTION
-    Supports verified online installation from https://github.com/vantbhp/vaegis/releases/download
+    Supports verified online installation from https://github.com/vantbhp/vaegis-sec/releases/download
     with strict HTTPS + TLS 1.3/1.2 enforcement, Ed25519 SHA256SUMS.sig signature
     verification, and mandatory Get-FileHash SHA-256 verification, plus fully
     air-gapped offline installation via -FromFile <zip_or_exe> -Sha256 <hash>.
@@ -19,7 +19,7 @@
 [CmdletBinding()]
 param(
     [string]$Version = "1.0.0",
-    [string]$BaseUrl = "https://github.com/vantbhp/vaegis/releases/download",
+    [string]$BaseUrl = "https://github.com/vantbhp/vaegis-sec/releases/download",
     [string]$FromFile = "",
     [string]$Sha256 = "",
     [string]$PubKeyPem = "",

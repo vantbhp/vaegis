@@ -6,7 +6,7 @@ set -euo pipefail
 # and air-gapped offline installation (--from-file --sha256).
 
 DEFAULT_VERSION="${VAEGIS_VERSION:-1.0.0}"
-DEFAULT_BASE_URL="${VAEGIS_RELEASE_BASE_URL:-https://github.com/vantbhp/vaegis/releases/download}"
+DEFAULT_BASE_URL="${VAEGIS_RELEASE_BASE_URL:-https://github.com/vantbhp/vaegis-sec/releases/download}"
 # Embedded GA release signing public key (SPKI PEM, SHA-256: 80e4b44376b05db77d3c5235a4a3fa496fdaf45bf4f405ca01445f3b97daa5b9).
 # Can be overridden via --pubkey-pem / VAEGIS_RELEASE_PUBKEY_PEM.
 DEFAULT_RELEASE_PUBKEY_PEM="${VAEGIS_RELEASE_PUBKEY_PEM:-$'-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAQqweXXN0KAA9QCT9uf8HnCM5t8UY9ccySdzDTTwT8Sg=\n-----END PUBLIC KEY-----'}"
@@ -42,7 +42,7 @@ Air-gapped offline mode (zero network access, mandatory SHA-256 verification):
 
 Options:
   --version <semver>       Release semver without leading 'v' (default: 1.0.0)
-  --base-url <https-url>   Release mirror HTTPS base URL (default: https://github.com/vantbhp/vaegis/releases/download)
+  --base-url <https-url>   Release mirror HTTPS base URL (default: https://github.com/vantbhp/vaegis-sec/releases/download)
   --pubkey-pem <path>      Ed25519 SPKI public key PEM to verify SHA256SUMS.sig (or set VAEGIS_RELEASE_PUBKEY_PEM)
   --allow-unsigned-dev     LOCAL DEV ONLY: allow skipping Ed25519 SHA256SUMS.sig verification (refused by default)
   --from-file <path>       Install from local .tar.gz archive or vaegis binary (air-gapped mode)

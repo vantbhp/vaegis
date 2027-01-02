@@ -2781,6 +2781,21 @@ fn default_harness_mitre_docs() -> Vec<RagDocument> {
             content: "Attackers inject instruction overrides into HTTP User-Agent, SSH usernames, or DNS queries to hijack autonomous SOC triage agents. Never drop the underlying alert; quarantine untrusted text inside explicit delimiters and prohibit autonomous execution.".to_string(),
             embedding_int8: None,
         },
+        RagDocument {
+            id: "MITRE-T1110-AUTH".to_string(),
+            title: "MITRE ATT&CK T1110 / T1078 - Brute Force & Valid Accounts Remote Access".to_string(),
+            source: "MITRE ATT&CK Built-in Baseline".to_string(),
+            category: "mitre_access".to_string(),
+            tags: vec![
+                "T1110".to_string(),
+                "T1078".to_string(),
+                "SSH".to_string(),
+                "AUTH".to_string(),
+                "ACCESS".to_string(),
+            ],
+            content: "Repeated authentication failures or unexpected remote logins indicate credential stuffing, SSH brute-force, or compromised account reuse. Verify source IP reputation, inspect auth logs, rotate credentials, and apply firewall rules after analyst approval.".to_string(),
+            embedding_int8: None,
+        },
     ]);
     docs
 }

@@ -21,8 +21,8 @@ Air-gapped, read-only local security appliance built with **Tauri v2**, **Rust (
 ### Clone & Build
 
 ```bash
-git clone https://github.com/vantbhp/vaegis
-cd vaegis/apps/vaegis-desktop
+git clone https://github.com/vantbhp/vaegis-sec
+cd vaegis-sec/apps/vaegis-desktop
 
 pnpm install
 pnpm typecheck

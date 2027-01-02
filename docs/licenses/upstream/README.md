@@ -1,7 +1,7 @@
 # VAegis Community Upstream AI Model & Security Corpus License Archive
 
 > **Verification & Retrieval Date:** `2026-12-12`  
-> **Scope:** Verbatim upstream license texts and provenance notes for base open-weight AI models and public security intelligence feeds referenced by `NOTICE` and `THIRD_PARTY_LICENSES.md` in `vantbhp/vaegis` (VAegis Community Edition, Apache-2.0).
+> **Scope:** Verbatim upstream license texts and provenance notes for base open-weight AI models and public security intelligence feeds referenced by `NOTICE` and `THIRD_PARTY_LICENSES.md` in `vantbhp/vaegis-sec` (VAegis-Sec Community Edition, Apache-2.0).
 
 ## Archived Upstream License Inventory
 

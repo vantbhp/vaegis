@@ -1,6 +1,6 @@
-# Contributing to VAegis Community (`vantbhp/vaegis`)
+# Contributing to VAegis-Sec Community (`vantbhp/vaegis-sec`)
 
-Thank you for contributing to **VAegis Community** (Apache License 2.0). This repository is maintained with strict supply-chain, offline-first, and read-only security invariants.
+Thank you for contributing to **VAegis-Sec Community** (Apache License 2.0). This repository is maintained with strict supply-chain, offline-first, and read-only security invariants.
 
 ## Developer Certificate of Origin (DCO)
 

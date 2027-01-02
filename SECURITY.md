@@ -13,7 +13,7 @@ Please **do not** disclose security vulnerabilities in public GitHub issues, pul
 
 Report vulnerabilities privately using one of the following channels:
 
-1. **GitHub Security Advisories (Preferred):** Use the **Report a vulnerability** button under the **Security** tab of `vantbhp/vaegis`.
+1. **GitHub Security Advisories (Preferred):** Use the **Report a vulnerability** button under the **Security** tab of `vantbhp/vaegis-sec`.
 2. **Email:** Send an encrypted or plain-text report to **`security@v-aegis.com`** with:
    - Affected component (`vaegis-core`, `vaegis-lite`, `vaegis-desktop`, release artifact, or workflow).
    - Affected version or commit SHA.
@@ -40,7 +40,7 @@ VAegis Community aligns its release and disclosure processes with EU CRA vulnera
 
 ## Verifying Release Artifacts (Ed25519 + Sigstore Cosign + SLSA Provenance)
 
-Every official `vantbhp/vaegis` release publishes signed checksum manifests (`SHA256SUMS` for CLI; `SHA256SUMS-desktop` for Community Desktop) and SLSA build provenance attestations.
+Every official `vantbhp/vaegis-sec` release publishes signed checksum manifests (`SHA256SUMS` for CLI; `SHA256SUMS-desktop` for Community Desktop) and SLSA build provenance attestations.
 
 ### 1. Verify SHA-256 Digest
 
@@ -71,6 +71,18 @@ openssl pkeyutl -verify -rawin -pubin \
 
 ### 3. Verify Sigstore Cosign Keyless Bundle (`*.sigstore.json`)
 
+For releases **`>= v1.1.8`** (published after the repository rename to `vantbhp/vaegis-sec`):
+
+```bash
+cosign verify-blob \
+  --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/vantbhp/vaegis-sec/\.github/workflows/release-cli\.yml@refs/tags/v.*$' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  SHA256SUMS
+```
+
+For historical releases **`<= v1.1.7`** (signed under the original `vantbhp/vaegis` OIDC identity before the rename):
+
 ```bash
 cosign verify-blob \
   --bundle SHA256SUMS.sigstore.json \
@@ -79,13 +91,13 @@ cosign verify-blob \
   SHA256SUMS
 ```
 
-For Desktop releases, verify `SHA256SUMS-desktop` with `--bundle SHA256SUMS-desktop.sigstore.json` and workflow identity `release-desktop-community.yml`.
+For Desktop releases, verify `SHA256SUMS-desktop` with `--bundle SHA256SUMS-desktop.sigstore.json` and workflow identity `release-desktop-community.yml` (matching `vantbhp/vaegis` for `<= v1.1.7` and `vantbhp/vaegis-sec` for `>= v1.1.8`).
 
 ### 4. Verify GitHub SLSA Build Provenance Attestation
 
 ```bash
-gh attestation verify vaegis-v1.1.7-aarch64-apple-darwin.tar.gz --repo vantbhp/vaegis
-gh attestation verify VAegis-v1.1.7-aarch64-apple-darwin.dmg --repo vantbhp/vaegis
+gh attestation verify vaegis-v1.1.7-aarch64-apple-darwin.tar.gz --repo vantbhp/vaegis-sec
+gh attestation verify VAegis-v1.1.7-aarch64-apple-darwin.dmg --repo vantbhp/vaegis-sec
 ```
 
 ## Security Invariants
@@ -100,4 +112,4 @@ VAegis Community enforces the following architectural invariants across CLI, TUI
 
 ## Trademark & Responsible Defensive Use
 
-VAegis Community code and the open-weight `VAegis-4B-Looped` model are licensed under Apache-2.0. Pursuant to Apache-2.0 Section 6, this license **does not grant permission to use the trade names, trademarks, service marks, or logos of "VAegis" or "v-aegis.com"** on modified, uncensored/abliterated, or third-party forks, nor to imply endorsement of offensive or unauthorized security tooling. Official VAegis binaries are verifiable exclusively via the Ed25519 key, Sigstore Cosign OIDC identity (`github.com/vantbhp/vaegis`), and SLSA attestations documented above.
+VAegis Community code and the open-weight `VAegis-4B-Looped` model are licensed under Apache-2.0. Pursuant to Apache-2.0 Section 6, this license **does not grant permission to use the trade names, trademarks, service marks, or logos of "VAegis" or "v-aegis.com"** on modified, uncensored/abliterated, or third-party forks, nor to imply endorsement of offensive or unauthorized security tooling. Official VAegis-Sec binaries are verifiable exclusively via the Ed25519 key, Sigstore Cosign OIDC identity (`github.com/vantbhp/vaegis-sec`, or `github.com/vantbhp/vaegis` for historical tags `<= v1.1.7`), and SLSA attestations documented above.
